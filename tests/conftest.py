@@ -10,14 +10,11 @@ import torch
         pytest.param(
             torch.device("cuda"),
             id="cuda",
-            marks=[
-                pytest.mark.cuda,
-                pytest.mark.skipif(
-                    not torch.cuda.is_available(), reason="CUDA is unavailable"
-                ),
-            ],
+            marks=[pytest.mark.cuda],
         ),
     ]
 )
 def torch_device(request: pytest.FixtureRequest) -> torch.device:
+    if request.param.type == "cuda" and not torch.cuda.is_available():
+        pytest.skip("CUDA is unavailable")
     return request.param

@@ -268,7 +268,7 @@ def test_worker_pool_reinitializes_after_fork() -> None:
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+@pytest.mark.skipif("not torch.cuda.is_available()", reason="CUDA is unavailable")
 @pytest.mark.parametrize("cpu_threads", [1, 2])
 def test_cuda_rejects_cpu_thread_override(cpu_threads: int) -> None:
     with pytest.raises(ValueError, match="only applies to CPU"):

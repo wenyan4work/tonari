@@ -1,0 +1,57 @@
+minimum_pre_commit_version: "4.3.0"
+default_install_hook_types: [pre-commit]
+
+# Every hook uses the versions already resolved in uv.lock. Sync before running.
+repos:
+  - repo: local
+    hooks:
+      - id: ruff-check
+        name: Ruff lint and import sorting
+        entry: uv run --locked --no-sync ruff check --fix
+        language: system
+        types_or: [python, pyi]
+      - id: ruff-format
+        name: Ruff format
+        entry: uv run --locked --no-sync ruff format
+        language: system
+        types_or: [python, pyi]
+      - id: check-toml
+        name: Check TOML
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.check_toml
+        language: system
+        types: [toml]
+      - id: check-yaml
+        name: Check YAML
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.check_yaml
+        language: system
+        types: [yaml]
+      - id: check-merge-conflict
+        name: Check merge conflict markers
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.check_merge_conflict
+        language: system
+        types: [text]
+      - id: end-of-file-fixer
+        name: Fix final newlines
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.end_of_file_fixer
+        language: system
+        types: [text]
+      - id: trailing-whitespace
+        name: Trim trailing whitespace
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.trailing_whitespace_fixer
+        args: [--markdown-linebreak-ext=md]
+        language: system
+        types: [text]
+      - id: uv-lock
+        name: Check uv lockfile
+        entry: uv lock --check --offline
+        language: system
+        pass_filenames: false
+        always_run: true
+        require_serial: true
+      - id: mypy
+        name: Check public API types
+        entry: uv run --locked --no-sync mypy
+        language: system
+        files: ^(src/|tests/typecheck_api\.py$|pyproject\.toml$|uv\.lock$)
+        pass_filenames: false
+        require_serial: true

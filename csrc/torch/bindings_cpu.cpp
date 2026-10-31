@@ -1,4 +1,5 @@
 #include "../core/neighbors_cpu.h"
+#include "../core/robust_neighbors_cpu.h"
 
 #include <torch/extension.h>
 
@@ -24,13 +25,20 @@ std::vector<torch::Tensor> neighbor_list_typed(
     bool half_list,
     bool include_self,
     neighbor_search::Algorithm algorithm,
-    int64_t num_threads) {
+    int64_t num_threads,
+    const std::string& precision,
+    neighbor_search::SearchBudget budget) {
     const bool* pbc_data = pbc.data_ptr<bool>();
     std::vector<uint8_t> pbc_values(static_cast<size_t>(pbc.numel()));
     for (int64_t index = 0; index < pbc.numel(); ++index) {
         pbc_values[index] = pbc_data[index] ? 1 : 0;
     }
-    neighbor_search::PairBuffers pairs = neighbor_search::neighbor_list_cpu<scalar_t>(
+    auto search = [&](auto p, auto b, auto c, auto f, double r, auto m, auto a, int64_t t, auto limit) {
+            if (precision == "robust")
+                return neighbor_search::robust_neighbor_list_cpu<scalar_t>(p, b, c, f, r, m, a, t, limit);
+            return neighbor_search::neighbor_list_cpu<scalar_t>(p, b, c, f, r, m, a, t);
+        };
+    neighbor_search::PairBuffers pairs = search(
         std::span(
             positions.data_ptr<scalar_t>(),
             static_cast<size_t>(positions.numel())),
@@ -44,7 +52,8 @@ std::vector<torch::Tensor> neighbor_list_typed(
         cutoff,
         neighbor_search::pair_mode(half_list, include_self),
         algorithm,
-        num_threads);
+        num_threads,
+        budget);
 
     neighbor_search::require_search(
         pairs.pair_count <=
@@ -79,7 +88,11 @@ std::vector<torch::Tensor> neighbor_list(
     bool half_list,
     bool include_self,
     const std::string& algorithm,
-    int64_t num_threads) {
+    int64_t num_threads,
+    const std::string& precision,
+    int64_t max_images,
+    int64_t max_nodes,
+    int64_t max_edges) {
     TORCH_CHECK(!positions.is_cuda(), "positions must be a CPU tensor");
     TORCH_CHECK(
         !batch_ptr.is_cuda() && !cell.is_cuda() && !pbc.is_cuda(),
@@ -91,6 +104,8 @@ std::vector<torch::Tensor> neighbor_list(
     TORCH_CHECK(batch_ptr.scalar_type() == torch::kInt64);
     TORCH_CHECK(pbc.scalar_type() == torch::kBool);
     TORCH_CHECK(positions.scalar_type() == cell.scalar_type());
+    neighbor_search::require_input(precision == "native" || precision == "robust",
+        "precision must be native or robust");
     const neighbor_search::Algorithm parsed_algorithm =
         neighbor_search::parse_algorithm(algorithm);
     std::vector<torch::Tensor> result;
@@ -105,7 +120,9 @@ std::vector<torch::Tensor> neighbor_list(
                 half_list,
                 include_self,
                 parsed_algorithm,
-                num_threads);
+                num_threads,
+                precision,
+                {max_images, max_nodes, max_edges});
         });
     return result;
 }
@@ -118,5 +135,12 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, module) {
         "neighbor_list",
         &neighbor_list,
         py::call_guard<py::gil_scoped_release>(),
+        py::arg("positions"), py::arg("batch_ptr"), py::arg("cell"), py::arg("pbc"),
+        py::arg("cutoff"), py::arg("half_list"), py::arg("include_self"),
+        py::arg("algorithm"), py::arg("num_threads"),
+        py::arg("precision") = "native",
+        py::arg("max_images") = neighbor_search::SearchBudget{}.images,
+        py::arg("max_nodes") = neighbor_search::SearchBudget{}.nodes,
+        py::arg("max_edges") = neighbor_search::SearchBudget{}.edges,
         "Find batched neighbor pairs on CPU");
 }

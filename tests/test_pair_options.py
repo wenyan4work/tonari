@@ -315,7 +315,7 @@ def test_boolean_options_require_bool(option: str) -> None:
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+@pytest.mark.skipif("not torch.cuda.is_available()", reason="CUDA is unavailable")
 @pytest.mark.parametrize(
     ("n_atoms", "algorithm"), [(12, "brute_force"), (256, "cell_list")]
 )
@@ -360,7 +360,7 @@ def test_cuda_brute_force_and_cell_paths_match_cpu_and_reference(
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+@pytest.mark.skipif("not torch.cuda.is_available()", reason="CUDA is unavailable")
 @pytest.mark.parametrize("half_list", [False, True])
 @pytest.mark.parametrize("include_self", [False, True])
 def test_cuda_auto_fallback_preserves_pair_options(

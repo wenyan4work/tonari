@@ -12,6 +12,7 @@ if TYPE_CHECKING:
 
 _VALID_QUANTITIES = frozenset("ijPSdD")
 _Algorithm = Literal["auto", "brute_force", "cell_list"]
+_Precision = Literal["native", "robust"]
 _VALID_ALGORITHMS = frozenset(("auto", "brute_force", "cell_list"))
 
 
@@ -25,6 +26,7 @@ def neighbor_list(
     batch_ptr: Tensor | None = None,
     *,
     algorithm: _Algorithm = "auto",
+    precision: _Precision = "native",
     cpu_threads: int | None = None,
     sorted: bool = False,
     half_list: bool = False,
@@ -42,6 +44,7 @@ def neighbor_list(
     batch_ptr: NDArray[np.int64] | None = None,
     *,
     algorithm: _Algorithm = "auto",
+    precision: _Precision = "native",
     cpu_threads: int | None = None,
     sorted: bool = False,
     half_list: bool = False,
@@ -58,6 +61,7 @@ def neighbor_list(
     batch_ptr: Tensor | np.ndarray | None = None,
     *,
     algorithm: _Algorithm = "auto",
+    precision: _Precision = "native",
     cpu_threads: int | None = None,
     sorted: bool = False,
     half_list: bool = False,
@@ -97,6 +101,11 @@ def neighbor_list(
             appropriate method. ``"brute_force"`` exhaustively checks every
             relevant atom pair. ``"cell_list"`` partitions space so that atoms
             only inspect nearby regions.
+        precision: ``"native"`` (default) retains the historical input-dtype
+            cutoff pathway. ``"robust"`` on CPU determines topology by exact
+            arithmetic on the represented inputs and binary64 cutoff, with
+            equality excluded. Returned geometry keeps the input dtype; a
+            rounded distance may equal the cutoff for an exact inside pair.
         cpu_threads: Number of CPU threads used by this call, including the
             calling thread. A positive integer explicitly selects the thread
             count. ``None`` uses the conservative CPU default of one thread and
@@ -183,6 +192,10 @@ def neighbor_list(
         raise TypeError("algorithm must be a string")
     if algorithm not in _VALID_ALGORITHMS:
         raise ValueError("algorithm must be 'auto', 'brute_force', or 'cell_list'")
+    if not isinstance(precision, str):
+        raise TypeError("precision must be a string")
+    if precision not in ("native", "robust"):
+        raise ValueError("precision must be 'native' or 'robust'")
     if cpu_threads is not None:
         if isinstance(cpu_threads, bool) or not isinstance(cpu_threads, int):
             raise TypeError("cpu_threads must be an integer or None")
@@ -205,6 +218,7 @@ def neighbor_list(
             cutoff,
             cast(np.ndarray | None, batch_ptr),
             algorithm=algorithm,
+            precision=precision,
             cpu_threads=cpu_threads,
             sorted=sorted,
             half_list=half_list,
@@ -226,6 +240,7 @@ def neighbor_list(
                 cutoff,
                 cast(torch.Tensor | None, batch_ptr),
                 algorithm=algorithm,
+                precision=precision,
                 cpu_threads=cpu_threads,
                 sorted=sorted,
                 half_list=half_list,

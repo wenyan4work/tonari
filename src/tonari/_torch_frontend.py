@@ -1,11 +1,10 @@
 from __future__ import annotations
 
-from math import isfinite
-
 import torch
 from torch import Tensor
 
 from ._extensions import load_torch_cpu, load_torch_cuda
+from ._validation import positive_finite_cutoff
 
 
 def _require_torch_tensors(
@@ -71,7 +70,7 @@ def validate_torch_inputs(
         raise ValueError(
             "positions, cell, pbc, and batch_ptr must be on the same device"
         )
-    if not isfinite(cutoff) or cutoff <= 0:
+    if not positive_finite_cutoff(cutoff):
         raise ValueError("cutoff must be finite and positive")
 
 
@@ -114,6 +113,7 @@ def neighbor_list_torch(
     batch_ptr: Tensor | None,
     *,
     algorithm: str,
+    precision: str,
     cpu_threads: int | None,
     sorted: bool,
     half_list: bool,
@@ -136,6 +136,8 @@ def neighbor_list_torch(
         algorithm,
     )
     if positions.is_cuda:
+        if precision == "robust":
+            raise ValueError("precision='robust' is currently supported on CPU only")
         if cpu_threads is not None:
             raise ValueError("cpu_threads only applies to CPU inputs")
         try:
@@ -151,7 +153,7 @@ def neighbor_list_torch(
                 f"the Torch CPU provider is unavailable: {error}"
             ) from error
         pair_indices, cell_shifts = backend.neighbor_list(
-            *arguments, 1 if cpu_threads is None else cpu_threads
+            *arguments, 1 if cpu_threads is None else cpu_threads, precision
         )
     return _select_torch_quantities(
         quantities, positions, cell, batch_ptr, pair_indices, cell_shifts

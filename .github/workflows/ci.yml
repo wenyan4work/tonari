@@ -46,17 +46,16 @@ jobs:
           enable-cache: true
 
       - name: Install project
-        run: uv sync --locked --group dev --python ${{ matrix.python-version }}
+        run: uv sync --locked --python ${{ matrix.python-version }}
 
       - name: Check lock file
         if: matrix.python-version == '3.12'
         run: uv lock --check
 
-      - name: Run Ruff
+      - name: Run pre-commit checks
         if: matrix.python-version == '3.12'
         run: |
-          uv run ruff check src tests benchmarks scripts
-          uv run ruff format --check src tests benchmarks scripts
+          uv run --locked --no-sync pre-commit run --all-files
 
       - name: Build reusable CMake core
         if: matrix.python-version == '3.12'
@@ -84,16 +83,12 @@ jobs:
           uv pip install --python .venv/bin/python --reinstall --no-deps dist/ci/*.whl
           .venv/bin/python -c "from tonari import _extensions; _extensions.load_numpy_cpu(); _extensions.load_torch_cpu()"
 
-      - name: Run mypy
-        if: matrix.python-version == '3.12'
-        run: uv run --no-sync mypy src tests/typecheck_api.py
-
       - name: Check Markdown formatting
         if: matrix.python-version == '3.12'
         run: npx --yes prettier@3.8.3 --check --prose-wrap never '**/*.md'
 
       - name: Run tests
-        run: uv run --no-sync pytest -q -m "not cuda"
+        run: uv run --locked --no-sync pytest -q -m "not cuda"
 
   cuda:
     name: CUDA
@@ -118,7 +113,7 @@ jobs:
           enable-cache: true
 
       - name: Install project
-        run: uv sync --locked --group dev --python 3.12
+        run: uv sync --locked --reinstall-package tonari --python 3.12
 
       - name: Run tests
-        run: uv run pytest -q
+        run: uv run --locked --no-sync pytest -q

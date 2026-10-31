@@ -10,14 +10,21 @@ Tonari uses CMake as the only native build description and scikit-build-core as 
 ## Regular and editable installs
 
 ```bash
-# Default CUDA build
-python -m pip install .
-python -m pip install --editable .
+# Default CUDA development build (editable, .venv, Python 3.12)
+uv sync --locked
 
-# Explicit CPU-only build
-BUILD_CUDA=0 python -m pip install .
-BUILD_CUDA=0 python -m pip install --editable .
+# Explicit CPU-only development build
+BUILD_CUDA=0 uv sync --locked
+
+# Rebuild when changing the provider mode or PyTorch/CUDA environment
+BUILD_CUDA=1 uv sync --locked --reinstall-package tonari
+
+# Commit hooks use the development tools pinned in uv.lock
+uv run --locked --no-sync pre-commit install
+uv run --locked --no-sync pre-commit run --all-files
 ```
+
+The default `dev` dependency group includes lint, test, and example dependencies. Use `uv sync --locked --no-dev` for runtime dependencies only, add `--group examples` for the point-cloud reference, or add `--group data` for data preparation. Manage dependencies with `uv add`/`uv remove`, then commit both `pyproject.toml` and the generated `uv.lock`. After syncing, use `uv run --locked --no-sync` to run commands in the managed environment. To install a regular package outside this workflow, `python -m pip install .` and `python -m pip install --editable .` remain supported.
 
 `BUILD_CUDA` accepts only `0` or `1`. The default build fails with an actionable error if the build environment contains CPU-only PyTorch or no CUDA compiler; it never silently produces a CPU build. `BUILD_CUDA=0` controls Tonari's provider set and does not select the PyTorch distribution. Reinstall after changing this option, the PyTorch major/minor version, or the PyTorch CUDA runtime.
 
@@ -26,8 +33,8 @@ Editable installations keep Python sources in `src/tonari` and compiled/generate
 ## Wheel builds
 
 ```bash
-BUILD_CUDA=0 python -m build --wheel
-python -m build --wheel
+BUILD_CUDA=0 uv build --wheel
+uv build --wheel
 ```
 
 The wheel is assembled from CMake install rules. It contains `_numpy_cpu`, `_torch_cpu`, optional `_torch_cuda`, and a generated `tonari._build_info` module alongside the Python sources. The metadata records the exact PyTorch package version, PyTorch CUDA runtime, local CUDA toolkit version, and whether the CUDA provider was built. Provider loading accepts PyTorch patch updates within the same major/minor line and requires the CUDA runtime to match for the CUDA provider.
@@ -37,7 +44,7 @@ The wheel is assembled from CMake install rules. It contains `_numpy_cpu`, `_tor
 CMake reads PyTorch's native include/library layout and libstdc++ ABI directly from the selected build-environment package. CUDA code generation defaults to the visible build device. Set CMake's standard `CUDAARCHS` environment variable when producing a wheel for other machines or a deliberate deployment baseline, for example:
 
 ```bash
-CUDAARCHS="80-real;90-real;120" python -m build --wheel
+CUDAARCHS="80-real;90-real;120" uv build --wheel
 ```
 
 Numeric entries without a suffix emit both real code and PTX; `-real` and `-virtual` select one form explicitly. Each extra architecture increases build time and wheel size. The supported values are constrained by the local toolkit. Tonari requires the toolkit and PyTorch CUDA runtime to use the same major version; a minor toolkit update is accepted.

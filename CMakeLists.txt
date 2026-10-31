@@ -8,7 +8,7 @@ endif()
 
 find_package(Threads REQUIRED)
 
-add_library(tonari_geometry STATIC csrc/core/geometry.cpp)
+add_library(tonari_geometry STATIC csrc/core/geometry.cpp csrc/core/robust_geometry.cpp csrc/core/robust_partition.cpp)
 add_library(tonari::geometry ALIAS tonari_geometry)
 target_compile_features(tonari_geometry PUBLIC cxx_std_20)
 target_include_directories(
@@ -16,13 +16,23 @@ target_include_directories(
 set_target_properties(tonari_geometry PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(
-  tonari_cpu STATIC csrc/core/neighbors_cpu.cpp csrc/core/thread_pool.cpp)
+  tonari_cpu STATIC csrc/core/neighbors_cpu.cpp csrc/core/robust_neighbors_cpu.cpp csrc/core/thread_pool.cpp)
 add_library(tonari::cpu ALIAS tonari_cpu)
 target_compile_features(tonari_cpu PUBLIC cxx_std_20)
 target_include_directories(
   tonari_cpu PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/csrc/core>)
 target_link_libraries(tonari_cpu PUBLIC tonari::geometry Threads::Threads)
 set_target_properties(tonari_cpu PROPERTIES POSITION_INDEPENDENT_CODE ON)
+
+# Certified intervals require ordinary IEEE arithmetic and explicit rounding
+# boundaries, even when an embedding project enables contraction/fast-math.
+if(MSVC)
+  set_source_files_properties(csrc/core/robust_geometry.cpp csrc/core/robust_partition.cpp csrc/core/robust_neighbors_cpu.cpp csrc/numpy/robust_bindings.cpp
+    PROPERTIES COMPILE_OPTIONS "/fp:strict")
+else()
+  set_source_files_properties(csrc/core/robust_geometry.cpp csrc/core/robust_partition.cpp csrc/core/robust_neighbors_cpu.cpp csrc/numpy/robust_bindings.cpp
+    PROPERTIES COMPILE_OPTIONS "-fno-fast-math;-ffp-contract=off")
+endif()
 
 option(
   TONARI_BUILD_PYTHON
@@ -137,7 +147,7 @@ if(TONARI_BUILD_PYTHON)
       PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
   endfunction()
 
-  pybind11_add_module(_numpy_cpu MODULE csrc/numpy/bindings.cpp)
+  pybind11_add_module(_numpy_cpu MODULE csrc/numpy/bindings.cpp csrc/numpy/robust_bindings.cpp)
   target_link_libraries(_numpy_cpu PRIVATE tonari::cpu)
 
   Python_add_library(

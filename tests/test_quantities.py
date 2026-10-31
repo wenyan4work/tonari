@@ -116,7 +116,7 @@ def test_torch_distances_and_displacements_preserve_autograd(
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+@pytest.mark.skipif("not torch.cuda.is_available()", reason="CUDA is unavailable")
 def test_cuda_quantities_match_cpu() -> None:
     positions = torch.tensor([[0.1, 0.0, 0.0], [0.9, 0.0, 0.0]], dtype=torch.float64)
     cell = torch.diag(torch.tensor([1.0, 4.0, 4.0], dtype=torch.float64))

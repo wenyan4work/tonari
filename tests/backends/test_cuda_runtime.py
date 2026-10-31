@@ -9,7 +9,7 @@ from tonari import neighbor_list
 
 pytestmark = [
     pytest.mark.cuda,
-    pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable"),
+    pytest.mark.skipif("not torch.cuda.is_available()", reason="CUDA is unavailable"),
 ]
 
 

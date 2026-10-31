@@ -129,7 +129,7 @@ def test_cpu_cell_list_handles_large_common_lattice_translation() -> None:
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+@pytest.mark.skipif("not torch.cuda.is_available()", reason="CUDA is unavailable")
 @pytest.mark.parametrize("algorithm", ["auto", "brute_force", "cell_list"])
 def test_cuda_algorithms_match_reference(algorithm: str) -> None:
     positions, cell, pbc, batch_ptr = periodic_batch()
@@ -159,7 +159,7 @@ def test_cuda_algorithms_match_reference(algorithm: str) -> None:
 
 
 @pytest.mark.cuda
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA is unavailable")
+@pytest.mark.skipif("not torch.cuda.is_available()", reason="CUDA is unavailable")
 def test_forced_cuda_cell_list_reports_an_unsupported_layout() -> None:
     positions = torch.zeros((256, 3), device="cuda")
     positions[:, 0] = torch.arange(256, device="cuda") * 10000.0

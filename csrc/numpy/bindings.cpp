@@ -1,4 +1,5 @@
 #include "../core/neighbors_cpu.h"
+#include "../core/robust_neighbors_cpu.h"
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
@@ -13,11 +14,13 @@
 
 namespace py = pybind11;
 
+void bind_robust(py::module_& module);
+
 
 namespace {
 
 template <typename scalar_t>
-std::pair<py::array, py::array> neighbor_list_typed(
+py::tuple neighbor_list_typed(
     const py::array& positions,
     const py::array& batch_ptr,
     const py::array& cell,
@@ -26,7 +29,10 @@ std::pair<py::array, py::array> neighbor_list_typed(
     bool half_list,
     bool include_self,
     neighbor_search::Algorithm algorithm,
-    int64_t num_threads) {
+    int64_t num_threads,
+    const std::string& precision,
+    neighbor_search::SearchBudget budget,
+    bool diagnostics) {
     const auto position_info = positions.request();
     const auto batch_ptr_info = batch_ptr.request();
     const auto cell_info = cell.request();
@@ -34,7 +40,12 @@ std::pair<py::array, py::array> neighbor_list_typed(
     neighbor_search::PairBuffers pairs;
     {
         py::gil_scoped_release release;
-        pairs = neighbor_search::neighbor_list_cpu<scalar_t>(
+        auto search = [&](auto p, auto b, auto c, auto f, double r, auto m, auto a, int64_t t, auto limit) {
+            if (precision == "robust")
+                return neighbor_search::robust_neighbor_list_cpu<scalar_t>(p, b, c, f, r, m, a, t, limit);
+            return neighbor_search::neighbor_list_cpu<scalar_t>(p, b, c, f, r, m, a, t);
+        };
+        pairs = search(
             std::span(
                 static_cast<const scalar_t*>(position_info.ptr),
                 static_cast<size_t>(position_info.size)),
@@ -50,7 +61,8 @@ std::pair<py::array, py::array> neighbor_list_typed(
             cutoff,
             neighbor_search::pair_mode(half_list, include_self),
             algorithm,
-            num_threads);
+            num_threads,
+            budget);
     }
 
     neighbor_search::require_search(
@@ -74,11 +86,22 @@ std::pair<py::array, py::array> neighbor_list_typed(
                 3 * static_cast<size_t>(n_pairs)),
             num_threads);
     }
-    return {std::move(pair_indices), std::move(cell_shifts)};
+    if (diagnostics) {
+        py::dict stats;
+        stats["candidates"] = pairs.candidates;
+        stats["exact_resolutions"] = pairs.exact_resolutions;
+        stats["brute_force_sources"] = pairs.brute_force_sources;
+        stats["cell_list_sources"] = pairs.cell_list_sources;
+        stats["images"] = pairs.images;
+        stats["target_nodes"] = pairs.target_nodes;
+        stats["edges"] = pairs.pair_count;
+        return py::make_tuple(std::move(pair_indices), std::move(cell_shifts), std::move(stats));
+    }
+    return py::make_tuple(std::move(pair_indices), std::move(cell_shifts));
 }
 
 
-std::pair<py::array, py::array> neighbor_list(
+py::tuple neighbor_list(
     const py::array& positions,
     const py::array& batch_ptr,
     const py::array& cell,
@@ -87,7 +110,12 @@ std::pair<py::array, py::array> neighbor_list(
     bool half_list,
     bool include_self,
     const std::string& algorithm,
-    int64_t num_threads) {
+    int64_t num_threads,
+    const std::string& precision,
+    int64_t max_images,
+    int64_t max_nodes,
+    int64_t max_edges,
+    bool diagnostics) {
     const auto require_contiguous = [](const py::array& array, const char* name) {
         if ((array.flags() & py::array::c_style) == 0) {
             throw py::value_error(std::string(name) + " must be C-contiguous");
@@ -106,6 +134,8 @@ std::pair<py::array, py::array> neighbor_list(
     if (!cell.dtype().is(positions.dtype())) {
         throw py::value_error("cell and positions must have the same dtype");
     }
+    neighbor_search::require_input(precision == "native" || precision == "robust",
+        "precision must be native or robust");
     const neighbor_search::Algorithm parsed_algorithm =
         neighbor_search::parse_algorithm(algorithm);
     if (positions.dtype().is(py::dtype::of<float>())) {
@@ -118,7 +148,10 @@ std::pair<py::array, py::array> neighbor_list(
             half_list,
             include_self,
             parsed_algorithm,
-            num_threads);
+            num_threads,
+            precision,
+            {max_images, max_nodes, max_edges},
+            diagnostics);
     }
     if (positions.dtype().is(py::dtype::of<double>())) {
         return neighbor_list_typed<double>(
@@ -130,7 +163,10 @@ std::pair<py::array, py::array> neighbor_list(
             half_list,
             include_self,
             parsed_algorithm,
-            num_threads);
+            num_threads,
+            precision,
+            {max_images, max_nodes, max_edges},
+            diagnostics);
     }
     throw py::value_error("positions must have dtype float32 or float64");
 }
@@ -139,8 +175,17 @@ std::pair<py::array, py::array> neighbor_list(
 
 
 PYBIND11_MODULE(_numpy_cpu, module) {
+    bind_robust(module);
     module.def(
         "neighbor_list",
         &neighbor_list,
+        py::arg("positions"), py::arg("batch_ptr"), py::arg("cell"), py::arg("pbc"),
+        py::arg("cutoff"), py::arg("half_list"), py::arg("include_self"),
+        py::arg("algorithm"), py::arg("num_threads"),
+        py::arg("precision") = "native",
+        py::arg("max_images") = neighbor_search::SearchBudget{}.images,
+        py::arg("max_nodes") = neighbor_search::SearchBudget{}.nodes,
+        py::arg("max_edges") = neighbor_search::SearchBudget{}.edges,
+        py::arg("diagnostics") = false,
         "Find batched neighbor pairs from NumPy arrays");
 }

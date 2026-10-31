@@ -21,6 +21,14 @@ struct PairBuffer {
 struct PairBuffers {
     std::variant<PairBuffer, std::vector<PairBuffer>> storage;
     size_t pair_count = 0;
+    // Per-call robust diagnostics; native search leaves these zero. No global
+    // counters or scratch state are shared by concurrent searches.
+    uint64_t candidates = 0;
+    uint64_t exact_resolutions = 0;
+    uint64_t brute_force_sources = 0;
+    uint64_t cell_list_sources = 0;
+    uint64_t images = 0;
+    uint64_t target_nodes = 0;
 };
 
 

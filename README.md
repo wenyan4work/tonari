@@ -67,14 +67,19 @@ For a Batch, concatenate all positions and use `batch_ptr` to mark structure bou
 The project builds its native code with CMake and packages it with scikit-build-core. Source installation requires Python 3.11–3.14, PyTorch, and a C++20 compiler. NumPy and Torch CPU support are always built. CUDA support is built by default and requires a CUDA-enabled PyTorch installation and a local CUDA toolkit containing `nvcc`.
 
 ```bash
-# NumPy, Torch CPU, and Torch CUDA (default)
-python -m pip install .
+# Editable development environment in .venv (CUDA enabled by default)
+uv sync --locked
 
 # NumPy and Torch CPU only
-BUILD_CUDA=0 python -m pip install .
+BUILD_CUDA=0 uv sync --locked
+
+# Install the locked development checks as commit hooks
+uv run --locked --no-sync pre-commit install
 ```
 
-The default build fails instead of silently falling back when CUDA prerequisites are unavailable. Reinstall tonari after changing the PyTorch major/minor version or CUDA runtime. See [Source builds](docs/source-builds.md) for editable installs, build metadata, and CI behavior.
+Development uses Python 3.12 from `.python-version`; uv resolves the shared environment from `uv.lock`. The `dev` group includes lint, test, and example dependencies; add `--group data` for data preparation. Run tools through `uv run --locked --no-sync` after syncing.
+
+The default build fails instead of silently falling back when CUDA prerequisites are unavailable. Use `uv sync --locked --reinstall-package tonari` after changing `BUILD_CUDA`, the PyTorch major/minor version, or CUDA runtime. See [Source builds](docs/source-builds.md) for editable installs, build metadata, and CI behavior.
 
 ## Examples
 

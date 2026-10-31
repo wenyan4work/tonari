@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-from math import isfinite
-
 import numpy as np
 
 from ._extensions import load_numpy_cpu
+from ._validation import positive_finite_cutoff
 
 
 def _require_numpy_arrays(
@@ -62,7 +61,7 @@ def _validate_numpy_inputs(
         raise ValueError("cell and positions must have the same dtype")
     if pbc.shape != (batch_ptr.size - 1, 3) or pbc.dtype != np.bool_:
         raise ValueError("pbc must be bool with shape (B, 3)")
-    if not isfinite(cutoff) or cutoff <= 0:
+    if not positive_finite_cutoff(cutoff):
         raise ValueError("cutoff must be finite and positive")
 
 
@@ -107,6 +106,7 @@ def neighbor_list_numpy(
     batch_ptr: np.ndarray | None,
     *,
     algorithm: str,
+    precision: str,
     cpu_threads: int | None,
     sorted: bool,
     half_list: bool,
@@ -134,6 +134,7 @@ def neighbor_list_numpy(
         include_self,
         algorithm,
         1 if cpu_threads is None else cpu_threads,
+        precision,
     )
     return _select_numpy_quantities(
         quantities, positions, cell, batch_ptr, pair_indices, cell_shifts
