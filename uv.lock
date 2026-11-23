@@ -1549,17 +1549,19 @@ wheels = [
 ]
 
 [[package]]
-name = "tonari-verification"
+name = "tonari"
 version = "0.1.0"
-source = { virtual = "." }
+source = { editable = "." }
+dependencies = [
+    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
+    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
+]
 
 [package.dev-dependencies]
 data = [
     { name = "pyarrow" },
 ]
 dev = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pre-commit" },
     { name = "pre-commit-hooks" },
     { name = "pymatgen" },
@@ -1570,8 +1572,6 @@ dev = [
     { name = "scipy", version = "1.18.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
 examples = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "scipy", version = "1.17.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "scipy", version = "1.18.0", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
@@ -1581,8 +1581,6 @@ lint = [
     { name = "ruff" },
 ]
 test = [
-    { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
-    { name = "numpy", version = "2.5.1", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pymatgen" },
     { name = "pymatgen-core" },
     { name = "pytest" },
@@ -1591,11 +1589,11 @@ test = [
 ]
 
 [package.metadata]
+requires-dist = [{ name = "numpy", specifier = ">=2" }]
 
 [package.metadata.requires-dev]
 data = [{ name = "pyarrow", specifier = "==25.0.0" }]
 dev = [
-    { name = "numpy", specifier = ">=2" },
     { name = "pre-commit", specifier = ">=4.3,<5" },
     { name = "pre-commit-hooks", specifier = ">=6,<7" },
     { name = "pymatgen", specifier = "==2026.9.24" },
@@ -1604,17 +1602,13 @@ dev = [
     { name = "ruff", specifier = ">=0.17.3,<0.18" },
     { name = "scipy", specifier = ">=1.16,<2" },
 ]
-examples = [
-    { name = "numpy", specifier = ">=2" },
-    { name = "scipy", specifier = ">=1.16,<2" },
-]
+examples = [{ name = "scipy", specifier = ">=1.16,<2" }]
 lint = [
     { name = "pre-commit", specifier = ">=4.3,<5" },
     { name = "pre-commit-hooks", specifier = ">=6,<7" },
     { name = "ruff", specifier = ">=0.17.3,<0.18" },
 ]
 test = [
-    { name = "numpy", specifier = ">=2" },
     { name = "pymatgen", specifier = "==2026.9.24" },
     { name = "pymatgen-core", specifier = "==2026.9.23" },
     { name = "pytest", specifier = "==9.1.1" },

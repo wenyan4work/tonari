@@ -37,11 +37,12 @@ jobs:
         run: bash scripts/check_native.sh "${{ matrix.preset }}"
       - uses: actions/upload-artifact@v4
         with:
+          include-hidden-files: true
           name: qualification-${{ matrix.preset }}
           path: |
-            build/${{ matrix.preset }}/compile_commands.json
-            build/${{ matrix.preset }}/results.xml
-            build/${{ matrix.preset }}/Testing/Temporary/LastTest.log
+            .artifacts/${{ matrix.preset }}/compile_commands.json
+            .artifacts/${{ matrix.preset }}/results.xml
+            .artifacts/${{ matrix.preset }}/Testing/Temporary/LastTest.log
 
   compatibility:
     runs-on: ubuntu-latest
@@ -66,7 +67,7 @@ jobs:
       - run: uv sync --locked --python 3.12.14
       - run: uv lock --check
       - run: uv run --locked --no-sync pre-commit run --all-files
-      - run: uv run --locked --no-sync pytest -q
+      - run: uv run --locked --no-sync pytest -q -m "not cuda" --basetemp=.artifacts/pytest-tmp
   cuda:
     if: vars.TONARI_CUDA_RUNNER == 'true'
     runs-on: [self-hosted, linux, x64, cuda]
@@ -92,13 +93,24 @@ jobs:
           nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total --format=csv
           if [[ "${{ matrix.preset }}" == cuda-mpi ]]; then mpichversion | grep 'MPICH Version:.*4.3.2'; fi
       - run: bash scripts/check_native.sh "${{ matrix.preset }}"
+      - uses: astral-sh/setup-uv@v8.2.0
+        if: matrix.preset == 'cuda'
+        with:
+          version: '0.12.17'
+      - name: Test the CUDA Python interface
+        if: matrix.preset == 'cuda'
+        run: |
+          uv sync --locked --python 3.12.14 --reinstall-package tonari -Ccmake.define.TONARI_BUILD_CUDA=ON
+          uv run --locked --no-sync python -c 'import tonari; assert tonari.cuda_enabled'
+          uv run --locked --no-sync pytest -q -m cuda --basetemp=.artifacts/pytest-cuda-tmp
       - uses: actions/upload-artifact@v4
         with:
+          include-hidden-files: true
           name: qualification-${{ matrix.preset }}
           path: |
-            build/${{ matrix.preset }}/compile_commands.json
-            build/${{ matrix.preset }}/results.xml
-            build/${{ matrix.preset }}/Testing/Temporary/LastTest.log
+            .artifacts/${{ matrix.preset }}/compile_commands.json
+            .artifacts/${{ matrix.preset }}/results.xml
+            .artifacts/${{ matrix.preset }}/Testing/Temporary/LastTest.log
 
   cluster:
     if: github.event_name == 'workflow_dispatch' && vars.TONARI_CLUSTER_RUNNER == 'true'
@@ -120,14 +132,15 @@ jobs:
         shell: bash
         run: |
           set -eo pipefail
-          mpiexec -f "$HOSTFILE" -n "$RANKS" "$PWD/build/cuda-mpi/tests/native/check_mpi" \
-            --cuda --require-distinct-gpus --require-multiple-nodes | tee build/cuda-mpi/distributed.log
-          mpiexec -f "$HOSTFILE" -n "$RANKS" "$PWD/build/cuda-mpi/tests/native/mpi_capacity" \
-            --atoms-per-rank="$ATOMS_PER_RANK" --require-multiple-nodes | tee build/cuda-mpi/capacity.log
+          mpiexec -f "$HOSTFILE" -n "$RANKS" "$PWD/.artifacts/cuda-mpi/tests/native/check_mpi" \
+            --cuda --require-distinct-gpus --require-multiple-nodes | tee .artifacts/cuda-mpi/distributed.log
+          mpiexec -f "$HOSTFILE" -n "$RANKS" "$PWD/.artifacts/cuda-mpi/tests/native/mpi_capacity" \
+            --atoms-per-rank="$ATOMS_PER_RANK" --require-multiple-nodes | tee .artifacts/cuda-mpi/capacity.log
       - uses: actions/upload-artifact@v4
         with:
+          include-hidden-files: true
           name: cluster-qualification
           path: |
-            build/cuda-mpi/compile_commands.json
-            build/cuda-mpi/distributed.log
-            build/cuda-mpi/capacity.log
+            .artifacts/cuda-mpi/compile_commands.json
+            .artifacts/cuda-mpi/distributed.log
+            .artifacts/cuda-mpi/capacity.log

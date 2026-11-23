@@ -39,7 +39,7 @@ The 14 Bravais types are classes, not 14 isolated cell geometries [E1]. “All c
 | Arbitrary partial periodicity | Accept any subset of the three cell vectors as periodic, including no active rows and all three active rows. Inactive rows may be singular or zero and generate no images. |
 | CPU and GPU | Provide standalone C++ CPU search and CUDA GPU search for one structure or a batch, with the same complete atom-image contract. A CPU-only build requires no CUDA toolkit or runtime. |
 | MPI | Provide a separately linkable MPI adapter for CPU and CUDA ranks. Support distribution of whole structures and replicated or spatial search within one structure. |
-| Native dependencies | The local search uses the C++ standard library on CPU and adds only CUDA toolkit libraries for the GPU backend. The MPI adapter links MPI. The expansion requires no PyTorch dependency. Python, NumPy, and other reference utilities are confined to tests and examples. |
+| Native dependencies | The local search uses the C++ standard library on CPU and adds only CUDA toolkit libraries for the GPU backend. The MPI adapter links MPI. The optional NumPy Python binding calls the native search. SciPy and pymatgen serve as independent references. |
 | FP32 and FP64 | Accept FP32 and FP64 Cartesian coordinates and cell vectors on both backends and through MPI. Preserve the input scalar type in floating outputs and use a binary64 cutoff. |
 | Unified interface and clear internals | Use one typed C++ interface for local CPU and CUDA search with shared input, options, result, and error contracts. Reuse those contracts in MPI and keep geometry, search backends, and transport separate. |
 
@@ -58,27 +58,11 @@ These requirements apply to reference adapters, candidate generation, all suppor
 
 Revision 2.0 retains the named periodic-range regressions as acceptance criteria for the standalone design. Section 15 defines the revised implementation tasks.
 
-## 2. Audited baseline and consequences
+## 2. Native implementation
 
-The following are source observations at the pinned commit, not proposed new behavior [R1–R9].
+Cell vectors are rows, and shifts translate the target in the original basis. Active periodic rows must be independent for nonempty structures. The CPU and CUDA backends certify image bounds on the host and classify candidates with adaptive exact predicates. The CUDA backend resolves ambiguous candidates on the GPU. The MPI adapter reuses the explicit-image entry points for spatial and replicated search.
 
-| Existing behavior or implementation | Consequence for this plan |
-| --- | --- |
-| The pinned `neighbor_list` API accepts NumPy or Torch arrays, with one device per Torch call | Use it as a historical comparison for the standalone C++ API and its explicit CPU, CUDA, and MPI execution choices |
-| Cell vectors are rows; public shifts translate the target | All formulas, oracle adapters, and distributed mappings MUST use the same convention |
-| The cutoff is strict; multiple periodic images and nonzero-shift self-images are retained | Minimum-image-only implementations are not equivalent |
-| Half-list selection is the lexicographically smaller directed key | Preserve the existing negative-first-nonzero-shift convention for periodic self-images |
-| Active periodic rows must be independent, but inactive rows and the full matrix may be singular | A full `3 x 3` inverse cannot be required for every input |
-| CUDA bindings copy cell/PBC/batch metadata to the CPU, construct periodic metadata, and transfer it back | Measure and later amortize this overhead; do not assume the current path is fully GPU-resident |
-| The host geometry uses a one-sided Jacobi construction with extended intermediates; GPU duals are then cast to input dtype | Reuse the intent of stable active-subspace geometry, but certify bounds and avoid low-precision wrapping in robust modes |
-| CUDA brute force uses count/write passes; the cell-list implementation uses Cartesian bins, explicit images, and linked image nodes | Retain a simple baseline; add a reusable source-subset/target-image kernel before distributed work |
-| CUDA cell-list execution may reject/fall back for unwrapped representatives or excessive grids | These are existing performance limitations, not justification to silently miss pairs |
-| The pinned Torch reference repeats wrapping and dual-norm image enumeration | Retain its recorded results for historical comparison and use independent oracles for standalone qualification |
-| Local pair indices are int64; returned shifts are int32; several current CUDA node/schedule bounds are narrower | Preserve public types and make every narrowing/limit explicit; use int64 global identities and counts |
-
-The current code's 27-neighbor **Cartesian-bin** stencil is not itself evidence of an incorrect triclinic algorithm. With explicit images and appropriate bin width, that stencil is geometrically legitimate. It must not be confused with examining only 27 **periodic images**, which is insufficient for general small or skew cells.
-
-The pinned baseline has a `2^24` aggregate image-shift budget and implementation-specific int32 node, wrap, and schedule restrictions [R4, R5]. The standalone implementation MUST report the actual limiting resource and keep its limits independent of the supported cell shapes.
+Python callers use the same CPU and CUDA implementations through one NumPy interface. Qualification checks this interface against frozen fixtures. A benchmark runner compares complete atom-image keys with independently translated SciPy `cKDTree` images and the pymatgen adapter.
 
 ## 3. Normative mathematical contract
 
@@ -643,7 +627,7 @@ Build and install native CMake targets using C++20 with the following dependency
 | `tonari::cuda` | CUDA execution, memory management, candidate generation and output assembly | Shared native implementation and CUDA toolkit libraries |
 | `tonari::mpi` | Communicator lifecycle, migration, halo exchange, and explicit result gathering | MPI and the native search backend selected by the application |
 
-A consumer MUST be able to configure, build, install, and link the CPU target with CUDA, MPI, tests, and examples disabled. Enabling CUDA adds the CUDA target. Enabling MPI adds the adapter and works in either a CPU-only or a CUDA build. Installed headers and exported target dependencies follow the same boundaries. Python and third-party reference utilities appear only in test and example targets. The production library exposes topology, optional geometry, and ownership mappings for downstream consumers to use in their own calculations.
+A consumer MUST be able to configure, build, install, and link the CPU target with CUDA, MPI, tests, and examples disabled. Enabling CUDA adds the CUDA target. Enabling MPI adds the adapter and works in either a CPU-only or a CUDA build. Installed headers and exported target dependencies follow the same boundaries. An optional Python extension links the local native search. Reference utilities remain outside the native targets and Python runtime dependencies. The production library exposes topology, optional geometry, and ownership mappings for downstream consumers to use in their own calculations.
 
 Keep validation and public types at the interface boundary. Keep periodic geometry, integer image mappings, cutoff semantics, and pair policy in shared native code. CPU and CUDA may use distinct execution and storage layouts behind that contract. Each backend MUST accept a source subset and explicit target-image records for MPI. Generate the halo once, and test the local explicit-image search separately from transport and partitioning.
 
@@ -788,7 +772,7 @@ For each experiment publish the hypothesis, tested workloads, precision contract
 | Backend parity | Standalone C++ CPU and CUDA, FP32 and FP64, brute force, cell list and auto, pair and ordering options | CPU per PR. Required CUDA jobs for affected changes and release. |
 | Property/adversarial | Continuous metrics, unimodular shears, representatives, boundary shells, metamorphic checks | Nightly seeded campaigns; minimized failures promoted to deterministic suite |
 | Distributed | MPI with 1, 2, 3, and 4 CPU or CUDA ranks. Cover empty ranks, permutations, partial PBC, multi-image halos, and migration. | CPU MPI per relevant PR. CUDA MPI and a multi-node run before release. |
-| Dependency isolation | Build, install, and link a minimal native consumer for CPU-only, CUDA, CPU+MPI, and CUDA+MPI configurations with Python and PyTorch absent | CPU-only per PR. All configurations before release. |
+| Dependency isolation | Build, install, and link a minimal native consumer for CPU-only, CUDA, CPU+MPI, and CUDA+MPI configurations with Python absent | CPU-only per PR. All configurations before release. |
 | Precision | Error-interval containment and exact robust key equality for every enabled screen | Required on each supported architecture/compute mode |
 | Runtime/safety | Nondefault streams, concurrent plans, allocator reuse, malformed inputs, failed ranks/timeouts, native sanitizers | Nightly/release with targeted PR cases |
 | Performance | Stable microbenchmarks and complete API/distributed timings | Dedicated controlled hardware, not noisy ordinary unit-test workers |
@@ -830,7 +814,7 @@ Per-test summaries MUST report the requirement IDs, input radius, active edge le
 
 ### 14.1 Workloads and timing boundaries
 
-Maintain separate families: small molecular batches; mixed periodic crystal batches; homogeneous large bulk; skew/poor-basis bulk; slabs/wires with vacuum; clustered/heterogeneous systems; and large cutoffs with many images. Scale atom count and output count independently when possible. Use the existing benchmark corpus as a baseline, not as the entire representativeness argument [R1].
+Maintain separate families: small molecular batches; mixed periodic crystal batches; homogeneous large bulk; skew/poor-basis bulk; slabs/wires with vacuum; clustered/heterogeneous systems; and large cutoffs with many images. Scale atom count and output count independently when possible. Use the existing benchmark corpus as a baseline, not as the entire representativeness argument.
 
 Large-cutoff benchmarks MUST include radii above the longest periodic edge and image-range growth beyond the adjacent shell. Separate unavoidable output/halo growth from candidate-enumeration overhead; do not enforce favorable scaling targets by reducing the physical cutoff or omitting distant images.
 
@@ -914,12 +898,12 @@ csrc/mpi/                   Communicator lifecycle, ownership and transport
 tests/native/                Native consumer, backend and MPI tests
 tests/reference/
 tests/geometry/
-tests/distributed/
-tests/precision/
+src/tonari/                 NumPy interface
+csrc/python/                Optional Python extension
 examples/                   Standalone examples and optional Python utilities
 ```
 
-Keep framework-based historical comparison tools out of the build and link interfaces. Implement production certification and exact arithmetic using native code. Pymatgen and fixture-generation tools remain test-only dependencies.
+Implement certification and exact arithmetic using native code. Pymatgen and fixture-generation tools remain test-only dependencies.
 
 ## 16. Coding-agent operating rules and final acceptance
 
@@ -945,7 +929,7 @@ An optimization must retain a known-correct selectable baseline until its replac
 | Count equals fill and allocations cannot overflow | Kernel/runtime | Shared decisions, checked integer products/scans, adversarial resource tests |
 | Safe low precision equals robust topology | Precision/numerical | Certified enclosures, exact containment tests, full key equality |
 | CUDA MPI staging preserves image identity and geometry | CUDA/MPI integration | Host-staged full-key and geometry comparisons, nondefault streams, and buffer-lifetime tests |
-| Native consumers link the requested backend without a framework | Build integration | Configure, install, and link the four native configurations with Python and PyTorch absent |
+| Native consumers link the requested backend without a framework | Build integration | Configure, install, and link the four native configurations with Python absent |
 
 ### 16.3 Release checklist
 
@@ -974,29 +958,6 @@ The final evidence bundle SHOULD contain machine-readable tests and fixture vers
 | Optimization improves kernels but worsens total time | Complete API/distributed benchmark gates including packing, communication, and output |
 
 ## 17. Source register
-
-Repository observations refer to the pinned historical implementation. External documentation provides background for the proposed architecture.
-
-### 17.1 Repository sources
-
-Repository base: `https://github.com/wenyan4work/tonari`  
-Pinned commit: `803aec8a89ce7269f0b80f66ddfc4f408a99d88a`
-
-| Reference | Pinned repository path | What it supports |
-| --- | --- | --- |
-| R1 | `README.md` | Existing API, packaging, CPU/CUDA support, benchmark workload descriptions |
-| R2 | `src/tonari/api.py` | Historical row-cell convention, strict cutoff, pair identity, output dtypes, and partial PBC |
-| R3 | `csrc/core/pair_policy.h` | Zero-self policy and exact canonical half orientation |
-| R4 | `csrc/core/geometry.cpp` | Active-subspace construction, dual-based image bounds, image/resource limits |
-| R5 | `csrc/torch/bindings_cuda.cpp` | Host metadata transfers, dtype casts, scheduling and indexing constraints |
-| R6 | `csrc/torch/neighbors_cuda.cu` | CUDA wrapping, original-vector predicate, pair count/write design |
-| R7 | `csrc/torch/neighbors_cell_cuda.cu` | Cartesian bins, explicit image nodes, conservative-path/fallback concerns |
-| R8 | `tests/support/reference.py` | Existing Torch reference and its shared enumeration strategy |
-| R9 | `docs/algorithm-selection.md` | Algorithm selection, forced-algorithm versus auto fallback contract |
-
-A pinned file URL is formed as `https://github.com/wenyan4work/tonari/blob/803aec8a89ce7269f0b80f66ddfc4f408a99d88a/<path>`.
-
-### 17.2 External primary sources
 
 | Reference | Primary source | Relevance |
 | --- | --- | --- |

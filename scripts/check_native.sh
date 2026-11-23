@@ -6,7 +6,7 @@ case "$preset" in
   cpu|cuda|cpu-mpi|cuda-mpi) ;;
   *) exit 2 ;;
 esac
-build="build/$preset"
+build=".artifacts/$preset"
 prefix="$PWD/$build/install"
 consumer="$build/consumer"
 args=()

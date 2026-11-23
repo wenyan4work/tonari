@@ -37,6 +37,22 @@ if(TONARI_BUILD_MPI)
   add_subdirectory(csrc/mpi)
 endif()
 
+option(TONARI_BUILD_PYTHON "Build the Python extension" OFF)
+if(TONARI_BUILD_PYTHON)
+  find_package(Python 3.11 REQUIRED COMPONENTS Interpreter Development.Module)
+  find_package(pybind11 CONFIG REQUIRED)
+  pybind11_add_module(_native csrc/python/bindings.cpp)
+  target_link_libraries(_native PRIVATE tonari::cpu)
+  if(TONARI_BUILD_CUDA)
+    target_link_libraries(_native PRIVATE tonari::cuda)
+    target_compile_definitions(_native PRIVATE TONARI_PYTHON_CUDA)
+    set_target_properties(_native PROPERTIES INSTALL_RPATH_USE_LINK_PATH ON)
+  endif()
+  install(TARGETS _native
+    LIBRARY DESTINATION tonari COMPONENT python
+    RUNTIME DESTINATION tonari COMPONENT python)
+endif()
+
 set(tonari_cmakedir "${CMAKE_INSTALL_LIBDIR}/cmake/tonari")
 foreach(component IN ITEMS cpu cuda mpi)
   if(TARGET tonari_${component})

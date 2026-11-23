@@ -8,7 +8,7 @@ Tonari builds neighbor lists for Cartesian point clouds and periodic atomistic s
 cmake --preset cpu
 cmake --build --preset cpu --parallel
 ctest --preset cpu
-cmake --install build/cpu --prefix "$PWD/build/install"
+cmake --install .artifacts/cpu --prefix "$PWD/.artifacts/install"
 ```
 
 The default CPU build needs a C++20 compiler, its standard library and CMake 3.24 or later. The `cuda`, `cpu-mpi` and `cuda-mpi` presets enable their respective backends. Set `CUDACXX` before configuring to select a CUDA toolkit. Put the MPI compiler wrappers and launcher on `PATH` for MPI presets.
@@ -56,15 +56,51 @@ auto edges_on_root = plan.gather(shard, 0);
 
 `build` migrates moved atoms and updates the owned layout. Each rank can consume its shard directly, including CSR offsets, local slots, ownership maps and traffic counters. Use `Mode::replicated` to replicate targets, or `distribute_batch` to distribute a root-owned batch by whole structure. The CUDA+MPI target accepts a CUDA execution context and transfers host MPI buffers on its stream. Destroy plans collectively before `MPI_Finalize`.
 
-## Verification
-
-Native CTest suites use frozen reference data. Python is used for independent oracle tests and fixture generation.
+## Python
 
 ```sh
 uv sync --locked
-uv run --locked --no-sync pytest -q
 ```
 
-The former NumPy, Torch and Gloo API and its benchmark drivers are available in the pre-cutover Git history. Historical measurements and frozen inputs are retained in the repository.
+```python
+from tonari import neighbor_list
+
+result = neighbor_list(
+    [[0, 0, 0], [0.25, 0, 0]],
+    0.5,
+    vectors=True,
+    ordering="lexicographic",
+)
+print(result.source, result.target, result.shifts)
+```
+
+The call accepts a single set of Cartesian positions or a concatenated batch with
+`batch_ptr` and per-structure `cell` and `pbc`. It returns NumPy arrays for
+`structure`, `source`, `target` and `shifts`. Request `vectors` and `distances`
+to receive floating geometry. Input positions retain their FP32 or FP64 dtype.
+The cell uses the positions dtype, and periodicity defaults to off.
+
+Use `backend="cuda"` with a CUDA-enabled build. Both backends accept and return
+host NumPy arrays. Select a GPU with `device=0` or another CUDA device index.
+Build with a local CUDA toolkit using `uv sync --locked --reinstall-package tonari -Ccmake.define.TONARI_BUILD_CUDA=ON`. To switch back to CPU, run `uv sync --locked --reinstall-package tonari`.
+
+## Verification
+
+Native CTest and Python tests compare full atom-image keys against frozen reference data.
+
+```sh
+uv run --locked --no-sync pytest -q -m "not cuda"
+```
+
+Compare topology and end-to-end Python call times against independent references.
+
+```sh
+uv run --locked --no-sync python -m benchmarks.compare --reference both --points 128
+```
+
+Use `--reference ckdtree` or `--reference pymatgen` for one reference. Select CPU threads with `--threads` or a GPU with `--backend cuda --device 0`. Use
+`--input cloud.npz` to replay a case saved by `examples.point_cloud.save_case`.
+The benchmark exits with a failing status if the complete keys differ or it
+finds duplicate keys.
 
 The [qualification record](benchmarks/results/native-qualification.json) contains the executed presets, reference versions, GPU refinement counters and per-rank measurements. The [CPU comparison](benchmarks/results/native-cutover-cpu.json) records timings for equivalent full-key searches. Distinct-GPU, multi-node, and over-single-GPU capacity qualification require the cluster job.

@@ -1,9 +1,16 @@
 [project]
-name = "tonari-verification"
+name = "tonari"
 version = "0.1.0"
-description = "Independent reference tests and fixture generation for Tonari"
+description = "Exact atom-image neighbor search for Cartesian structures"
 requires-python = ">=3.11,<3.15"
-dependencies = []
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = ["numpy>=2"]
+
+[build-system]
+requires = ["scikit-build-core>=1.0,<2", "pybind11>=3.0,<4"]
+build-backend = "scikit_build_core.build"
 
 [dependency-groups]
 dev = [
@@ -22,13 +29,11 @@ test = [
   "pytest==9.1.1",
 ]
 examples = [
-  "numpy>=2",
   "scipy>=1.16,<2",
 ]
 data = ["pyarrow==25.0.0"]
 
 [tool.uv]
-package = false
 required-version = ">=0.11.29"
 default-groups = ["dev"]
 
@@ -40,15 +45,29 @@ default = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["--strict-config", "--strict-markers"]
+cache_dir = ".artifacts/pytest-cache"
+markers = ["cuda: uses the CUDA Python backend on a GPU"]
 
 [tool.ruff]
 target-version = "py311"
 line-length = 88
 force-exclude = true
-extend-exclude = ["artifacts", "cache", "runs"]
+cache-dir = ".artifacts/ruff-cache"
 
 [tool.ruff.lint]
 select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["tonari", "benchmarks", "scripts", "examples", "tests"]
+
+[tool.scikit-build]
+cmake.version = ">=3.24"
+build-dir = ".artifacts/python/{wheel_tag}"
+wheel.packages = ["src/tonari"]
+install.components = ["python"]
+
+[tool.scikit-build.cmake.define]
+BUILD_TESTING = "OFF"
+BUILD_SHARED_LIBS = "OFF"
+TONARI_BUILD_PYTHON = "ON"
+TONARI_BUILD_CUDA = "OFF"

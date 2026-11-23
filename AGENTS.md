@@ -10,13 +10,13 @@
 
 ## Environment and checks
 
-- Use uv and the project `.venv`; `.python-version` selects Python 3.12 for development. The package supports Python 3.11–3.14.
+- Use uv and the project `.venv`; `.python-version` selects Python 3.12 for development. The Python bindings support Python 3.11–3.14.
 - If sandboxed home caches are read-only, set `UV_CACHE_DIR` and `PRE_COMMIT_HOME` to writable temporary directories; keep `.venv` in the project.
-- CPU setup: `BUILD_CUDA=0 uv sync --locked`. Use `uv add --group <group>` or `uv remove --group <group>` for dependencies and include the resulting `uv.lock` changes.
+- CPU setup: `uv sync --locked`. Use `uv add --group <group>` or `uv remove --group <group>` for dependencies and include the resulting `uv.lock` changes.
 - Install commit hooks after syncing: `uv run --locked --no-sync pre-commit install`.
 - Check before handoff: `uv lock --check`, `uv run --locked --no-sync pre-commit run --all-files`, and `uv run --locked --no-sync pytest -q -m "not cuda"`.
-- For new untracked files, also run hooks with `pre-commit run --files <paths>` through uv. Ruff covers Python formatting, linting, and imports; mypy checks the library and public API typing fixture.
-- CUDA setup: `BUILD_CUDA=1 uv sync --locked --reinstall-package tonari`. Rebuild Tonari whenever the provider mode or PyTorch/CUDA compatibility changes. `BUILD_CUDA=0` controls Tonari's build, not which PyTorch distribution uv installs.
+- For new untracked files, also run hooks with `pre-commit run --files <paths>` through uv. Ruff covers Python formatting, linting, and imports.
+- CUDA Python setup: `uv sync --locked --reinstall-package tonari -Ccmake.define.TONARI_BUILD_CUDA=ON`. Reinstall after switching backends or toolkits. Native CUDA tests use the `cuda` or `cuda-mpi` CMake preset.
 - Add `--group data` only for data preparation. The `examples` group contains the point-cloud reference dependency; it is included in the development environment through the test group.
 
 ## CUDA execution

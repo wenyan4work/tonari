@@ -99,7 +99,7 @@
   },
   "separate_cpu_consumer": {
     "cmake_floor": "3.24.3, native tests 15/15 and installed consumer 1/1 passed",
-    "dependency_isolation": "Ubuntu filesystem namespace, CPU configure/build/install and consumer passed with Python, Torch, CUDA toolkit and MPI unavailable"
+    "dependency_isolation": "Ubuntu filesystem namespace, CPU configure/build/install and consumer passed with Python, CUDA toolkit and MPI unavailable"
   },
   "local_fixture_totals": {
     "cpu/brute_force": {
