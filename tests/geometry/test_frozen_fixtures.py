@@ -6,7 +6,6 @@ from itertools import product
 
 import numpy as np
 import pytest
-import torch
 
 from scripts.freeze_geometry_fixtures import (
     _bravais,
@@ -17,18 +16,14 @@ from scripts.freeze_geometry_fixtures import (
 from tests.support.exact_reference import exact_neighbor_list
 from tests.support.frozen_fixtures import FrozenCase, read_archive
 from tests.support.pymatgen_reference import pymatgen_neighbor_list
-from tonari import neighbor_list
 
 CASES = read_archive()
 
 
 def _keys(
-    output: tuple[np.ndarray, np.ndarray] | tuple[torch.Tensor, torch.Tensor],
+    output: tuple[np.ndarray, np.ndarray],
 ) -> tuple[tuple[int, ...], ...]:
     pairs, shifts = output
-    if isinstance(pairs, torch.Tensor):
-        assert isinstance(shifts, torch.Tensor)
-        pairs, shifts = pairs.numpy(), shifts.numpy()
     assert pairs.dtype == np.int64 and shifts.dtype == np.int32
     assert pairs.shape == (len(shifts), 2) and shifts.shape == (len(pairs), 3)
     rows = tuple(
@@ -39,7 +34,7 @@ def _keys(
 
 
 def _assert_keys(
-    output: tuple[np.ndarray, np.ndarray] | tuple[torch.Tensor, torch.Tensor],
+    output: tuple[np.ndarray, np.ndarray],
     expected: tuple[tuple[int, ...], ...],
 ) -> None:
     actual = _keys(output)
@@ -114,7 +109,7 @@ def test_frozen_catalog_metadata_and_coverage() -> None:
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
-def test_frozen_exact_roundtrip_and_cpu(
+def test_frozen_reference_roundtrip(
     case: FrozenCase, record_property: Callable[[str, object], None]
 ) -> None:
     active = case.cell[case.pbc].astype(np.float64)
@@ -138,8 +133,7 @@ def test_frozen_exact_roundtrip_and_cpu(
         "outside_first_shell_count": sum(max(map(abs, s)) > 1 for s in shifts),
         "dtype": str(case.positions.dtype),
         "precision": "robust",
-        "algorithms": "brute_force,cell_list",
-        "ecosystems": "numpy,torch",
+        "oracles": "rational,pymatgen",
         "screening_path": "none",
         "rank_count": 1,
     }.items():
@@ -171,46 +165,6 @@ def test_frozen_exact_roundtrip_and_cpu(
     _assert_keys(
         pymatgen_neighbor_list(case.positions, case.cell, case.pbc, case.cutoff),
         case.keys,
-    )
-    for algorithm in ("brute_force", "cell_list"):
-        for ecosystem in ("numpy", "torch"):
-            args = (case.positions, case.cell, case.pbc)
-            if ecosystem == "torch":
-                args = tuple(torch.from_numpy(value) for value in args)
-            output = neighbor_list(
-                "PS", *args, case.cutoff, precision="robust", algorithm=algorithm
-            )
-            observed = _keys(output)
-            record_property(
-                f"observed_{ecosystem}_{algorithm}_key_count", len(observed)
-            )
-            assert observed == case.keys, (
-                "missing",
-                set(case.keys) - set(observed),
-                "extra",
-                set(observed) - set(case.keys),
-            )
-
-
-def test_frozen_batch_packing_with_empty_structure() -> None:
-    cases = [
-        next(case for case in CASES if case.id == f"PIMG-002-mask{mask}-float64")
-        for mask in ("000", "100", "111")
-    ]
-    positions = np.concatenate([case.positions for case in cases])
-    cell = np.stack([cases[0].cell, cases[0].cell, cases[1].cell, cases[2].cell])
-    pbc = np.stack([cases[0].pbc, cases[0].pbc, cases[1].pbc, cases[2].pbc])
-    ptr = np.array([0, 1, 1, 2, 3], dtype=np.int64)
-    expected = tuple(
-        sorted(
-            (i + offset, j + offset, x, y, z)
-            for offset, case in enumerate(cases)
-            for i, j, x, y, z in case.keys
-        )
-    )
-    _assert_keys(
-        neighbor_list("PS", positions, cell, pbc, 2.5, ptr, precision="robust"),
-        expected,
     )
 
 
@@ -342,41 +296,3 @@ def test_licensed_material_provenance_and_real_source_slots() -> None:
             assert len(slots) == len(case.positions) == 2
             assert all(0 <= slot < len(info["atomic_numbers"]) for slot in slots)
             assert not case.pbc.any()
-
-
-def test_real_molecular_fragment_batch() -> None:
-    molecules = [
-        case
-        for case in CASES
-        if case.metadata["provenance"]["family"] == "material"
-        and case.metadata["provenance"]["kind"] == "molecular-fragment"
-        and case.metadata["cast_dtype"] == "float64"
-    ]
-    assert len(molecules) == 2
-    positions = np.concatenate([case.positions for case in molecules])
-    cells = np.stack([case.cell for case in molecules])
-    pbc = np.stack([case.pbc for case in molecules])
-    ptr = np.array([0, len(molecules[0].positions), len(positions)], dtype=np.int64)
-    cutoff = max(case.cutoff for case in molecules)
-    expected = []
-    for offset, case in zip(ptr[:-1], molecules, strict=True):
-        source = exact_neighbor_list(case.positions, case.cell, case.pbc, cutoff)
-        rows = _keys(source)
-        assert rows
-        expected.extend(
-            (i + int(offset), j + int(offset), x, y, z) for i, j, x, y, z in rows
-        )
-    for algorithm in ("brute_force", "cell_list"):
-        _assert_keys(
-            neighbor_list(
-                "PS",
-                positions,
-                cells,
-                pbc,
-                cutoff,
-                ptr,
-                precision="robust",
-                algorithm=algorithm,
-            ),
-            tuple(sorted(expected)),
-        )

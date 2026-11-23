@@ -30,13 +30,13 @@ struct Counters {
     uint64_t exact = 0;
 };
 
-int64_t bin_coordinate(long double position, double cutoff) {
+bool bin_coordinate(long double position, double cutoff, int64_t& index) {
     const long double scaled = position / static_cast<long double>(cutoff);
     // Below 2^50 a correctly-rounded binary64 (or wider) division can move
     // floor by at most one. Queries include an extra bin on both sides.
-    require_search(std::isfinite(scaled) && std::abs(scaled) < 0x1p50L,
-                   "geometry-certification failed: cell_list bin coordinate range");
-    return static_cast<int64_t>(std::floor(scaled));
+    if (!std::isfinite(scaled) || std::abs(scaled) >= 0x1p50L) return false;
+    index = static_cast<int64_t>(std::floor(scaled));
+    return true;
 }
 
 bool keep_identity(int64_t source, int64_t target,
@@ -82,20 +82,54 @@ struct Search {
         prepare_index(count);
     }
 
-    void prepare_index(int64_t source_count) {
-        if (algorithm == Algorithm::Auto)
-            algorithm = source_count && targets.size() > 16384 / static_cast<size_t>(source_count)
-                ? Algorithm::CellList : Algorithm::BruteForce;
-        if (algorithm != Algorithm::CellList) return;
+    bool query_bounds(const std::array<Interval, 3>& source, Bin& low, Bin& high) const {
+        for (int c = 0; c < 3; ++c) {
+            const auto reach = source[c] + Interval(-cutoff, cutoff) +
+                Interval(-uncertainty[c], uncertainty[c]);
+            if (!bin_coordinate(reach.lo, cutoff, low[c]) ||
+                !bin_coordinate(reach.hi, cutoff, high[c])) return false;
+            --low[c];
+            ++high[c];
+        }
+        return true;
+    }
+
+    bool prepare_bins(int64_t source_count, bool automatic) {
+        if (targets.empty()) return true;
         for (size_t index = 0; index < targets.size(); ++index) {
             Bin bin;
             for (int c = 0; c < 3; ++c) {
                 const Interval position = targets[index].position[c];
-                bin[c] = bin_coordinate(position.lo, cutoff);
+                if (!robust::finite(position) || !bin_coordinate(position.lo, cutoff, bin[c]))
+                    return false;
                 uncertainty[c] = std::max(uncertainty[c], robust::up(position.hi - position.lo));
             }
             bins[bin].push_back(index);
         }
+        if (!automatic || !source_count) return true;
+        // An enclosure of all sources certifies the automatic dispatch once.
+        // Workers can then construct their individual query boxes concurrently.
+        auto bounds = geometry.wrapped.front();
+        for (int64_t source = 1; source < source_count; ++source)
+            for (int c = 0; c < 3; ++c) {
+                const auto p = geometry.wrapped[source][c];
+                if (!robust::finite(p)) return false;
+                bounds[c].lo = std::min(bounds[c].lo, p.lo);
+                bounds[c].hi = std::max(bounds[c].hi, p.hi);
+            }
+        Bin low, high;
+        return query_bounds(bounds, low, high);
+    }
+
+    void prepare_index(int64_t source_count) {
+        const bool automatic = algorithm == Algorithm::automatic;
+        if (automatic)
+            algorithm = source_count && targets.size() > 16384 / static_cast<size_t>(source_count)
+                ? Algorithm::cell_list : Algorithm::brute_force;
+        if (algorithm != Algorithm::cell_list || prepare_bins(source_count, automatic)) return;
+        require_search(automatic, "geometry-certification failed: cell_list bin coordinate range");
+        algorithm = Algorithm::brute_force;
+        bins.clear();
     }
 
     void candidate(int64_t source, size_t node_index, PairBuffer& output, Counters& counters) const {
@@ -129,17 +163,14 @@ struct Search {
     }
 
     void query(int64_t source, PairBuffer& output, Counters& counters) const {
-        if (algorithm == Algorithm::BruteForce) {
+        if (algorithm == Algorithm::brute_force) {
             for (size_t node = 0; node < targets.size(); ++node) candidate(source, node, output, counters);
             return;
         }
+        if (targets.empty()) return;
         Bin low, high;
-        for (int c = 0; c < 3; ++c) {
-            const Interval reach = geometry.wrapped[source][c] + Interval(-cutoff, cutoff) +
-                Interval(-uncertainty[c], uncertainty[c]);
-            low[c] = bin_coordinate(reach.lo, cutoff) - 1;
-            high[c] = bin_coordinate(reach.hi, cutoff) + 1;
-        }
+        require_search(query_bounds(geometry.wrapped[source], low, high),
+                       "geometry-certification failed: cell_list bin coordinate range");
         // Sparse occupied bins avoid allocating storage proportional to vacuum.
         // Large uncertainty queries scan occupied bins instead of an enormous
         // empty Cartesian range; both branches still prune by bin coordinates.
@@ -167,7 +198,7 @@ void execute_search(Search& search, int64_t source_count, int64_t offset,
                     int64_t num_threads, PairBuffers& result,
                     std::vector<PairBuffer>& chunks) {
     result.target_nodes = std::max(result.target_nodes, static_cast<uint64_t>(search.targets.size()));
-    if (search.algorithm == Algorithm::CellList) result.cell_list_sources += source_count;
+    if (search.algorithm == Algorithm::cell_list) result.cell_list_sources += source_count;
     else result.brute_force_sources += source_count;
     if (!source_count) return;
     constexpr int64_t chunk_size = 64;
@@ -212,14 +243,14 @@ PairBuffers robust_neighbor_list_cpu(
     for (size_t i = 1; i < batch_ptr.size(); ++i)
         require_input(batch_ptr[i] >= batch_ptr[i - 1], "batch_ptr must be nondecreasing");
     const size_t batches = batch_ptr.size() - 1;
-    require_input(cells.size() == 9 * batches, "cell must have shape (B, 3, 3)");
-    require_input(pbc.size() == 3 * batches, "pbc must have shape (B, 3)");
+    require_input(cells.size() % 9 == 0 && cells.size() / 9 == batches, "cell must have shape (B, 3, 3)");
+    require_input(pbc.size() % 3 == 0 && pbc.size() / 3 == batches, "pbc must have shape (B, 3)");
     require_input(std::isfinite(cutoff) && cutoff > 0, "cutoff must be finite and positive");
     require_input(num_threads > 0, "cpu_threads must be positive");
     require_input(budget.images >= 0 && budget.nodes >= 0 && budget.edges >= 0,
                   "resource budgets must be nonnegative");
     PairBuffers result;
-    std::vector<PairBuffer> chunks;
+    auto& chunks = result.chunks;
     int64_t image_total = 0;
     for (size_t batch = 0; batch < batches; ++batch) {
         const int64_t begin = batch_ptr[batch], end = batch_ptr[batch + 1];
@@ -238,7 +269,6 @@ PairBuffers robust_neighbor_list_cpu(
         // stored once. No second fill predicate can disagree at a boundary.
         execute_search(search, end - begin, begin, num_threads, result, chunks);
     }
-    result.storage = std::move(chunks);
     return result;
 }
 
@@ -319,12 +349,11 @@ PairBuffers search_explicit_images_cpu(
     }
     search.prepare_index(static_cast<int64_t>(n_sources));
     PairBuffers result;
-    std::vector<PairBuffer> chunks;
+    auto& chunks = result.chunks;
     execute_search(search, static_cast<int64_t>(n_sources), 0, num_threads, result, chunks);
     for (PairBuffer& chunk : chunks)
         for (size_t i = 1; i < chunk.indices.size(); i += 2)
             chunk.indices[i] -= static_cast<int64_t>(n_sources);
-    result.storage = std::move(chunks);
     return result;
 }
 

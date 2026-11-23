@@ -65,6 +65,9 @@ inline Interval square(Interval a) {
         ? 0 : std::min(std::abs(a.lo), std::abs(a.hi));
     return {std::max(0.0L, down(low * low)), up(high * high)};
 }
+inline bool finite(Interval a) {
+    return std::isfinite(a.lo) && std::isfinite(a.hi);
+}
 inline long double magnitude(Interval a) {
     return std::max(std::abs(a.lo), std::abs(a.hi));
 }
@@ -109,6 +112,32 @@ public:
         result.negative_ = (bits >> 63) != 0;
         result.normalize();
         return result;
+    }
+    // Convert a coordinate assembled in units of the binary64 quantum.
+    // Retain the leading significand and round once, with ties to even.
+    long double coordinate_value() const {
+        if (words_.empty()) return 0;
+        constexpr size_t precision = std::numeric_limits<long double>::digits;
+        const size_t bits = 32 * (words_.size() - 1) + std::bit_width(words_.back());
+        const size_t discard = bits > precision ? bits - precision : 0;
+        const size_t first = discard / 32;
+        const unsigned low_bits = discard % 32;
+        long double significand = 0;
+        for (size_t word = words_.size(); word-- > first + 1;)
+            significand = std::ldexp(significand, 32) + words_[word];
+        significand = std::ldexp(significand, 32 - low_bits) + (words_[first] >> low_bits);
+
+        if (discard != 0) {
+            const size_t guard_word = (discard - 1) / 32;
+            const uint32_t guard = uint32_t{1} << ((discard - 1) % 32);
+            const bool sticky = (words_[guard_word] & (guard - 1)) != 0 ||
+                std::any_of(words_.begin(), words_.begin() + guard_word,
+                            [](uint32_t word) { return word != 0; });
+            const bool odd = ((words_[first] >> low_bits) & 1) != 0;
+            if ((words_[guard_word] & guard) && (sticky || odd)) significand += 1;
+        }
+        const long double value = std::ldexp(significand, static_cast<int>(discard) - 1074);
+        return negative_ ? -value : value;
     }
     Integer operator-() const {
         Integer result = *this;
@@ -233,14 +262,26 @@ inline bool inside(
     Interval q;
     for (int c = 0; c < 3; ++c) {
         Interval d = Interval(target[c]) - Interval(source[c]);
-        for (int a = 0; a < 3; ++a)
-            d = d + Interval(down(static_cast<long double>(shift[a])),
-                             up(static_cast<long double>(shift[a]))) * Interval(cell[3 * a + c]);
+        for (int a = 0; a < 3 && finite(d); ++a) {
+            if (shift[a] != 0)
+                d = d + Interval(down(static_cast<long double>(shift[a])),
+                                 up(static_cast<long double>(shift[a]))) * Interval(cell[3 * a + c]);
+        }
+        // On a platform where long double has the binary64 exponent range,
+        // a finite input can still overflow the interval filter. Infinities
+        // may then cancel to NaN or mask an interval endpoint in min/max.
+        // Resolve these cases using the exact represented inputs.
+        if (!finite(d)) {
+            if (exact) *exact = true;
+            return exact_inside(source, target, cell, shift, cutoff);
+        }
         q = q + square(d);
     }
     const Interval difference = q - square(Interval(cutoff));
-    if (difference.hi < 0) return true;
-    if (difference.lo >= 0) return false;
+    if (finite(difference)) {
+        if (difference.hi < 0) return true;
+        if (difference.lo >= 0) return false;
+    }
     if (exact) *exact = true;
     return exact_inside(source, target, cell, shift, cutoff);
 }

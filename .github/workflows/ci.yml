@@ -1,119 +1,133 @@
-name: CI
-
+name: Native qualification
 on:
   pull_request:
   push:
-    branches:
-      - main
+    branches: [main]
   workflow_dispatch:
-
 permissions:
   contents: read
-
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   cpu:
-    name: CPU / Python ${{ matrix.python-version }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
-    env:
-      BUILD_CUDA: "0"
+    container: ubuntu:26.04
     strategy:
       fail-fast: false
       matrix:
-        python-version:
-          - "3.11"
-          - "3.12"
-          - "3.13"
-          - "3.14"
-
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-
-      - name: Set up Python
-        uses: actions/setup-python@v6
-        with:
-          python-version: ${{ matrix.python-version }}
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v8.2.0
-        with:
-          version: "0.11.29"
-          enable-cache: true
-
-      - name: Install project
-        run: uv sync --locked --python ${{ matrix.python-version }}
-
-      - name: Check lock file
-        if: matrix.python-version == '3.12'
-        run: uv lock --check
-
-      - name: Run pre-commit checks
-        if: matrix.python-version == '3.12'
-        run: |
-          uv run --locked --no-sync pre-commit run --all-files
-
-      - name: Build reusable CMake core
-        if: matrix.python-version == '3.12'
-        run: |
-          cmake -S . -B build/core -G Ninja -DTONARI_BUILD_PYTHON=OFF
-          cmake --build build/core
-
-      - name: Build and install CPU wheel
-        if: matrix.python-version == '3.12'
-        run: |
-          uv build --wheel --out-dir dist/ci
-          uv run --no-project python - <<'PY'
-          from pathlib import Path
-          from zipfile import ZipFile
-
-          wheel = next(Path("dist/ci").glob("*.whl"))
-          with ZipFile(wheel) as archive:
-              names = set(archive.namelist())
-              assert any(name.startswith("tonari/_numpy_cpu.") for name in names)
-              assert any(name.startswith("tonari/_torch_cpu.") for name in names)
-              assert not any(name.startswith("tonari/_torch_cuda.") for name in names)
-              build_info = archive.read("tonari/_build_info.py").decode()
-              assert "BUILD_WITH_CUDA = False" in build_info
-          PY
-          uv pip install --python .venv/bin/python --reinstall --no-deps dist/ci/*.whl
-          .venv/bin/python -c "from tonari import _extensions; _extensions.load_numpy_cpu(); _extensions.load_torch_cpu()"
-
-      - name: Check Markdown formatting
-        if: matrix.python-version == '3.12'
-        run: npx --yes prettier@3.8.3 --check --prose-wrap never '**/*.md'
-
-      - name: Run tests
-        run: uv run --locked --no-sync pytest -q -m "not cuda"
-
-  cuda:
-    name: CUDA
-    if: vars.TONARI_CUDA_RUNNER == 'true'
-    runs-on:
-      - self-hosted
-      - linux
-      - x64
-      - cuda
-    timeout-minutes: 45
+        preset: [cpu, cpu-mpi]
     env:
-      BUILD_CUDA: "1"
-
+      CXX: g++-15
     steps:
-      - name: Check out repository
-        uses: actions/checkout@v7
-
-      - name: Set up uv
-        uses: astral-sh/setup-uv@v8.2.0
+      - uses: actions/checkout@v7
+      - name: Install reference compiler and build tools
+        run: |
+          apt-get update -qq
+          apt-get install -y --no-install-recommends make g++-15=15.2.0-16ubuntu1 cmake=4.2.3-2ubuntu2
+          . /etc/os-release
+          test "$VERSION_ID" = 26.04
+          grep -F "Ubuntu 26.04.1 LTS" /etc/os-release
+          test "$(g++-15 -dumpfullversion)" = 15.2.0
+      - name: Install reference MPI implementation
+        if: matrix.preset == 'cpu-mpi'
+        run: apt-get install -y --no-install-recommends mpich=4.3.2-2 libmpich-dev=4.3.2-2
+      - name: Build, test and exercise the installed package
+        run: bash scripts/check_native.sh "${{ matrix.preset }}"
+      - uses: actions/upload-artifact@v4
         with:
-          version: "0.11.29"
-          enable-cache: true
+          name: qualification-${{ matrix.preset }}
+          path: |
+            build/${{ matrix.preset }}/compile_commands.json
+            build/${{ matrix.preset }}/results.xml
+            build/${{ matrix.preset }}/Testing/Temporary/LastTest.log
 
-      - name: Install project
-        run: uv sync --locked --reinstall-package tonari --python 3.12
+  compatibility:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          version: '0.12.17'
+      - name: Build library and installed consumer with CMake 3.24
+        run: |
+          uv tool install cmake==3.24.3
+          export PATH="$(uv tool dir --bin):$PATH"
+          cmake --version | head -1 | grep '3.24.3'
+          bash scripts/check_native.sh cpu
+  oracles:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v8.2.0
+        with:
+          version: '0.12.17'
+      - run: uv sync --locked --python 3.12.14
+      - run: uv lock --check
+      - run: uv run --locked --no-sync pre-commit run --all-files
+      - run: uv run --locked --no-sync pytest -q
+  cuda:
+    if: vars.TONARI_CUDA_RUNNER == 'true'
+    runs-on: [self-hosted, linux, x64, cuda]
+    strategy:
+      fail-fast: false
+      matrix:
+        preset: [cuda, cuda-mpi]
+    env:
+      CUDACXX: /usr/local/cuda-13.5/bin/nvcc
+      CXX: g++-15
+      CUDAHOSTCXX: g++-15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Verify qualification environment
+        shell: bash
+        run: |
+          grep -F 'Ubuntu 26.04.1 LTS' /etc/os-release
+          test "$(g++-15 -dumpfullversion)" = 15.2.0
+          cmake --version | grep 'version 4.2.3$'
+          "$CUDACXX" --version | grep V13.5.37
+          test "$(jq -r .cuda.version /usr/local/cuda-13.5/version.json)" = 13.5.0
+          test "$(jq -r .cuda_cudart.version /usr/local/cuda-13.5/version.json)" = 13.5.37
+          nvidia-smi --query-gpu=name,compute_cap,driver_version,memory.total --format=csv
+          if [[ "${{ matrix.preset }}" == cuda-mpi ]]; then mpichversion | grep 'MPICH Version:.*4.3.2'; fi
+      - run: bash scripts/check_native.sh "${{ matrix.preset }}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qualification-${{ matrix.preset }}
+          path: |
+            build/${{ matrix.preset }}/compile_commands.json
+            build/${{ matrix.preset }}/results.xml
+            build/${{ matrix.preset }}/Testing/Temporary/LastTest.log
 
-      - name: Run tests
-        run: uv run --locked --no-sync pytest -q
+  cluster:
+    if: github.event_name == 'workflow_dispatch' && vars.TONARI_CLUSTER_RUNNER == 'true'
+    runs-on: [self-hosted, linux, x64, cuda, multi-node]
+    env:
+      CUDACXX: /usr/local/cuda-13.5/bin/nvcc
+      CXX: g++-15
+      CUDAHOSTCXX: g++-15
+      HOSTFILE: ${{ vars.TONARI_MPI_HOSTFILE }}
+      RANKS: ${{ vars.TONARI_MPI_RANKS }}
+      ATOMS_PER_RANK: ${{ vars.TONARI_MPI_ATOMS_PER_RANK }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Configure and build on the shared filesystem
+        run: |
+          cmake --preset cuda-mpi -DCMAKE_EXPORT_COMPILE_COMMANDS=ON
+          cmake --build --preset cuda-mpi --parallel
+      - name: Check distinct devices and sharded capacity on multiple nodes
+        shell: bash
+        run: |
+          set -eo pipefail
+          mpiexec -f "$HOSTFILE" -n "$RANKS" "$PWD/build/cuda-mpi/tests/native/check_mpi" \
+            --cuda --require-distinct-gpus --require-multiple-nodes | tee build/cuda-mpi/distributed.log
+          mpiexec -f "$HOSTFILE" -n "$RANKS" "$PWD/build/cuda-mpi/tests/native/mpi_capacity" \
+            --atoms-per-rank="$ATOMS_PER_RANK" --require-multiple-nodes | tee build/cuda-mpi/capacity.log
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cluster-qualification
+          path: |
+            build/cuda-mpi/compile_commands.json
+            build/cuda-mpi/distributed.log
+            build/cuda-mpi/capacity.log

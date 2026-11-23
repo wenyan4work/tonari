@@ -1,15 +1,23 @@
 #pragma once
 
-#include "neighbors_cpu.h"
+#include "pair_policy.h"
+#include <tonari/neighbor_list.hpp>
 
 #include <array>
 
 namespace neighbor_search {
 
-struct SearchBudget {
-    int64_t images = int64_t{1} << 24;
-    int64_t nodes = int64_t{1} << 22;
-    int64_t edges = int64_t{1} << 26;
+using tonari::Algorithm;
+using tonari::SearchBudget;
+
+struct PairBuffer {
+    std::vector<int64_t> indices;
+    std::vector<int32_t> shifts;
+};
+
+struct PairBuffers : tonari::Diagnostics {
+    std::vector<PairBuffer> chunks;
+    std::size_t pair_count = 0;
 };
 
 template <typename scalar_t>

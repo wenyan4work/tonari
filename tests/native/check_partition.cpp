@@ -1,7 +1,11 @@
 #include "robust_partition.h"
 
 #include <algorithm>
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
+#include <string_view>
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
@@ -351,13 +355,15 @@ void test_filter_against_integer_predicate() {
     }
 }
 
-int main() {
-    test_masks_and_boundaries();
-    test_halos();
-    test_halo_containment_and_representatives();
-    test_environment_and_ranges();
-    test_nonuniform_cut_ownership();
-    test_nonuniform_halo_containment();
-    test_filter_against_integer_predicate();
-    std::cout << "partition masks, exact ownership, complete halos, budgets, and 2000 filter checks passed\n";
+int main(int argc, char** argv) {
+    if (argc != 2) return 2;
+    const std::string_view test = argv[1];
+    if (test == "masks") test_masks_and_boundaries();
+    else if (test == "halos") test_halos();
+    else if (test == "containment") test_halo_containment_and_representatives();
+    else if (test == "environment") test_environment_and_ranges();
+    else if (test == "cuts") test_nonuniform_cut_ownership();
+    else if (test == "nonuniform_halos") test_nonuniform_halo_containment();
+    else if (test == "predicate") test_filter_against_integer_predicate();
+    else return 2;
 }

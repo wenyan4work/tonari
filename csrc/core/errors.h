@@ -1,21 +1,12 @@
 #pragma once
 
-#include <stdexcept>
-#include <string>
+#include <tonari/neighbor_list.hpp>
 
 
 namespace neighbor_search {
 
-class InputError : public std::invalid_argument {
-public:
-    using std::invalid_argument::invalid_argument;
-};
-
-
-class SearchError : public std::runtime_error {
-public:
-    using std::runtime_error::runtime_error;
-};
+using tonari::InputError;
+using tonari::SearchError;
 
 
 inline void require_input(bool condition, const char* message) {

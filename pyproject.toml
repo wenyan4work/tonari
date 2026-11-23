@@ -1,24 +1,9 @@
 [project]
-name = "tonari"
+name = "tonari-verification"
 version = "0.1.0"
-description = "Neighbor search for NumPy and PyTorch on CPU and CUDA"
-readme = "README.md"
+description = "Independent reference tests and fixture generation for Tonari"
 requires-python = ">=3.11,<3.15"
-license = "MIT"
-license-files = ["LICENSE"]
-dependencies = [
-  "numpy>=2.0",
-  # Keep runtime and isolated native builds on the same PyTorch version.
-  "torch==2.12.1",
-]
-
-[build-system]
-requires = [
-  "pybind11>=3.0,<4",
-  "scikit-build-core>=1.0,<2",
-  "torch==2.12.1",
-]
-build-backend = "scikit_build_core.build"
+dependencies = []
 
 [dependency-groups]
 dev = [
@@ -26,27 +11,24 @@ dev = [
   { include-group = "test" },
 ]
 lint = [
-  "mypy>=2.3,<3",
   "pre-commit>=4.3,<5",
   "pre-commit-hooks>=6,<7",
   "ruff>=0.17.3,<0.18",
 ]
 test = [
   { include-group = "examples" },
-  "ase==3.29.0",
   "pymatgen==2026.9.24",
   "pymatgen-core==2026.9.23",
   "pytest==9.1.1",
-  "vesin==0.6.1",
 ]
 examples = [
+  "numpy>=2",
   "scipy>=1.16,<2",
 ]
-data = [
-  "pyarrow==25.0.0",
-]
+data = ["pyarrow==25.0.0"]
 
 [tool.uv]
+package = false
 required-version = ">=0.11.29"
 default-groups = ["dev"]
 
@@ -58,14 +40,10 @@ default = true
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = ["--strict-config", "--strict-markers"]
-markers = [
-  "cuda: requires a CUDA device and the compiled extension",
-]
 
 [tool.ruff]
 target-version = "py311"
 line-length = 88
-src = ["src"]
 force-exclude = true
 extend-exclude = ["artifacts", "cache", "runs"]
 
@@ -74,17 +52,3 @@ select = ["E4", "E7", "E9", "F", "I"]
 
 [tool.ruff.lint.isort]
 known-first-party = ["tonari", "benchmarks", "scripts", "examples", "tests"]
-
-[tool.ruff.format]
-quote-style = "double"
-indent-style = "space"
-line-ending = "lf"
-
-[tool.mypy]
-python_version = "3.11"
-strict = true
-files = ["src", "tests/typecheck_api.py"]
-
-[tool.scikit-build]
-minimum-version = "build-system.requires"
-wheel.packages = ["src/tonari"]

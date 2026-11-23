@@ -1,0 +1,413 @@
+{
+  "date": "2026-11-22",
+  "platform": "Ubuntu 26.04.1 LTS x86_64",
+  "cpu": "AMD Ryzen 7 9700X",
+  "compiler": "g++ (Ubuntu 15.2.0-16ubuntu1) 15.2.0",
+  "libstdc++": {
+    "development_package": "libstdc++-15-dev 15.2.0-16ubuntu1",
+    "runtime_package": "libstdc++6 16-20260322-1ubuntu1"
+  },
+  "cmake_and_ctest": "4.2.3",
+  "cuda": {
+    "toolkit": "13.5.0",
+    "nvcc": "13.5.37",
+    "cudart": "13.5.37",
+    "device": "NVIDIA GeForce RTX 5070 Ti",
+    "compute_capability": "12.0",
+    "driver": "620.70.06",
+    "physical_devices": 1
+  },
+  "mpi": {
+    "standard": "4.1",
+    "implementation": "MPICH 4.3.2",
+    "launcher": "Hydra",
+    "nodes": 1,
+    "ranks_tested": [
+      1,
+      2,
+      3,
+      4
+    ],
+    "cuda_mpi_transport": "typed host buffers, shared GPU, nondefault streams"
+  },
+  "compile_flags": {
+    "public_cpu.cpp": [
+      "-O3",
+      "-DNDEBUG",
+      "-std=gnu++20",
+      "-fPIC",
+      "-fno-fast-math",
+      "-ffp-contract=off"
+    ],
+    "search.cu": [
+      "-forward-unknown-to-host-compiler",
+      "-O3",
+      "-DNDEBUG",
+      "-std=c++20",
+      "-arch=native",
+      "-Xcompiler=-fPIC",
+      "--extended-lambda",
+      "--ftz=false",
+      "-Xcompiler=-fno-fast-math,-ffp-contract=off"
+    ],
+    "mpi.cpp": [
+      "-DMPICH_SKIP_MPICXX",
+      "-DOMPI_SKIP_MPICXX",
+      "-DTONARI_MPI_WITH_CUDA",
+      "-O3",
+      "-DNDEBUG",
+      "-std=gnu++20",
+      "-fPIC",
+      "-fno-fast-math",
+      "-ffp-contract=off"
+    ]
+  },
+  "oracles": {
+    "python": "3.12.14",
+    "uv": "0.12.17",
+    "numpy": "2.5.1",
+    "scipy": "1.18.0",
+    "pymatgen": "2026.9.24",
+    "pymatgen-core": "2026.9.23",
+    "pytest": "9.1.1"
+  },
+  "presets": {
+    "cpu": {
+      "command": "bash scripts/check_native.sh cpu",
+      "native_tests_passed": 15,
+      "installed_consumer_tests_passed": 1
+    },
+    "cuda": {
+      "command": "bash scripts/check_native.sh cuda",
+      "native_tests_passed": 22,
+      "installed_consumer_tests_passed": 1
+    },
+    "cpu-mpi": {
+      "command": "bash scripts/check_native.sh cpu-mpi",
+      "native_tests_passed": 19,
+      "installed_consumer_tests_passed": 2
+    },
+    "cuda-mpi": {
+      "command": "bash scripts/check_native.sh cuda-mpi",
+      "native_tests_passed": 30,
+      "installed_consumer_tests_passed": 3
+    }
+  },
+  "reference_tests": {
+    "command": "uv run --locked --no-sync pytest -q -m \"not cuda\"",
+    "passed": 534
+  },
+  "separate_cpu_consumer": {
+    "cmake_floor": "3.24.3, native tests 15/15 and installed consumer 1/1 passed",
+    "dependency_isolation": "Ubuntu filesystem namespace, CPU configure/build/install and consumer passed with Python, Torch, CUDA toolkit and MPI unavailable"
+  },
+  "local_fixture_totals": {
+    "cpu/brute_force": {
+      "fixture_policy_runs": 644,
+      "full_key_matches": 70982,
+      "predicate_calls": 14828500,
+      "exact_resolutions": 336
+    },
+    "cpu/cell_list": {
+      "fixture_policy_runs": 644,
+      "full_key_matches": 70982,
+      "predicate_calls": 154025,
+      "exact_resolutions": 336
+    },
+    "cpu/automatic": {
+      "fixture_policy_runs": 644,
+      "full_key_matches": 70982,
+      "predicate_calls": 161680,
+      "exact_resolutions": 336
+    },
+    "cuda/brute_force": {
+      "fixture_policy_runs": 644,
+      "full_key_matches": 70982,
+      "predicate_calls": 14828500,
+      "exact_resolutions": 466
+    },
+    "cuda/cell_list": {
+      "fixture_policy_runs": 644,
+      "full_key_matches": 70982,
+      "predicate_calls": 154025,
+      "exact_resolutions": 466
+    },
+    "cuda/automatic": {
+      "fixture_policy_runs": 644,
+      "full_key_matches": 70982,
+      "predicate_calls": 161680,
+      "exact_resolutions": 466
+    }
+  },
+  "cuda_refinement_examples": [
+    {
+      "case": "filter-equal-float64",
+      "cutoff": "0x1p+0",
+      "candidates": "2",
+      "exact_resolutions": "2",
+      "expected": "0",
+      "observed": "0"
+    },
+    {
+      "case": "filter-adjacent-float64",
+      "cutoff": "0x1.0000000000001p+0",
+      "candidates": "2",
+      "exact_resolutions": "2",
+      "expected": "0",
+      "observed": "0"
+    },
+    {
+      "case": "filter-cancellation-equal-float64",
+      "cutoff": "0x1p-2",
+      "candidates": "2",
+      "exact_resolutions": "2",
+      "expected": "0",
+      "observed": "0"
+    },
+    {
+      "case": "filter-cancellation-inside-float64",
+      "cutoff": "0x1p-1",
+      "candidates": "2",
+      "exact_resolutions": "2",
+      "expected": "2",
+      "observed": "2"
+    },
+    {
+      "case": "filter-exponent-900-equal-float64",
+      "cutoff": "0x1p-900",
+      "candidates": "2",
+      "exact_resolutions": "2",
+      "expected": "0",
+      "observed": "0"
+    },
+    {
+      "case": "filter-exponent-900-inside-float64",
+      "cutoff": "0x1.0000000000001p-900",
+      "candidates": "2",
+      "exact_resolutions": "2",
+      "expected": "2",
+      "observed": "2"
+    },
+    {
+      "case": "filter-exponent900-equal-float64",
+      "cutoff": "0x1p+900",
+      "candidates": "2",
+      "exact_resolutions": "2",
+      "expected": "0",
+      "observed": "0"
+    },
+    {
+      "case": "filter-exponent900-inside-float64",
+      "cutoff": "0x1.0000000000001p+900",
+      "candidates": "2",
+      "exact_resolutions": "2",
+      "expected": "2",
+      "observed": "2"
+    }
+  ],
+  "spatial_rank_samples": [
+    {
+      "rank": 0,
+      "ranks": 4,
+      "case": "PIMG-006",
+      "backend": "cpu-mpi",
+      "dtype": "float32",
+      "mode": "spatial",
+      "algorithm": "cell_list",
+      "owned_atoms": 1,
+      "target_images": 396,
+      "remote_images": 216,
+      "halo_sent_bytes": 15120,
+      "halo_received_bytes": 18144,
+      "host_owned_bytes": 52,
+      "host_halo_bytes": 33264,
+      "host_transport_bytes": 107136,
+      "host_result_bytes": 10752,
+      "device_source_bytes": 0,
+      "device_peak_bytes": 0,
+      "candidates": 395,
+      "refined": 0,
+      "seconds": 0.000660761,
+      "max_rank_seconds": 0.000661072
+    },
+    {
+      "rank": 1,
+      "ranks": 4,
+      "case": "PIMG-006",
+      "backend": "cpu-mpi",
+      "dtype": "float32",
+      "mode": "spatial",
+      "algorithm": "cell_list",
+      "owned_atoms": 0,
+      "target_images": 0,
+      "remote_images": 0,
+      "halo_sent_bytes": 0,
+      "halo_received_bytes": 0,
+      "host_owned_bytes": 0,
+      "host_halo_bytes": 0,
+      "host_transport_bytes": 0,
+      "host_result_bytes": 8,
+      "device_source_bytes": 0,
+      "device_peak_bytes": 0,
+      "candidates": 0,
+      "refined": 0,
+      "seconds": 0.000660741,
+      "max_rank_seconds": 0.000661072
+    },
+    {
+      "rank": 2,
+      "ranks": 4,
+      "case": "PIMG-006",
+      "backend": "cpu-mpi",
+      "dtype": "float32",
+      "mode": "spatial",
+      "algorithm": "cell_list",
+      "owned_atoms": 0,
+      "target_images": 0,
+      "remote_images": 0,
+      "halo_sent_bytes": 0,
+      "halo_received_bytes": 0,
+      "host_owned_bytes": 0,
+      "host_halo_bytes": 0,
+      "host_transport_bytes": 0,
+      "host_result_bytes": 8,
+      "device_source_bytes": 0,
+      "device_peak_bytes": 0,
+      "candidates": 0,
+      "refined": 0,
+      "seconds": 0.000660782,
+      "max_rank_seconds": 0.000661072
+    },
+    {
+      "rank": 3,
+      "ranks": 4,
+      "case": "PIMG-006",
+      "backend": "cpu-mpi",
+      "dtype": "float32",
+      "mode": "spatial",
+      "algorithm": "cell_list",
+      "owned_atoms": 1,
+      "target_images": 360,
+      "remote_images": 180,
+      "halo_sent_bytes": 18144,
+      "halo_received_bytes": 15120,
+      "host_owned_bytes": 52,
+      "host_halo_bytes": 30240,
+      "host_transport_bytes": 110592,
+      "host_result_bytes": 10752,
+      "device_source_bytes": 0,
+      "device_peak_bytes": 0,
+      "candidates": 359,
+      "refined": 0,
+      "seconds": 0.000661072,
+      "max_rank_seconds": 0.000661072
+    },
+    {
+      "rank": 0,
+      "ranks": 4,
+      "case": "PIMG-006",
+      "backend": "cuda-mpi",
+      "dtype": "float32",
+      "mode": "spatial",
+      "algorithm": "cell_list",
+      "owned_atoms": 1,
+      "target_images": 396,
+      "remote_images": 216,
+      "halo_sent_bytes": 15120,
+      "halo_received_bytes": 18144,
+      "host_owned_bytes": 52,
+      "host_halo_bytes": 33264,
+      "host_transport_bytes": 107136,
+      "host_result_bytes": 10752,
+      "device_source_bytes": 56,
+      "device_peak_bytes": 82339,
+      "candidates": 395,
+      "refined": 0,
+      "seconds": 0.000696918,
+      "max_rank_seconds": 0.000697098
+    },
+    {
+      "rank": 1,
+      "ranks": 4,
+      "case": "PIMG-006",
+      "backend": "cuda-mpi",
+      "dtype": "float32",
+      "mode": "spatial",
+      "algorithm": "cell_list",
+      "owned_atoms": 0,
+      "target_images": 0,
+      "remote_images": 0,
+      "halo_sent_bytes": 0,
+      "halo_received_bytes": 0,
+      "host_owned_bytes": 0,
+      "host_halo_bytes": 0,
+      "host_transport_bytes": 0,
+      "host_result_bytes": 8,
+      "device_source_bytes": 0,
+      "device_peak_bytes": 0,
+      "candidates": 0,
+      "refined": 0,
+      "seconds": 0.000696948,
+      "max_rank_seconds": 0.000697098
+    },
+    {
+      "rank": 2,
+      "ranks": 4,
+      "case": "PIMG-006",
+      "backend": "cuda-mpi",
+      "dtype": "float32",
+      "mode": "spatial",
+      "algorithm": "cell_list",
+      "owned_atoms": 0,
+      "target_images": 0,
+      "remote_images": 0,
+      "halo_sent_bytes": 0,
+      "halo_received_bytes": 0,
+      "host_owned_bytes": 0,
+      "host_halo_bytes": 0,
+      "host_transport_bytes": 0,
+      "host_result_bytes": 8,
+      "device_source_bytes": 0,
+      "device_peak_bytes": 0,
+      "candidates": 0,
+      "refined": 0,
+      "seconds": 0.000696958,
+      "max_rank_seconds": 0.000697098
+    },
+    {
+      "rank": 3,
+      "ranks": 4,
+      "case": "PIMG-006",
+      "backend": "cuda-mpi",
+      "dtype": "float32",
+      "mode": "spatial",
+      "algorithm": "cell_list",
+      "owned_atoms": 1,
+      "target_images": 360,
+      "remote_images": 180,
+      "halo_sent_bytes": 18144,
+      "halo_received_bytes": 15120,
+      "host_owned_bytes": 52,
+      "host_halo_bytes": 30240,
+      "host_transport_bytes": 110592,
+      "host_result_bytes": 10752,
+      "device_source_bytes": 56,
+      "device_peak_bytes": 74959,
+      "candidates": 359,
+      "refined": 0,
+      "seconds": 0.000697098,
+      "max_rank_seconds": 0.000697098
+    }
+  ],
+  "coverage": {
+    "PIMG-001 through PIMG-007": "Passed independent local key and geometry checks on CPU and CUDA, FP32 and FP64.",
+    "PIMG-008": "Passed CPU and host-staged CUDA MPI, 1\u20134 local ranks. Spatial and replicated shard unions compared against independent integer geometry. Whole-batch remapping checked separately.",
+    "PIMG-009": "Not applicable. No optional mixed-precision screen enabled.",
+    "PIMG-010": "Passed local image/node/edge limits, MPI halo and gather limits, and adequate-budget retries."
+  },
+  "blocked_release_checks": [
+    "Distinct physical GPUs (one GPU visible)",
+    "Multi-node MPI (one shared-memory node)",
+    "Spatial problem exceeding one GPU usable memory (requires multiple physical GPUs)"
+  ]
+}

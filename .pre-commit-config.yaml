@@ -48,10 +48,3 @@ repos:
         pass_filenames: false
         always_run: true
         require_serial: true
-      - id: mypy
-        name: Check public API types
-        entry: uv run --locked --no-sync mypy
-        language: system
-        files: ^(src/|tests/typecheck_api\.py$|pyproject\.toml$|uv\.lock$)
-        pass_filenames: false
-        require_serial: true
