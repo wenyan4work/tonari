@@ -24,3 +24,7 @@
 - Run every CUDA/GPU process outside the sandbox using the execution tool's approved unsandboxed mode. This includes device probes, CUDA builds, tests, benchmarks, and profilers.
 - Request the required execution escalation before launching a CUDA process; do not bypass sandbox or network controls. Do not conclude that a GPU is unavailable from a sandboxed probe.
 - If approved unsandboxed execution or required hardware is unavailable, report the CUDA check as blocked. Keep CPU validation separate.
+
+## Runtime files
+
+Put build and test temporary files in `.artifacts/`. Do not commit these files into git.
