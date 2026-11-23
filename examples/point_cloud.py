@@ -292,21 +292,30 @@ def ckdtree_reference(
 
 def canonical_keys(keys: np.ndarray) -> np.ndarray:
     keys = np.asarray(keys, dtype=np.int64)
-    if keys.ndim != 2 or keys.shape[1] != 5:
-        raise ValueError("edge keys must have shape (E,5)")
+    if keys.ndim != 2 or keys.shape[1] not in (5, 6):
+        raise ValueError("edge keys must have shape (E,5) or (E,6)")
     return keys[np.lexsort(keys[:, ::-1].T)]
 
 
 def compare_keys(actual: np.ndarray, expected: np.ndarray) -> dict:
     """Compare full image identities and independently detect duplicate rows."""
     actual, expected = canonical_keys(actual), canonical_keys(expected)
+    width = actual.shape[1]
+    if width != expected.shape[1]:
+        raise ValueError("actual and expected edge keys must have the same width")
     duplicates = int(np.all(actual[1:] == actual[:-1], axis=1).sum())
     reference_duplicates = int(np.all(expected[1:] == expected[:-1], axis=1).sum())
-    row_type = np.dtype([(f"k{i}", np.int64) for i in range(5)])
-    actual_rows = np.ascontiguousarray(actual).view(row_type).ravel()
-    expected_rows = np.ascontiguousarray(expected).view(row_type).ravel()
-    missing = np.setdiff1d(expected_rows, actual_rows)
-    extra = np.setdiff1d(actual_rows, expected_rows)
+    missing = extra = np.empty((0, width), dtype=np.int64)
+    if not np.array_equal(actual, expected):
+        row_type = np.dtype([(f"k{i}", np.int64) for i in range(width)])
+        actual_rows = np.ascontiguousarray(actual).view(row_type).ravel()
+        expected_rows = np.ascontiguousarray(expected).view(row_type).ravel()
+        missing = (
+            np.setdiff1d(expected_rows, actual_rows).view(np.int64).reshape(-1, width)
+        )
+        extra = (
+            np.setdiff1d(actual_rows, expected_rows).view(np.int64).reshape(-1, width)
+        )
     return {
         "passed": not (
             len(missing) or len(extra) or duplicates or reference_duplicates
@@ -317,8 +326,8 @@ def compare_keys(actual: np.ndarray, expected: np.ndarray) -> dict:
         "extra": len(extra),
         "duplicates": duplicates,
         "reference_duplicates": reference_duplicates,
-        "missing_examples": missing[:5].view(np.int64).reshape(-1, 5).tolist(),
-        "extra_examples": extra[:5].view(np.int64).reshape(-1, 5).tolist(),
+        "missing_examples": missing[:5].tolist(),
+        "extra_examples": extra[:5].tolist(),
     }
 
 

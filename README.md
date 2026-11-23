@@ -92,15 +92,30 @@ Native CTest and Python tests compare full atom-image keys against frozen refere
 uv run --locked --no-sync pytest -q -m "not cuda"
 ```
 
-Compare topology and end-to-end Python call times against independent references.
+Run the fixed-density sweep at 128, 512, 2,048, and 8,192 atoms. It compares
+nonperiodic and skew-periodic FP64 clouds with SciPy cKDTree using one and four
+Tonari CPU threads.
 
 ```sh
-uv run --locked --no-sync python -m benchmarks.compare --reference both --points 128
+mkdir -p .artifacts
+uv run --locked --no-sync python -m benchmarks.compare > .artifacts/compare-sweep.json
 ```
 
-Use `--reference ckdtree` or `--reference pymatgen` for one reference. Select CPU threads with `--threads` or a GPU with `--backend cuda --device 0`. Use
-`--input cloud.npz` to replay a case saved by `examples.point_cloud.save_case`.
-The benchmark exits with a failing status if the complete keys differ or it
-finds duplicate keys.
+Use `--sizes 128 512` to set sweep sizes or `--points 128` for a single
+skew-periodic cloud. Use `--workload nonperiodic` to select the nonperiodic
+workload. CPU runs use one and four threads by default. Use `--threads 1`
+to measure only the one-thread configuration. With a CUDA-enabled
+build, use `--backend cuda --device 0` to measure the local Python CUDA
+interface, including transfers between host and device.
 
-The [qualification record](benchmarks/results/native-qualification.json) contains the executed presets, reference versions, GPU refinement counters and per-rank measurements. The [CPU comparison](benchmarks/results/native-cutover-cpu.json) records timings for equivalent full-key searches. Distinct-GPU, multi-node, and over-single-GPU capacity qualification require the cluster job.
+Replay a cloud saved with `examples.point_cloud.save_case` against both references.
+Replay uses the dtype, cell, periodic flags, and cutoff stored in the NPZ.
+Use `--reference pymatgen` to select pymatgen alone.
+
+```sh
+uv run --locked --no-sync python -m benchmarks.compare --input cloud.npz --reference both > .artifacts/compare-replay.json
+```
+
+The report includes raw topology-only call times, timing summaries, and full-key
+comparisons for each measured repetition. A failed or incomplete row makes the
+benchmark exit with a nonzero status.
