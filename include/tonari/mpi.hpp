@@ -19,8 +19,7 @@ public:
 
 enum class Mode { replicated, spatial };
 
-template<Coordinate T>
-struct Geometry {
+template <Coordinate T> struct Geometry {
     std::array<T, 9> cell{};
     std::array<std::uint8_t, 3> pbc{};
 };
@@ -30,10 +29,9 @@ struct Origin {
     std::int64_t slot;
 };
 
-template<Coordinate T> class Plan;
+template <Coordinate T> class Plan;
 
-template<Coordinate T>
-class OwnedAtoms {
+template <Coordinate T> class OwnedAtoms {
 public:
     // Update Cartesian positions in place between builds. MPI keeps IDs and
     // provenance aligned; call distribute for insertion, deletion, or reordering.
@@ -67,8 +65,7 @@ struct RankMetrics {
     double wall_seconds{}, max_rank_wall_seconds{};
 };
 
-template<Coordinate T>
-struct Result {
+template <Coordinate T> struct Result {
     NeighborList<T> neighbors;
     std::vector<std::int64_t> owned_ids, row_offsets;
     std::vector<std::int64_t> source_local, target_local;
@@ -86,41 +83,35 @@ private:
 // Calls complete MPI traffic and any CUDA writes before return. CPU and CUDA
 // plans borrow host input spans. Keep the plan alive through all collectives
 // and destroy it on every rank before MPI_Finalize. Use one caller at a time.
-template<Coordinate T>
-class Plan {
+template <Coordinate T> class Plan {
 public:
-    Plan(MPI_Comm, Geometry<T>, const SearchOptions&, CpuExecution,
-         Mode = Mode::spatial);
+    Plan(MPI_Comm, Geometry<T>, const SearchOptions&, CpuExecution, Mode = Mode::spatial);
 #ifdef TONARI_MPI_WITH_CUDA
-    Plan(MPI_Comm, Geometry<T>, const SearchOptions&, CudaExecution,
-         Mode = Mode::spatial);
+    Plan(MPI_Comm, Geometry<T>, const SearchOptions&, CudaExecution, Mode = Mode::spatial);
 #endif
     ~Plan();
     Plan(Plan&&) noexcept;
     Plan& operator=(Plan&&) = delete;
 
-    OwnedAtoms<T> distribute(std::span<const T> positions,
-                             std::span<const std::int64_t> ids);
+    OwnedAtoms<T> distribute(std::span<const T> positions, std::span<const std::int64_t> ids);
 
     // Atom migration updates layout on success. As with distribute, the next
     // call must use the returned layout epoch. Failures leave the layout intact.
     Result<T> build(OwnedAtoms<T>& layout);
-    NeighborList<T> gather(const Result<T>& result, int root,
-                           std::int64_t max_bytes = INT64_MAX);
+    NeighborList<T> gather(const Result<T>& result, int root, std::int64_t max_bytes = INT64_MAX);
 
 private:
     struct Impl;
     std::shared_ptr<Impl> impl_;
 };
 
-template<Coordinate T, class Execution>
+template <Coordinate T, class Execution>
 Plan<T> make_plan(MPI_Comm comm, Geometry<T> geometry, const SearchOptions& options,
                   Execution execution, Mode mode = Mode::spatial) {
     return Plan<T>(comm, geometry, options, execution, mode);
 }
 
-template<Coordinate T>
-struct BatchResult {
+template <Coordinate T> struct BatchResult {
     NeighborList<T> neighbors;
     std::vector<std::int64_t> structure_ids, first_atoms;
 };
@@ -129,18 +120,18 @@ struct BatchResult {
 // structure. Entire structures are assigned round-robin. Edges retain their
 // supplied structure IDs and original concatenated atom indices. All input
 // buffers live on the host, including when execution is CUDA.
-template<Coordinate T>
+template <Coordinate T>
 BatchResult<T> distribute_batch(MPI_Comm, int root, BatchView<T>, std::span<const std::int64_t> ids,
                                 const SearchOptions&, CpuExecution = {});
 #ifdef TONARI_MPI_WITH_CUDA
-template<Coordinate T>
+template <Coordinate T>
 BatchResult<T> distribute_batch(MPI_Comm, int root, BatchView<T>, std::span<const std::int64_t> ids,
                                 const SearchOptions&, CudaExecution);
 #endif
 
 // Root gets all edges in lexicographic order. Every other rank returns an
 // empty result. max_bytes caps the root's receive and returned edge storage.
-template<Coordinate T>
+template <Coordinate T>
 NeighborList<T> gather_batch(MPI_Comm, const BatchResult<T>&, int root,
                              std::int64_t max_bytes = INT64_MAX);
 

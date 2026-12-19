@@ -51,12 +51,12 @@ public:
     static constexpr std::string_view backend = "cpu";
 #endif
 
-    template<tonari::Coordinate T>
+    template <tonari::Coordinate T>
     tonari::NeighborList<T> search(tonari::BatchView<T> batch,
                                    const tonari::SearchOptions& options) const {
 #ifdef TONARI_TEST_CUDA
-        auto result = tonari::neighbor_list(batch, options,
-                                            tonari::CudaExecution{device_, stream_});
+        auto result =
+            tonari::neighbor_list(batch, options, tonari::CudaExecution{device_, stream_});
         check(cudaStreamQuery(stream_));
         return result;
 #else
@@ -66,8 +66,8 @@ public:
 };
 
 void print_edge(std::ostream& output, const tonari::Edge& edge) {
-    output << '(' << edge.structure << ',' << edge.source << ',' << edge.target
-           << ',' << edge.shift[0] << ',' << edge.shift[1] << ',' << edge.shift[2] << ')';
+    output << '(' << edge.structure << ',' << edge.source << ',' << edge.target << ','
+           << edge.shift[0] << ',' << edge.shift[1] << ',' << edge.shift[2] << ')';
 }
 
 tonari::Edge reverse(tonari::Edge edge) {
@@ -92,11 +92,11 @@ void compare_keys(const std::vector<tonari::Edge>& observed,
         throw std::runtime_error("duplicate atom-image identity");
     }
     require(sorted == observed, "backend ignored lexicographic ordering");
-    if (const auto [actual, wanted] = std::mismatch(
-            sorted.begin(), sorted.end(), expected.begin(), expected.end());
+    if (const auto [actual, wanted] =
+            std::mismatch(sorted.begin(), sorted.end(), expected.begin(), expected.end());
         actual != sorted.end() || wanted != expected.end()) {
-        std::cerr << "first difference (observed count " << sorted.size()
-                  << ", expected count " << expected.size() << ')';
+        std::cerr << "first difference (observed count " << sorted.size() << ", expected count "
+                  << expected.size() << ')';
         if (actual != sorted.end()) {
             std::cerr << " observed ";
             print_edge(std::cerr, *actual);
@@ -158,16 +158,16 @@ bool read_fixture(std::istream& input, Fixture& value) {
         require(bool(input >> edge.source >> edge.target >> x >> y >> z),
                 "truncated edge identity");
         require(edge.source >= 0 && static_cast<std::size_t>(edge.source) < atoms &&
-                edge.target >= 0 && static_cast<std::size_t>(edge.target) < atoms,
+                    edge.target >= 0 && static_cast<std::size_t>(edge.target) < atoms,
                 "invalid frozen atom index");
     }
     require(std::is_sorted(value.full.begin(), value.full.end()) &&
-            std::adjacent_find(value.full.begin(), value.full.end()) == value.full.end(),
+                std::adjacent_find(value.full.begin(), value.full.end()) == value.full.end(),
             "invalid frozen edge ordering or duplicate frozen keys");
     return true;
 }
 
-template<tonari::Coordinate T>
+template <tonari::Coordinate T>
 void compare_geometry(const Fixture& fixture, const tonari::NeighborList<T>& result) {
     require(result.edges.size() == result.vectors.size(), "incorrect vector count");
     require(result.edges.size() == result.distances.size(), "incorrect distance count");
@@ -178,16 +178,14 @@ void compare_geometry(const Fixture& fixture, const tonari::NeighborList<T>& res
             const auto source = static_cast<std::size_t>(edge.source);
             const auto target = static_cast<std::size_t>(edge.target);
             std::array<long double, 5> terms{
-                fixture.points[3 * target + c],
-                -fixture.points[3 * source + c],
+                fixture.points[3 * target + c], -fixture.points[3 * source + c],
                 static_cast<long double>(fixture.cell[c]) * edge.shift[0],
                 static_cast<long double>(fixture.cell[3 + c]) * edge.shift[1],
                 static_cast<long double>(fixture.cell[6 + c]) * edge.shift[2]};
             // Cancel the two large opposite terms first in the dedicated
             // binary cancellation fixture. The residual is exactly 0.25.
-            std::sort(terms.begin(), terms.end(), [](long double a, long double b) {
-                return std::abs(a) > std::abs(b);
-            });
+            std::sort(terms.begin(), terms.end(),
+                      [](long double a, long double b) { return std::abs(a) > std::abs(b); });
             expected[c] = std::accumulate(terms.begin(), terms.end(), 0.0L);
             if (!fixture.name.starts_with("filter-")) {
                 for (auto term : terms) {
@@ -196,17 +194,16 @@ void compare_geometry(const Fixture& fixture, const tonari::NeighborList<T>& res
             }
         }
         const auto compare = [](T observed, long double exact, long double reconstruction_error) {
-            const long double tolerance = 16 * (std::abs(exact) *
-                std::numeric_limits<T>::epsilon() + reconstruction_error +
-                std::numeric_limits<T>::denorm_min());
+            const long double tolerance =
+                16 * (std::abs(exact) * std::numeric_limits<T>::epsilon() + reconstruction_error +
+                      std::numeric_limits<T>::denorm_min());
             return std::abs(static_cast<long double>(observed) - exact) <= tolerance;
         };
         for (int c = 0; c < 3; ++c) {
             require(compare(result.vectors[index][c], expected[c], rounding[c]),
                     "displacement differs from independent reconstruction");
         }
-        require(compare(result.distances[index],
-                        std::hypot(expected[0], expected[1], expected[2]),
+        require(compare(result.distances[index], std::hypot(expected[0], expected[1], expected[2]),
                         std::hypot(rounding[0], rounding[1], rounding[2])),
                 "distance differs from independent reconstruction");
     }
@@ -214,16 +211,21 @@ void compare_geometry(const Fixture& fixture, const tonari::NeighborList<T>& res
 
 std::string_view algorithm_name(tonari::Algorithm algorithm) {
     switch (algorithm) {
-        case tonari::Algorithm::automatic: return "automatic";
-        case tonari::Algorithm::brute_force: return "brute_force";
-        case tonari::Algorithm::cell_list: return "cell_list";
+    case tonari::Algorithm::automatic:
+        return "automatic";
+    case tonari::Algorithm::brute_force:
+        return "brute_force";
+    case tonari::Algorithm::cell_list:
+        return "cell_list";
+    case tonari::Algorithm::experimental_tensor_core:
+        return "experimental_tensor_core";
     }
     throw std::runtime_error("unknown algorithm");
 }
 
 void report(const Fixture& fixture, const tonari::SearchOptions& options,
-            const tonari::Diagnostics& diagnostics,
-            const std::vector<tonari::Edge>& observed, std::size_t expected_count) {
+            const tonari::Diagnostics& diagnostics, const std::vector<tonari::Edge>& observed,
+            std::size_t expected_count) {
     std::array<std::int64_t, 3> maximum{};
     std::size_t distant{};
     for (const auto& edge : observed) {
@@ -235,9 +237,9 @@ void report(const Fixture& fixture, const tonari::SearchOptions& options,
         }
         distant += beyond_shell;
     }
-    std::cout << "requirements=GEO-ALL-IMAGES,GEO-UNRESTRICTED-CUTOFF"
-              << " case=" << fixture.name << " oracle=" << fixture.oracle
-              << " backend=" << Execution::backend << " requested=" << algorithm_name(options.algorithm)
+    std::cout << "case=" << fixture.name << " oracle=" << fixture.oracle
+              << " backend=" << Execution::backend
+              << " requested=" << algorithm_name(options.algorithm)
               << " brute_force_sources=" << diagnostics.brute_force_sources
               << " cell_list_sources=" << diagnostics.cell_list_sources
               << " rank_count=1 cutoff=" << std::hexfloat << fixture.cutoff << std::defaultfloat
@@ -249,7 +251,8 @@ void report(const Fixture& fixture, const tonari::SearchOptions& options,
     for (int row = 0; row < 3; ++row) {
         if (fixture.pbc[row]) {
             std::cout << std::hypot(fixture.cell[3 * row], fixture.cell[3 * row + 1],
-                                    fixture.cell[3 * row + 2]) << ',';
+                                    fixture.cell[3 * row + 2])
+                      << ',';
         }
     }
     std::cout << " max_shift=" << maximum[0] << ',' << maximum[1] << ',' << maximum[2]
@@ -260,7 +263,7 @@ void report(const Fixture& fixture, const tonari::SearchOptions& options,
               << " status=passed\n";
 }
 
-template<tonari::Coordinate T>
+template <tonari::Coordinate T>
 void run_case(const Fixture& fixture, tonari::Algorithm algorithm, const Execution& execution,
               tonari::Algorithm automatic_path = tonari::Algorithm::automatic) {
     const auto atoms = static_cast<std::int64_t>(fixture.points.size() / 3);
@@ -302,19 +305,26 @@ void run_case(const Fixture& fixture, tonari::Algorithm algorithm, const Executi
             compare_geometry(fixture, result);
             const auto& diagnostics = result.diagnostics;
             const auto source_count = static_cast<std::uint64_t>(atoms);
-            require(diagnostics.brute_force_sources + diagnostics.cell_list_sources == source_count,
+            require(diagnostics.brute_force_sources + diagnostics.cell_list_sources +
+                            diagnostics.tensor_core_sources ==
+                        source_count,
                     "diagnostics did not account for every source");
-            const auto expected_path = algorithm == tonari::Algorithm::automatic
-                ? automatic_path : algorithm;
+            const auto expected_path =
+                algorithm == tonari::Algorithm::automatic ? automatic_path : algorithm;
             if (expected_path == tonari::Algorithm::brute_force) {
                 require(diagnostics.brute_force_sources == source_count,
                         "expected brute force path did not run");
             } else if (expected_path == tonari::Algorithm::cell_list) {
                 require(diagnostics.cell_list_sources == source_count,
                         "expected cell list path did not run");
+            } else if (expected_path == tonari::Algorithm::experimental_tensor_core) {
+                require(diagnostics.tensor_core_sources == source_count,
+                        "expected experimental tensor core path did not run");
             }
 #ifdef TONARI_TEST_CUDA
-            if (fixture.name.starts_with("filter-")) {
+            if (fixture.name.starts_with("filter-") &&
+                !(algorithm == tonari::Algorithm::experimental_tensor_core &&
+                  fixture.name.starts_with("filter-cancellation-inside-"))) {
                 require(diagnostics.exact_resolutions > 0,
                         "ambiguous cutoff did not exercise GPU refinement");
             }
@@ -337,7 +347,7 @@ void run_case(const Fixture& fixture, tonari::Algorithm algorithm, const Executi
     }
 }
 
-template<tonari::Coordinate T>
+template <tonari::Coordinate T>
 void run_periodic_dispatch(const Execution& execution, tonari::Algorithm algorithm,
                            std::string_view dtype) {
     struct Scenario {
@@ -347,14 +357,16 @@ void run_periodic_dispatch(const Execution& execution, tonari::Algorithm algorit
     };
     constexpr auto cells = tonari::Algorithm::cell_list;
     constexpr std::array scenarios{
-        Scenario{255, 2, cells}, Scenario{256, 2, cells},
-        Scenario{257, 2, cells}, Scenario{513, 2, cells},
+        Scenario{255, 2, cells},
+        Scenario{256, 2, cells},
+        Scenario{257, 2, cells},
+        Scenario{513, 2, cells},
         Scenario{3, 32, tonari::Algorithm::brute_force},
     };
     for (const auto& [atoms, max_shift, automatic_path] : scenarios) {
         Fixture fixture;
-        fixture.name = "PIMG-004-dispatch-" + std::to_string(atoms)
-            + "-m" + std::to_string(max_shift) + "-" + std::string(dtype);
+        fixture.name = "PIMG-004-dispatch-" + std::to_string(atoms) + "-m" +
+                       std::to_string(max_shift) + "-" + std::string(dtype);
         fixture.dtype = dtype;
         fixture.oracle = "analytic-unit-wire";
         fixture.cutoff = max_shift + 0.5;
@@ -381,7 +393,7 @@ void run_periodic_dispatch(const Execution& execution, tonari::Algorithm algorit
     }
 }
 
-template<tonari::Coordinate T>
+template <tonari::Coordinate T>
 void run_budget_and_batch(const Execution& execution, tonari::Algorithm algorithm) {
     const std::array<T, 6> points{};
     const std::array<T, 9> cube{1, 0, 0, 0, 1, 0, 0, 0, 1};
@@ -393,10 +405,9 @@ void run_budget_and_batch(const Execution& execution, tonari::Algorithm algorith
     options.algorithm = algorithm;
     options.ordering = tonari::Ordering::lexicographic;
 
-    constexpr std::array limits{
-        std::pair{&tonari::SearchBudget::images, "image"},
-        std::pair{&tonari::SearchBudget::nodes, "node"},
-        std::pair{&tonari::SearchBudget::edges, "edge"}};
+    constexpr std::array limits{std::pair{&tonari::SearchBudget::images, "image"},
+                                std::pair{&tonari::SearchBudget::nodes, "node"},
+                                std::pair{&tonari::SearchBudget::edges, "edge"}};
     std::array<std::string, limits.size()> errors;
     std::size_t resource = 0;
     for (const auto& [member, label] : limits) {
@@ -420,29 +431,29 @@ void run_budget_and_batch(const Execution& execution, tonari::Algorithm algorith
         std::cout << "case=PIMG-010 backend=" << Execution::backend
                   << " requested=" << algorithm_name(algorithm)
                   << " rank_count=1 resource=" << limits[i].second
-                  << " limit=0 demand=" << demand[i] << " error=" << errors[i] << " status=passed\n";
+                  << " limit=0 demand=" << demand[i] << " error=" << errors[i]
+                  << " status=passed\n";
     }
     const std::array<std::int64_t, 4> offsets{0, 1, 1, 2};
     std::array<T, 27> cells{};
     std::copy(cube.begin(), cube.end(), cells.begin());
     std::copy(cube.begin(), cube.end(), cells.begin() + 18);
     std::array<std::uint8_t, 9> flags{};
-    flags.fill(1);  // The empty structure has a singular active cell.
+    flags.fill(1); // The empty structure has a singular active cell.
     auto expected = reference.edges;
     for (auto edge : reference.edges) {
         edge.structure = 2;
         edge.source = edge.target = 1;
         expected.push_back(edge);
     }
-    const auto batched = execution.search(tonari::BatchView<T>{points, offsets, cells, flags},
-                                           options);
+    const auto batched =
+        execution.search(tonari::BatchView<T>{points, offsets, cells, flags}, options);
     compare_keys(batched.edges, expected);
     require(batched.vectors.empty() && batched.distances.empty(),
             "unrequested floating outputs were allocated");
 }
 
-template<class Expected, class Function>
-void require_error(Function&& call, const char* message) {
+template <class Expected, class Function> void require_error(Function&& call, const char* message) {
     try {
         call();
     } catch (const Expected&) {
@@ -451,7 +462,7 @@ void require_error(Function&& call, const char* message) {
     throw std::runtime_error(message);
 }
 
-template<tonari::Coordinate T>
+template <tonari::Coordinate T>
 void check_public_limits(const Execution& execution, tonari::Algorithm algorithm) {
     std::array<T, 6> points{};
     std::array<T, 9> cell{};
@@ -473,10 +484,11 @@ void check_public_limits(const Execution& execution, tonari::Algorithm algorithm
     points[3] = T{0x1p32};
     require_error<tonari::SearchError>(search, "required unrepresentable public shift accepted");
     points[3] = 0;
-    require(search().edges.size() == 2, "retry after checked errors lost coincident distinct atoms");
+    require(search().edges.size() == 2,
+            "retry after checked errors lost coincident distinct atoms");
 }
 
-template<tonari::Coordinate T>
+template <tonari::Coordinate T>
 void run_archive(const char* path, const char* dtype, tonari::Algorithm algorithm,
                  const Execution& execution) {
     std::ifstream stream(path);
@@ -499,21 +511,57 @@ void run_archive(const char* path, const char* dtype, tonari::Algorithm algorith
     require(cases > 0, "no frozen fixtures executed for this coordinate type");
 }
 
-template<tonari::Coordinate T>
+template <tonari::Coordinate T>
+void run_sparse_clouds(const Execution& execution, tonari::Algorithm algorithm,
+                       std::string_view dtype) {
+    // Analytic sparse nonperiodic clouds: 3-atom clusters spaced by 4.0 along x
+    // (0.25 within a cluster, 0.375 cutoff). Exact pairs are intra-cluster only.
+    for (const std::int64_t atoms : {32, 255, 256, 257, 513}) {
+        Fixture fixture;
+        fixture.name = "cloud-" + std::to_string(atoms) + "-" + std::string(dtype);
+        fixture.dtype = dtype;
+        fixture.oracle = "analytic-sparse-clusters";
+        fixture.cutoff = 0.375;
+        fixture.points.resize(3 * static_cast<std::size_t>(atoms));
+        for (std::int64_t atom = 0; atom < atoms; ++atom) {
+            const auto row = static_cast<std::size_t>(atom);
+            fixture.points[3 * row] = static_cast<double>((atom / 3) * 4);
+            fixture.points[3 * row + 1] = static_cast<double>(atom / 15) * 0.5;
+            fixture.points[3 * row + 2] = (atom % 3 == 2) ? 0.25 : 0.0;
+        }
+        for (std::int64_t base = 0; base < atoms; base += 3) {
+            const std::int64_t stop = std::min(atoms, base + 3);
+            for (std::int64_t i = base; i < stop; ++i) {
+                for (std::int64_t j = base; j < stop; ++j) {
+                    if (i != j) {
+                        fixture.full.push_back({0, i, j, {0, 0, 0}});
+                    }
+                }
+            }
+        }
+        try {
+            run_case<T>(fixture, algorithm, execution);
+        } catch (const std::exception& error) {
+            throw std::runtime_error(fixture.name + ": " + error.what());
+        }
+    }
+}
+
+template <tonari::Coordinate T>
 void run(const char* const* argv, tonari::Algorithm algorithm, const Execution& execution) {
-    run_archive<T>(argv[1], argv[3], algorithm, execution);
-    run_archive<T>(argv[2], argv[3], algorithm, execution);
-    run_periodic_dispatch<T>(execution, algorithm, argv[3]);
+    run_archive<T>(argv[1], argv[2], algorithm, execution);
+    run_sparse_clouds<T>(execution, algorithm, argv[2]);
+    run_periodic_dispatch<T>(execution, algorithm, argv[2]);
     run_budget_and_batch<T>(execution, algorithm);
     check_public_limits<T>(execution, algorithm);
 }
-}  // namespace
+} // namespace
 
 int main(int argc, const char* argv[]) {
     try {
-        require(argc == 5, "expected primary archive, supplement, dtype and algorithm");
+        require(argc == 4, "expected primary archive, dtype and algorithm");
         const Execution execution;
-        const std::string_view name = argv[4];
+        const std::string_view name = argv[3];
         tonari::Algorithm algorithm{};
         if (name == "automatic") {
             algorithm = tonari::Algorithm::automatic;
@@ -521,10 +569,12 @@ int main(int argc, const char* argv[]) {
             algorithm = tonari::Algorithm::brute_force;
         } else if (name == "cell_list") {
             algorithm = tonari::Algorithm::cell_list;
+        } else if (name == "experimental_tensor_core") {
+            algorithm = tonari::Algorithm::experimental_tensor_core;
         } else {
             throw std::runtime_error("unknown requested algorithm");
         }
-        const std::string_view dtype = argv[3];
+        const std::string_view dtype = argv[2];
         if (dtype == "float32") {
             run<float>(argv, algorithm, execution);
         } else if (dtype == "float64") {

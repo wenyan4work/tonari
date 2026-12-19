@@ -16,9 +16,9 @@ from time import perf_counter_ns
 
 import numpy as np
 
-from examples.point_cloud import (
+from tests.support.ckdtree_reference import ckdtree_reference
+from tests.support.clouds import (
     canonical_keys,
-    ckdtree_reference,
     compare_keys,
     generate_cloud,
     load_case,
@@ -36,6 +36,7 @@ WORKLOADS = {
 DIAGNOSTICS = (
     "brute_force_sources",
     "cell_list_sources",
+    "tensor_core_sources",
     "candidates",
     "exact_resolutions",
     "images",
@@ -86,7 +87,9 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     )
     parser.add_argument("--device", type=int, help="CUDA device index (default: 0)")
     parser.add_argument(
-        "--algorithm", choices=("auto", "brute_force", "cell_list"), default="auto"
+        "--algorithm",
+        choices=("auto", "brute_force", "cell_list", "experimental_tensor_core"),
+        default="auto",
     )
     parser.add_argument("--half-list", action="store_true")
     parser.add_argument("--include-self", action="store_true")
@@ -110,6 +113,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--threads requires --backend cpu")
     if args.device is not None and (args.backend != "cuda" or args.device < 0):
         parser.error("--device requires --backend cuda and a nonnegative device index")
+    if args.algorithm == "experimental_tensor_core" and args.backend != "cuda":
+        parser.error("--algorithm experimental_tensor_core requires --backend cuda")
     if args.input is not None and any(
         value is not None
         for value in (args.workload, args.dtype, args.seed, args.cutoff)

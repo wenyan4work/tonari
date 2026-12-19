@@ -61,7 +61,13 @@ def test_batch_empty_structure_and_output_geometry(backend, dtype):
     backing = np.array([0, 0.25, 5, 5.5], dtype=dtype)
     positions = np.zeros((4, 6), dtype=dtype)
     positions[:, 0] = backing
-    cells = np.stack([np.eye(3), np.zeros((3, 3)), np.eye(3)])
+    cells = np.stack(
+        [
+            np.eye(3, dtype=dtype),
+            np.zeros((3, 3), dtype=dtype),
+            np.eye(3, dtype=dtype),
+        ]
+    )
     result = neighbor_list(
         positions[:, ::2],
         0.75,
@@ -109,6 +115,7 @@ def test_empty_batch_and_requested_empty_outputs():
         ({"pbc": [True, False, False]}, "requires a cell"),
         ({"pbc": [256, 0, 0]}, "zero or one"),
         ({"algorithm": "bogus"}, "algorithm"),
+        ({"algorithm": "experimental_tensor_core"}, "CUDA backend"),
         ({"device": 0}, "device"),
         ({"threads": 0}, "positive"),
     ],
@@ -116,6 +123,34 @@ def test_empty_batch_and_requested_empty_outputs():
 def test_invalid_arguments(kwargs, message):
     with pytest.raises(InputError, match=message):
         neighbor_list([[0, 0, 0]], 1.0, **kwargs)
+
+
+def test_precision_mismatch_is_rejected():
+    p32 = np.zeros((2, 3), dtype=np.float32)
+    p64 = np.zeros((2, 3), dtype=np.float64)
+    c32 = np.eye(3, dtype=np.float32)
+    c64 = np.eye(3, dtype=np.float64)
+    with pytest.raises(InputError, match="cell dtype"):
+        neighbor_list(p32, 1.0, cell=c64, pbc=[True, True, True])
+    with pytest.raises(InputError, match="cell dtype"):
+        neighbor_list(p64, 1.0, cell=c32, pbc=[True, True, True])
+    with pytest.raises(InputError, match="cell dtype"):
+        neighbor_list(
+            p32, 1.0, cell=np.eye(3, dtype=np.float16), pbc=[True, True, True]
+        )
+    with pytest.raises(InputError, match="exact float32 precision"):
+        neighbor_list(
+            p32, 1.0, cell=np.diag([(1 << 24) + 1, 1, 1]), pbc=[True, True, True]
+        )
+    with pytest.raises(InputError, match="exact float64 precision"):
+        neighbor_list(np.array([[0, 0, 0], [(1 << 53) + 1, 0, 0]], dtype=np.int64), 1.0)
+    with pytest.raises(InputError, match="real scalar"):
+        neighbor_list(p64, True)  # type: ignore[arg-type]
+    # Exact small integral cells still convert cleanly to float32.
+    result = neighbor_list(
+        p32, 0.5, cell=np.eye(3, dtype=np.int32), pbc=[True, False, False]
+    )
+    assert len(result) == 2
 
 
 def test_resource_error_and_retry():

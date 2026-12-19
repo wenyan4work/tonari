@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from itertools import product
 
 import numpy as np
@@ -9,13 +8,17 @@ import pytest
 
 from scripts.freeze_geometry_fixtures import (
     _bravais,
+    _edge_cases,
     _existing_material_records,
     _material_cases,
     _pimg,
 )
 from tests.support.exact_reference import exact_neighbor_list
 from tests.support.frozen_fixtures import FrozenCase, read_archive
-from tests.support.pymatgen_reference import pymatgen_neighbor_list
+from tests.support.pymatgen_reference import (
+    PymatgenReferenceUnsupported,
+    pymatgen_neighbor_list,
+)
 
 CASES = read_archive()
 
@@ -109,35 +112,7 @@ def test_frozen_catalog_metadata_and_coverage() -> None:
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
-def test_frozen_reference_roundtrip(
-    case: FrozenCase, record_property: Callable[[str, object], None]
-) -> None:
-    active = case.cell[case.pbc].astype(np.float64)
-    shifts = [key[2:] for key in case.keys]
-    spacings = (
-        (1 / np.linalg.norm(np.linalg.pinv(active), axis=0)).tolist()
-        if len(active)
-        else []
-    )
-    for name, value in {
-        "requirement_ids": "GEO-ALL-IMAGES,GEO-UNRESTRICTED-CUTOFF",
-        "fixture_id": case.id,
-        "cutoff_hex": case.cutoff.hex(),
-        "active_edge_lengths": repr(np.linalg.norm(active, axis=1).tolist()),
-        "active_plane_spacings": repr(spacings),
-        "pbc": "".join(str(int(flag)) for flag in case.pbc),
-        "max_shift_components": repr(
-            tuple(max((abs(s[a]) for s in shifts), default=0) for a in range(3))
-        ),
-        "expected_key_count": len(case.keys),
-        "outside_first_shell_count": sum(max(map(abs, s)) > 1 for s in shifts),
-        "dtype": str(case.positions.dtype),
-        "precision": "robust",
-        "oracles": "rational,pymatgen",
-        "screening_path": "none",
-        "rank_count": 1,
-    }.items():
-        record_property(name, value)
+def test_frozen_reference_roundtrip(case: FrozenCase) -> None:
     record = case.metadata
     for array, original_name, frozen_name in (
         (case.positions, "original_positions_hex", "positions_hex"),
@@ -162,10 +137,14 @@ def test_frozen_reference_roundtrip(
     _assert_keys(
         exact_neighbor_list(case.positions, case.cell, case.pbc, case.cutoff), case.keys
     )
-    _assert_keys(
-        pymatgen_neighbor_list(case.positions, case.cell, case.pbc, case.cutoff),
-        case.keys,
-    )
+    if case.id.startswith(("filter-cancellation-", "filter-exponent")):
+        with pytest.raises(PymatgenReferenceUnsupported):
+            pymatgen_neighbor_list(case.positions, case.cell, case.pbc, case.cutoff)
+    else:
+        _assert_keys(
+            pymatgen_neighbor_list(case.positions, case.cell, case.pbc, case.cutoff),
+            case.keys,
+        )
 
 
 def test_archive_detects_common_identity_mutations() -> None:
@@ -199,7 +178,7 @@ def test_archive_detects_common_identity_mutations() -> None:
         with pytest.raises(AssertionError):
             _assert_keys(arrays(mutated), full)
     with pytest.raises(AssertionError, match="duplicate"):
-        _assert_keys(arrays(full + (full[0],)), full)
+        _assert_keys(arrays((*full, full[0])), full)
     large = next(case for case in CASES if case.id == "PIMG-001-cubic-float64")
     clamped = next(case for case in CASES if case.id == "PIMG-007-r1-float64")
     with pytest.raises(AssertionError):
@@ -215,7 +194,12 @@ def test_archive_detects_common_identity_mutations() -> None:
 def test_generator_reproduces_frozen_records_without_writing() -> None:
     generated = json.loads(
         json.dumps(
-            [*_bravais(), *_pimg(), *_material_cases(_existing_material_records())]
+            [
+                *_bravais(),
+                *_pimg(),
+                *_edge_cases(),
+                *_material_cases(_existing_material_records()),
+            ]
         )
     )
     archived = [case.metadata for case in CASES]

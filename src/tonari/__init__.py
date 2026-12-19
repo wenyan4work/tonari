@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import numbers
 import operator
 from dataclasses import dataclass
 from typing import Literal
@@ -47,6 +48,15 @@ def _host_array(array: np.ndarray, dtype: np.dtype | type) -> np.ndarray:
     return np.require(array, dtype=dtype, requirements=["C", "A"])
 
 
+def _require_exact_integral(array: np.ndarray, target: np.dtype, name: str) -> None:
+    limit = (1 << 24) if target == np.dtype(np.float32) else (1 << 53)
+    if array.dtype.kind == "u":
+        if np.any(array > limit):
+            raise InputError(f"integral {name} values exceed exact {target} precision")
+    elif np.any((array < -limit) | (array > limit)):
+        raise InputError(f"integral {name} values exceed exact {target} precision")
+
+
 def neighbor_list(
     positions: ArrayLike,
     cutoff: float,
@@ -57,7 +67,9 @@ def neighbor_list(
     backend: Literal["cpu", "cuda"] = "cpu",
     device: int | None = None,
     threads: int | None = None,
-    algorithm: Literal["auto", "brute_force", "cell_list"] = "auto",
+    algorithm: Literal[
+        "auto", "brute_force", "cell_list", "experimental_tensor_core"
+    ] = "auto",
     ordering: Literal["unspecified", "source", "lexicographic"] = "unspecified",
     half_list: bool = False,
     include_self: bool = False,
@@ -68,10 +80,12 @@ def neighbor_list(
     """Find every atom image strictly inside the binary64 cutoff.
 
     Supply an (N, 3) array of Cartesian positions. Float32 and float64
-    retain their precision. Integral positions become float64. For one
-    structure, cell and pbc have shapes (3, 3) and (3,). For a batch, pass
-    B+1 atom offsets and metadata with a leading dimension B. Cell vectors
-    are rows and use the positions dtype. Periodicity defaults to off.
+    retain their precision. Integral positions promote to float64 when
+    exactly representable. For one structure, cell and pbc have shapes
+    (3, 3) and (3,). For a batch, pass B+1 atom offsets and metadata with
+    a leading dimension B. Floating cell arrays must match the positions
+    dtype; integral cells must be exactly representable in that dtype.
+    Periodicity defaults to off.
 
     Both backends take host inputs and return owned NumPy arrays. The CUDA
     backend uses the default stream on the selected device, zero by default.
@@ -82,11 +96,16 @@ def neighbor_list(
     the zero-shift self edge. Requested vectors and distances use the
     positions dtype.
     """
+    if isinstance(cutoff, bool) or not isinstance(cutoff, numbers.Real):
+        raise InputError("cutoff must be a real scalar")
+    cutoff_value = float(cutoff)
+
     points = np.asarray(positions)
     if points.ndim != 2 or points.shape[1] != 3:
         raise InputError("positions must have shape (N, 3)")
     if points.dtype.kind in "iu":
         dtype = np.dtype(np.float64)
+        _require_exact_integral(points, dtype, "positions")
     elif points.dtype.type in (np.float32, np.float64):
         dtype = np.dtype(points.dtype.type)
     else:
@@ -119,6 +138,13 @@ def neighbor_list(
         cells = np.asarray(cell)
         if cells.shape != (*metadata_shape, 3, 3) or cells.dtype.kind not in "fiu":
             raise InputError("cell must have one real 3-by-3 matrix per structure")
+        if cells.dtype.kind == "f":
+            if cells.dtype.newbyteorder("=") != dtype:
+                raise InputError(
+                    f"cell dtype {cells.dtype} must match positions dtype {dtype}"
+                )
+        else:
+            _require_exact_integral(cells, dtype, "cell")
 
     if backend == "cpu":
         if device is not None:
@@ -136,7 +162,10 @@ def neighbor_list(
         raise InputError("backend must be 'cpu' or 'cuda'")
 
     if algorithm not in _ALGORITHMS:
-        raise InputError("algorithm must be 'auto', 'brute_force', or 'cell_list'")
+        raise InputError(
+            "algorithm must be 'auto', 'brute_force', 'cell_list', "
+            "or 'experimental_tensor_core'"
+        )
     if ordering not in _ORDERINGS:
         raise InputError("ordering must be 'unspecified', 'source', or 'lexicographic'")
     return NeighborList(
@@ -145,7 +174,7 @@ def neighbor_list(
             _host_array(offsets, np.int64),
             _host_array(cells, dtype),
             flags,
-            cutoff,
+            cutoff_value,
             _ALGORITHMS[algorithm],
             half_list,
             include_self,

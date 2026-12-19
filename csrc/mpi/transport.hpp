@@ -14,7 +14,8 @@ namespace tonari::mpi::detail {
 using Count = std::int64_t;
 
 inline void check(int code, const char* operation) {
-    if (code == MPI_SUCCESS) return;
+    if (code == MPI_SUCCESS)
+        return;
     char buffer[MPI_MAX_ERROR_STRING]{};
     int length = 0;
     MPI_Error_string(code, buffer, &length);
@@ -22,7 +23,8 @@ inline void check(int code, const char* operation) {
 }
 
 inline Count count(std::size_t n) {
-    if (!std::in_range<Count>(n)) throw SearchError("MPI count exceeds int64 range");
+    if (!std::in_range<Count>(n))
+        throw SearchError("MPI count exceeds int64 range");
     return static_cast<Count>(n);
 }
 
@@ -38,10 +40,8 @@ inline Count bytes(Count n, Count width) {
     return n * width;
 }
 
-template<class T>
-void resize(std::vector<T>& buffer, Count size) {
-    if (!std::in_range<std::size_t>(size) ||
-        static_cast<std::size_t>(size) > buffer.max_size())
+template <class T> void resize(std::vector<T>& buffer, Count size) {
+    if (!std::in_range<std::size_t>(size) || static_cast<std::size_t>(size) > buffer.max_size())
         throw SearchError("MPI buffer exceeds addressable size");
     buffer.resize(static_cast<std::size_t>(size));
 }
@@ -60,7 +60,8 @@ public:
             throw InputError("an active MPI intracommunicator is required");
         int inter = 0;
         check(MPI_Comm_test_inter(comm, &inter), "MPI_Comm_test_inter");
-        if (inter) throw InputError("an MPI intracommunicator is required");
+        if (inter)
+            throw InputError("an MPI intracommunicator is required");
         check(MPI_Comm_dup(comm, &comm_), "MPI_Comm_dup");
         try {
             check(MPI_Comm_set_errhandler(comm_, MPI_ERRORS_RETURN), "MPI_Comm_set_errhandler");
@@ -81,13 +82,13 @@ public:
     ~Runtime() {
         int finalized = 0;
         MPI_Finalized(&finalized);
-        if (!finalized && comm_ != MPI_COMM_NULL) MPI_Comm_free(&comm_);
+        if (!finalized && comm_ != MPI_COMM_NULL)
+            MPI_Comm_free(&comm_);
     }
 
     MPI_Comm comm() const { return comm_; }
 
-    template<class F>
-    void prepare(F&& action) const {
+    template <class F> void prepare(F&& action) const {
         std::array<char, 512> message{};
         int kind = 0;
         try {
@@ -104,18 +105,20 @@ public:
         }
         const int local = kind ? rank : size;
         int first = size;
-        check(MPI_Allreduce(&local, &first, 1, MPI_INT, MPI_MIN, comm_), "MPI_Allreduce(error rank)");
-        if (first == size) return;
+        check(MPI_Allreduce(&local, &first, 1, MPI_INT, MPI_MIN, comm_),
+              "MPI_Allreduce(error rank)");
+        if (first == size)
+            return;
         check(MPI_Bcast(&kind, 1, MPI_INT, first, comm_), "MPI_Bcast(error kind)");
         check(MPI_Bcast(message.data(), static_cast<int>(message.size()), MPI_CHAR, first, comm_),
               "MPI_Bcast(error message)");
         const auto what = "rank " + std::to_string(first) + ": " + message.data();
-        if (kind == 1) throw InputError(what);
+        if (kind == 1)
+            throw InputError(what);
         throw SearchError(what);
     }
 
-    template<std::size_t N>
-    void agree(const std::array<std::uint64_t, N>& values) const {
+    template <std::size_t N> void agree(const std::array<std::uint64_t, N>& values) const {
         // The envelope length is independent of the caller's method and
         // metadata shape, so incompatible collective requests can be rejected.
         std::array<std::uint64_t, 16> request{};
@@ -123,7 +126,8 @@ public:
         request[0] = N;
         std::copy(values.begin(), values.end(), request.begin() + 1);
         auto root_request = request;
-        check(MPI_Bcast(root_request.data(), static_cast<int>(request.size()), MPI_UINT64_T, 0, comm_),
+        check(MPI_Bcast(root_request.data(), static_cast<int>(request.size()), MPI_UINT64_T, 0,
+                        comm_),
               "MPI_Bcast(collective arguments)");
         prepare([&] {
             if (request != root_request)
@@ -131,8 +135,7 @@ public:
         });
     }
 
-    template<class T>
-    std::vector<T> allgather(T value, MPI_Datatype type) const {
+    template <class T> std::vector<T> allgather(T value, MPI_Datatype type) const {
         std::vector<T> values;
         prepare([&] { values.resize(size); });
         check(MPI_Allgather(&value, 1, type, values.data(), 1, type, comm_), "MPI_Allgather");
@@ -140,16 +143,15 @@ public:
     }
 };
 
-template<Coordinate T>
-MPI_Datatype real_type() {
-    if constexpr (std::same_as<T, float>) return MPI_FLOAT;
+template <Coordinate T> MPI_Datatype real_type() {
+    if constexpr (std::same_as<T, float>)
+        return MPI_FLOAT;
     return MPI_DOUBLE;
 }
 
 // Transfer only represented scalar values and integers. Resizing the MPI
 // datatype to the object's stride skips any C++ padding between records.
-template<Coordinate T, int Reals, int Integers, int Flags = 0>
-struct Wire {
+template <Coordinate T, int Reals, int Integers, int Flags = 0> struct Wire {
     std::array<T, Reals> reals{};
     std::array<Count, Integers> ints{};
     std::array<std::uint8_t, Flags> flags{};
@@ -165,7 +167,8 @@ struct Wire {
         MPI_Type_free(&fields);
         check(status, "MPI_Type_create_resized");
         status = MPI_Type_commit(&result);
-        if (status != MPI_SUCCESS) MPI_Type_free(&result);
+        if (status != MPI_SUCCESS)
+            MPI_Type_free(&result);
         check(status, "MPI_Type_commit");
         return result;
     }
@@ -178,20 +181,20 @@ public:
     Datatype(const Datatype&) = delete;
     Datatype& operator=(const Datatype&) = delete;
     ~Datatype() {
-        if (value != MPI_DATATYPE_NULL) MPI_Type_free(&value);
+        if (value != MPI_DATATYPE_NULL)
+            MPI_Type_free(&value);
     }
 };
 
-template<class T>
-struct Transfer {
+template <class T> struct Transfer {
     std::vector<T> data;
     std::vector<Count> received, sent;
     Count transport_bytes{};
 };
 
-template<class T>
+template <class T>
 Transfer<T> exchange_payload(const Runtime& rt, std::vector<std::vector<T>>& outgoing,
-                     Count receive_limit = std::numeric_limits<Count>::max()) {
+                             Count receive_limit = std::numeric_limits<Count>::max()) {
     Transfer<T> result;
     std::vector<Count> send_offsets, recv_offsets;
     Datatype datatype;
@@ -204,12 +207,15 @@ Transfer<T> exchange_payload(const Runtime& rt, std::vector<std::vector<T>>& out
             result.sent[peer] = count(outgoing[peer].size());
             send_offsets[peer + std::size_t{1}] = sum(send_offsets[peer], result.sent[peer]);
         }
-        if constexpr (std::same_as<T, Count>) datatype.value = MPI_DATATYPE_NULL;
-        else datatype.value = T::make_type();
+        if constexpr (std::same_as<T, Count>)
+            datatype.value = MPI_DATATYPE_NULL;
+        else
+            datatype.value = T::make_type();
     });
     const MPI_Datatype type = datatype.value == MPI_DATATYPE_NULL ? MPI_INT64_T : datatype.value;
-    check(MPI_Alltoall(result.sent.data(), 1, MPI_INT64_T, result.received.data(), 1,
-                       MPI_INT64_T, rt.comm()), "MPI_Alltoall(payload counts)");
+    check(MPI_Alltoall(result.sent.data(), 1, MPI_INT64_T, result.received.data(), 1, MPI_INT64_T,
+                       rt.comm()),
+          "MPI_Alltoall(payload counts)");
     std::vector<T> send_buffer;
 #if MPI_VERSION >= 4
     std::vector<MPI_Count> sends, recvs;
@@ -224,12 +230,13 @@ Transfer<T> exchange_payload(const Runtime& rt, std::vector<std::vector<T>>& out
             throw SearchError("MPI receive resource limit exceeded: demand " +
                               std::to_string(recv_offsets.back()) + ", limit " +
                               std::to_string(receive_limit));
-        result.transport_bytes = bytes(sum(sum(send_offsets.back(), send_offsets.back()),
-                                          recv_offsets.back()), sizeof(T));
+        result.transport_bytes = bytes(
+            sum(sum(send_offsets.back(), send_offsets.back()), recv_offsets.back()), sizeof(T));
         resize(send_buffer, send_offsets.back());
         resize(result.data, recv_offsets.back());
         for (int peer = 0; peer < rt.size; ++peer)
-            std::copy(outgoing[peer].begin(), outgoing[peer].end(), send_buffer.begin() + send_offsets[peer]);
+            std::copy(outgoing[peer].begin(), outgoing[peer].end(),
+                      send_buffer.begin() + send_offsets[peer]);
         sends.resize(rt.size);
         recvs.resize(rt.size);
         send_displacements.resize(rt.size);
@@ -248,8 +255,10 @@ Transfer<T> exchange_payload(const Runtime& rt, std::vector<std::vector<T>>& out
 #endif
             sends[peer] = static_cast<decltype(sends)::value_type>(result.sent[peer]);
             recvs[peer] = static_cast<decltype(recvs)::value_type>(result.received[peer]);
-            send_displacements[peer] = static_cast<decltype(send_displacements)::value_type>(send_offsets[peer]);
-            recv_displacements[peer] = static_cast<decltype(recv_displacements)::value_type>(recv_offsets[peer]);
+            send_displacements[peer] =
+                static_cast<decltype(send_displacements)::value_type>(send_offsets[peer]);
+            recv_displacements[peer] =
+                static_cast<decltype(recv_displacements)::value_type>(recv_offsets[peer]);
         }
     });
     // Supply live storage even for implementations that dislike nullptr in
@@ -258,8 +267,8 @@ Transfer<T> exchange_payload(const Runtime& rt, std::vector<std::vector<T>>& out
     const auto* send = send_buffer.empty() ? &dummy : send_buffer.data();
     auto* recv = result.data.empty() ? &dummy : result.data.data();
 #if MPI_VERSION >= 4
-    check(MPI_Alltoallv_c(send, sends.data(), send_displacements.data(), type,
-                         recv, recvs.data(), recv_displacements.data(), type, rt.comm()),
+    check(MPI_Alltoallv_c(send, sends.data(), send_displacements.data(), type, recv, recvs.data(),
+                          recv_displacements.data(), type, rt.comm()),
           "MPI_Alltoallv_c");
 #else
     constexpr Count chunk = std::numeric_limits<int>::max();
@@ -268,27 +277,32 @@ Transfer<T> exchange_payload(const Runtime& rt, std::vector<std::vector<T>>& out
     check(MPI_Allreduce(&local_extent, &extent, 1, MPI_INT64_T, MPI_MAX, rt.comm()),
           "MPI_Allreduce(payload extent)");
     if (extent <= chunk) {
-        check(MPI_Alltoallv(send, sends.data(), send_displacements.data(), type,
-                            recv, recvs.data(), recv_displacements.data(), type, rt.comm()),
+        check(MPI_Alltoallv(send, sends.data(), send_displacements.data(), type, recv, recvs.data(),
+                            recv_displacements.data(), type, rt.comm()),
               "MPI_Alltoallv");
         return result;
     }
     // Give every process the same number of rounds. MPI send/recv matching
     // then holds even when a rank has neither a send nor a receive in a round.
-    const Count local_largest = std::max(*std::max_element(result.sent.begin(), result.sent.end()),
-                                        *std::max_element(result.received.begin(), result.received.end()));
+    const Count local_largest =
+        std::max(*std::max_element(result.sent.begin(), result.sent.end()),
+                 *std::max_element(result.received.begin(), result.received.end()));
     Count largest = 0;
     check(MPI_Allreduce(&local_largest, &largest, 1, MPI_INT64_T, MPI_MAX, rt.comm()),
           "MPI_Allreduce(peer payload)");
     for (Count offset = 0; offset < largest; offset += std::min(chunk, largest - offset)) {
         for (int delta = 0; delta < rt.size; ++delta) {
             const auto to = static_cast<int>((static_cast<Count>(rt.rank) + delta) % rt.size);
-            const auto from = static_cast<int>((static_cast<Count>(rt.rank) + rt.size - delta) % rt.size);
-            const auto nsend = static_cast<int>(std::clamp(result.sent[to] - offset, Count{0}, chunk));
-            const auto nrecv = static_cast<int>(std::clamp(result.received[from] - offset, Count{0}, chunk));
-            check(MPI_Sendrecv(nsend ? send + send_offsets[to] + offset : &dummy, nsend, type, to, 0,
-                               nrecv ? recv + recv_offsets[from] + offset : &dummy, nrecv, type, from, 0,
-                               rt.comm(), MPI_STATUS_IGNORE), "MPI_Sendrecv(payload chunk)");
+            const auto from =
+                static_cast<int>((static_cast<Count>(rt.rank) + rt.size - delta) % rt.size);
+            const auto nsend =
+                static_cast<int>(std::clamp(result.sent[to] - offset, Count{0}, chunk));
+            const auto nrecv =
+                static_cast<int>(std::clamp(result.received[from] - offset, Count{0}, chunk));
+            check(MPI_Sendrecv(nsend ? send + send_offsets[to] + offset : &dummy, nsend, type, to,
+                               0, nrecv ? recv + recv_offsets[from] + offset : &dummy, nrecv, type,
+                               from, 0, rt.comm(), MPI_STATUS_IGNORE),
+                  "MPI_Sendrecv(payload chunk)");
         }
     }
 #endif

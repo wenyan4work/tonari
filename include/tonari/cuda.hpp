@@ -6,7 +6,7 @@
 
 namespace tonari {
 
-enum class PositionMemory { host, device };
+enum class PositionMemory : std::uint8_t { host, device };
 
 // The caller owns the stream and sets the named device when creating it.
 // Search is synchronous and returns owned host output. Metadata is always
@@ -19,11 +19,12 @@ struct CudaExecution {
     PositionMemory positions = PositionMemory::host;
 };
 
-template<Coordinate T>
-NeighborList<T> neighbor_list(BatchView<T>, const SearchOptions&, CudaExecution);
+template <Coordinate T>
+NeighborList<T> neighbor_list(BatchView<T> batch, const SearchOptions& options,
+                              CudaExecution execution);
 
-template<Coordinate T>
-NeighborList<T> search_explicit_images(ExplicitImages<T>, const SearchOptions&,
-                                       CudaExecution);
+template <Coordinate T>
+NeighborList<T> search_explicit_images(ExplicitImages<T> view, const SearchOptions& options,
+                                       CudaExecution execution);
 
-}  // namespace tonari
+} // namespace tonari

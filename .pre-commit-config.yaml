@@ -1,7 +1,7 @@
 minimum_pre_commit_version: "4.3.0"
 default_install_hook_types: [pre-commit]
 
-# Every hook uses the versions already resolved in uv.lock. Sync before running.
+# Every Python hook uses the versions resolved in uv.lock. Sync before running.
 repos:
   - repo: local
     hooks:
@@ -15,6 +15,17 @@ repos:
         entry: uv run --locked --no-sync ruff format
         language: system
         types_or: [python, pyi]
+      - id: clang-format
+        name: clang-format (C++ and CUDA)
+        entry: uv run --locked --no-sync clang-format -i --style=file
+        language: system
+        types_or: [c++, cuda]
+      - id: clang-tidy
+        name: clang-tidy static analysis (C++)
+        entry: bash scripts/check_static_analysis.sh
+        language: system
+        files: ^(include/tonari|csrc/core)/.*\.(h|hpp|cpp)$
+        require_serial: true
       - id: check-toml
         name: Check TOML
         entry: uv run --locked --no-sync python -m pre_commit_hooks.check_toml

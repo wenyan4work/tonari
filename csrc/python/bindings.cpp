@@ -13,23 +13,21 @@
 namespace py = pybind11;
 namespace {
 
-template<class T>
-using Array = py::array_t<T, py::array::c_style>;
+template <class T> using Array = py::array_t<T, py::array::c_style>;
 
-template<class T>
-std::span<const T> view(const Array<T>& array) {
+template <class T> std::span<const T> view(const Array<T>& array) {
     return {array.data(), static_cast<std::size_t>(array.size())};
 }
 
-template<tonari::Coordinate T>
+template <tonari::Coordinate T>
 py::tuple search(const Array<T>& positions, const Array<std::int64_t>& offsets,
-                 const Array<T>& cells, const Array<std::uint8_t>& pbc,
-                 double cutoff, tonari::Algorithm algorithm, bool half_list,
-                 bool include_self, bool vectors, bool distances, tonari::Ordering ordering,
-                 tonari::SearchBudget budget, std::int64_t threads, int cuda_device) {
+                 const Array<T>& cells, const Array<std::uint8_t>& pbc, double cutoff,
+                 tonari::Algorithm algorithm, bool half_list, bool include_self, bool vectors,
+                 bool distances, tonari::Ordering ordering, tonari::SearchBudget budget,
+                 std::int64_t threads, int cuda_device) {
     const tonari::BatchView<T> batch{view(positions), view(offsets), view(cells), view(pbc)};
-    const tonari::SearchOptions options{cutoff, algorithm, half_list, include_self,
-                                        vectors, distances, ordering, budget};
+    const tonari::SearchOptions options{cutoff,  algorithm, half_list, include_self,
+                                        vectors, distances, ordering,  budget};
     tonari::NeighborList<T> result;
     {
         py::gil_scoped_release release;
@@ -72,21 +70,20 @@ py::tuple search(const Array<T>& positions, const Array<std::int64_t>& offsets,
         std::ranges::copy(result.distances, array.mutable_data());
         output_distances = std::move(array);
     }
-    return py::make_tuple(structures, sources, targets, shifts, output_vectors,
-                          output_distances, result.diagnostics);
+    return py::make_tuple(structures, sources, targets, shifts, output_vectors, output_distances,
+                          result.diagnostics);
 }
 
-template<tonari::Coordinate T>
-void bind_search(py::module_& module) {
+template <tonari::Coordinate T> void bind_search(py::module_& module) {
     module.def("search", &search<T>, py::arg("positions").noconvert(),
-        py::arg("offsets").noconvert(), py::arg("cells").noconvert(),
-        py::arg("pbc").noconvert(), py::arg("cutoff"), py::arg("algorithm"),
-        py::arg("half_list"), py::arg("include_self"), py::arg("vectors"),
-        py::arg("distances"), py::arg("ordering"), py::arg("budget"),
-        py::arg("threads"), py::arg("cuda_device"));
+               py::arg("offsets").noconvert(), py::arg("cells").noconvert(),
+               py::arg("pbc").noconvert(), py::arg("cutoff"), py::arg("algorithm"),
+               py::arg("half_list"), py::arg("include_self"), py::arg("vectors"),
+               py::arg("distances"), py::arg("ordering"), py::arg("budget"), py::arg("threads"),
+               py::arg("cuda_device"));
 }
 
-}  // namespace
+} // namespace
 
 PYBIND11_MODULE(_native, module) {
 #ifdef TONARI_PYTHON_CUDA
@@ -100,7 +97,8 @@ PYBIND11_MODULE(_native, module) {
     py::enum_<tonari::Algorithm>(module, "Algorithm")
         .value("auto", tonari::Algorithm::automatic)
         .value("brute_force", tonari::Algorithm::brute_force)
-        .value("cell_list", tonari::Algorithm::cell_list);
+        .value("cell_list", tonari::Algorithm::cell_list)
+        .value("experimental_tensor_core", tonari::Algorithm::experimental_tensor_core);
     py::enum_<tonari::Ordering>(module, "Ordering")
         .value("unspecified", tonari::Ordering::unspecified)
         .value("source", tonari::Ordering::source)
@@ -109,8 +107,8 @@ PYBIND11_MODULE(_native, module) {
     const tonari::SearchBudget defaults;
     py::class_<tonari::SearchBudget>(module, "SearchBudget")
         .def(py::init<std::int64_t, std::int64_t, std::int64_t>(),
-            py::arg("images") = defaults.images, py::arg("nodes") = defaults.nodes,
-            py::arg("edges") = defaults.edges)
+             py::arg("images") = defaults.images, py::arg("nodes") = defaults.nodes,
+             py::arg("edges") = defaults.edges)
         .def_readonly("images", &tonari::SearchBudget::images)
         .def_readonly("nodes", &tonari::SearchBudget::nodes)
         .def_readonly("edges", &tonari::SearchBudget::edges);
@@ -119,6 +117,7 @@ PYBIND11_MODULE(_native, module) {
         .def_readonly("exact_resolutions", &tonari::Diagnostics::exact_resolutions)
         .def_readonly("brute_force_sources", &tonari::Diagnostics::brute_force_sources)
         .def_readonly("cell_list_sources", &tonari::Diagnostics::cell_list_sources)
+        .def_readonly("tensor_core_sources", &tonari::Diagnostics::tensor_core_sources)
         .def_readonly("images", &tonari::Diagnostics::images)
         .def_readonly("target_nodes", &tonari::Diagnostics::target_nodes)
         .def_readonly("device_storage_bytes", &tonari::Diagnostics::device_storage_bytes)

@@ -9,4 +9,4 @@ set_target_properties(tonari_cuda PROPERTIES
   CUDA_STANDARD 20
   CUDA_STANDARD_REQUIRED ON)
 target_compile_options(tonari_cuda PRIVATE
-  $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;--ftz=false;-Xcompiler=-fno-fast-math,-ffp-contract=off>)
+  $<$<COMPILE_LANGUAGE:CUDA>:--extended-lambda;--ftz=false;-Xcompiler=-Wall,-Wextra,-fno-fast-math,-ffp-contract=off>)

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from benchmarks import compare
-from examples.point_cloud import save_case
+from tests.support.clouds import save_case
 
 
 @pytest.fixture
@@ -251,6 +251,7 @@ def test_measurement_order_rotates_after_warmup(skew_case, monkeypatch, capsys):
         ["--sizes", "0"],
         ["--reference", "both"],
         ["--backend", "cuda", "--threads", "2"],
+        ["--algorithm", "experimental_tensor_core"],
         ["--device", "0"],
         ["--repeats", "0"],
         ["--input", "cloud.npz", "--cutoff", "1"],

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import platform
 from collections.abc import Iterator
 from fractions import Fraction
@@ -37,6 +38,8 @@ def _candidate_demand(
     positions: np.ndarray, cell: np.ndarray, pbc: np.ndarray, cutoff: float
 ) -> int:
     """Exact pre-predicate demand from the independent rational pair bounds."""
+    if len(positions) == 0:
+        return 0
     axes = np.flatnonzero(pbc)
     active = [[Fraction.from_float(float(x)) for x in cell[a]] for a in axes]
     dual = _right_inverse(active) if len(axes) else []
@@ -220,6 +223,147 @@ def _pimg() -> Iterator[dict[str, Any]]:
             )
 
 
+def _edge_cases() -> Iterator[dict[str, Any]]:
+    """Supplemental boundary, partial-PBC, and extreme-exponent fixtures."""
+    no_pbc = np.zeros(3, dtype=bool)
+    wire_pbc = np.array([True, False, False], dtype=bool)
+    slab_pbc = np.array([True, True, False], dtype=bool)
+    full_pbc = np.ones(3, dtype=bool)
+    zero_cell = np.zeros((3, 3))
+    eye_cell = np.eye(3)
+    single = np.zeros((1, 3))
+    skew = np.array([[4.0, 0.0, 0.0], [28.0, 0.25, 0.0], [0.0, 0.0, 4.0]])
+    permuted = skew[[1, 2, 0]] * np.array([[-1.0], [1.0], [-1.0]])
+    tilted = np.array([[1.0, 0.5, 0.25], [0.75, 1.25, 0.5], [0.0, 0.0, 0.0]])
+    tilted_points = np.array(
+        [[0.25, 0.125, 1.0], [-0.5, 0.75, 0.0], [2.5, -1.0, -0.5], [1.0, 0.0, 1.0]]
+    )
+
+    for dtype in (np.float32, np.float64):
+        suffix = np.dtype(dtype).name
+
+        def emit(
+            case_id: str,
+            seed_type: str,
+            variant: str,
+            p: np.ndarray,
+            c: np.ndarray,
+            flags: np.ndarray,
+            r: float,
+            fixture_dtype: type = dtype,
+        ) -> dict[str, Any]:
+            return _case(
+                case_id,
+                seed_type,
+                {"family": "edge", "variant": variant},
+                p,
+                c,
+                flags,
+                r,
+                fixture_dtype,
+            )
+
+        yield emit(
+            f"empty-singular-cell-{suffix}",
+            "not-applicable",
+            "empty-singular-cell",
+            np.empty((0, 3)),
+            zero_cell,
+            full_pbc,
+            1.0,
+        )
+        yield emit(
+            f"PIMG-005-signed-permuted-{suffix}",
+            "not-applicable",
+            "signed-permuted-skew",
+            single,
+            permuted,
+            full_pbc,
+            0.375,
+        )
+        for label, radius in (
+            ("below", math.nextafter(2.0, 0.0)),
+            ("above", math.nextafter(2.0, math.inf)),
+        ):
+            yield emit(
+                f"PIMG-007-binary64-{label}-{suffix}",
+                "not-applicable",
+                f"binary64-{label}",
+                single,
+                eye_cell,
+                full_pbc,
+                radius,
+            )
+        for label, flags in (("wire", wire_pbc), ("slab", slab_pbc)):
+            yield emit(
+                f"tilted-{label}-{suffix}",
+                "not-applicable",
+                f"tilted-{label}",
+                tilted_points,
+                tilted,
+                flags,
+                2.375,
+            )
+        for index, seed in enumerate(SEEDS):
+            positions64, cell64 = seed.structure("conventional", np.float64)
+            cell = cell64.astype(dtype)
+            mask = np.array(
+                [bool(index & (1 << axis)) for axis in range(3)], dtype=bool
+            )
+            cutoff = 1.25 * float(np.linalg.norm(cell.astype(np.float64), axis=1).max())
+            yield emit(
+                f"bravais-{seed.id}-partial-{suffix}",
+                seed.lattice,
+                f"partial-{seed.id}",
+                positions64,
+                cell64,
+                mask,
+                cutoff,
+            )
+        for label, radius in (
+            ("equal", 1.0),
+            ("adjacent", math.nextafter(1.0, math.inf)),
+        ):
+            yield emit(
+                f"filter-{label}-{suffix}",
+                "not-applicable",
+                f"filter-{label}",
+                np.array(
+                    [
+                        [0.0, 0.0, 0.0],
+                        [1.0, 0.0 if label == "equal" else 3 * 2.0**-27, 0.0],
+                    ]
+                ),
+                zero_cell,
+                no_pbc,
+                radius,
+            )
+        for label, radius in (("equal", 0.25), ("inside", 0.5)):
+            yield emit(
+                f"filter-cancellation-{label}-{suffix}",
+                "not-applicable",
+                f"filter-cancellation-{label}",
+                np.array([[0.25, 0.0, 0.0], [2.0**62, 0.0, 0.0]]),
+                np.diag([2.0**62, 0.0, 0.0]),
+                wire_pbc,
+                radius,
+            )
+
+    for exponent, label in product((-900, 900), ("equal", "inside")):
+        axis = math.ldexp(1.0, exponent)
+        radius = axis if label == "equal" else math.nextafter(axis, math.inf)
+        yield _case(
+            f"filter-exponent{exponent}-{label}-float64",
+            "not-applicable",
+            {"family": "edge", "variant": f"filter-exponent{exponent}-{label}"},
+            np.array([[0.0, 0.0, 0.0], [axis, 0.0, 0.0]]),
+            zero_cell,
+            no_pbc,
+            radius,
+            np.float64,
+        )
+
+
 def _material_cases(records: list[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     """Freeze raw hex-encoded structures with caller-supplied source provenance."""
     for record in records:
@@ -290,7 +434,7 @@ def main() -> None:
     )
     if not isinstance(records, list):
         raise TypeError("material source must be a JSON list of records")
-    cases = [*_bravais(), *_pimg(), *_material_cases(records)]
+    cases = [*_bravais(), *_pimg(), *_edge_cases(), *_material_cases(records)]
     ids = [case["id"] for case in cases]
     if len(ids) != len(set(ids)):
         raise ValueError("duplicate fixture IDs")

@@ -35,19 +35,20 @@ __device__ inline void add_word(Component& sum, uint32_t word, int index, bool n
 __device__ inline void add_dyadic(Component& sum, double value, int64_t factor) {
     const auto bits = static_cast<uint64_t>(__double_as_longlong(value));
     const int exponent = (bits >> 52) & 0x7ff;
-    const uint64_t mantissa = (bits & ((uint64_t{1} << 52) - 1)) |
-        (exponent == 0 ? 0 : uint64_t{1} << 52);
-    if (mantissa == 0 || factor == 0) return;
+    const uint64_t mantissa =
+        (bits & ((uint64_t{1} << 52) - 1)) | (exponent == 0 ? 0 : uint64_t{1} << 52);
+    if (mantissa == 0 || factor == 0)
+        return;
     const int bit = exponent == 0 ? 0 : exponent - 1;
     const bool negative = ((bits >> 63) != 0) != (factor < 0);
-    const uint64_t multiplier = factor < 0
-        ? uint64_t{0} - static_cast<uint64_t>(factor) : static_cast<uint64_t>(factor);
+    const uint64_t multiplier =
+        factor < 0 ? uint64_t{0} - static_cast<uint64_t>(factor) : static_cast<uint64_t>(factor);
     for (int i = 0; i < 2; ++i) {
         for (int j = 0; j < 2; ++j) {
-            const uint64_t product =
-                uint64_t(static_cast<uint32_t>(mantissa >> (32 * i))) *
-                static_cast<uint32_t>(multiplier >> (32 * j));
-            if (product == 0) continue;
+            const uint64_t product = uint64_t(static_cast<uint32_t>(mantissa >> (32 * i))) *
+                                     static_cast<uint32_t>(multiplier >> (32 * j));
+            if (product == 0)
+                continue;
             const int index = bit / 32 + i + j;
             const int offset = bit % 32;
             const uint64_t shifted = product << offset;
@@ -84,21 +85,24 @@ __device__ inline bool magnitude(Component& value) {
 
 __device__ inline int upper_word(const Component& value) {
     int end = component_words;
-    while (end > 0 && value.words[end - 1] == 0) --end;
+    while (end > 0 && value.words[end - 1] == 0)
+        --end;
     return end;
 }
 
 __device__ inline void add_square(Norm& result, const Component& absolute) {
     const int end = upper_word(absolute);
     int begin = 0;
-    while (begin < end && absolute.words[begin] == 0) ++begin;
+    while (begin < end && absolute.words[begin] == 0)
+        ++begin;
     for (int i = begin; i < end; ++i) {
-        if (absolute.words[i] == 0) continue;
+        if (absolute.words[i] == 0)
+            continue;
         uint64_t carry = 0;
         for (int j = begin; j < end; ++j) {
             // Product plus output limb plus carry fits in uint64.
-            const uint64_t word = uint64_t(absolute.words[i]) * absolute.words[j] +
-                result.words[i + j] + carry;
+            const uint64_t word =
+                uint64_t(absolute.words[i]) * absolute.words[j] + result.words[i + j] + carry;
             result.words[i + j] = static_cast<uint32_t>(word);
             carry = word >> 32;
         }
@@ -110,9 +114,8 @@ __device__ inline void add_square(Norm& result, const Component& absolute) {
     }
 }
 
-__device__ inline bool exact_inside(const double* source, const double* target,
-                                    const double* cell, const int64_t* shift,
-                                    double cutoff) {
+__device__ inline bool exact_inside(const double* source, const double* target, const double* cell,
+                                    const int64_t* shift, double cutoff) {
     Norm squared_distance;
     for (int axis = 0; axis < 3; ++axis) {
         auto value = displacement(source, target, cell, shift, axis);
@@ -135,7 +138,8 @@ __device__ inline bool exact_inside(const double* source, const double* target,
 __device__ inline double as_double(Component value) {
     const bool negative = magnitude(value);
     const int end = upper_word(value);
-    if (end == 0) return 0;
+    if (end == 0)
+        return 0;
     const int bits = 32 * end - __clz(value.words[end - 1]);
     const int first = max(0, bits - 53);
     uint64_t mantissa = 0;
@@ -146,7 +150,8 @@ __device__ inline double as_double(Component value) {
         const int word = guard_bit / 32;
         const uint32_t mask = uint32_t{1} << (guard_bit % 32);
         bool sticky = (value.words[word] & (mask - 1)) != 0;
-        for (int i = 0; i < word; ++i) sticky |= value.words[i] != 0;
+        for (int i = 0; i < word; ++i)
+            sticky |= value.words[i] != 0;
         if ((value.words[word] & mask) != 0 && (sticky || (mantissa & 1)))
             ++mantissa;
     }
@@ -156,9 +161,8 @@ __device__ inline double as_double(Component value) {
 
 enum class Decision : uint8_t { reject, accept, ambiguous };
 
-__device__ inline Decision filter(const double* source, const double* target,
-                                  const double* cell, const int64_t* shift,
-                                  double cutoff) {
+__device__ inline Decision filter(const double* source, const double* target, const double* cell,
+                                  const int64_t* shift, double cutoff) {
     double squared_lo = 0;
     double squared_hi = 0;
     for (int axis = 0; axis < 3; ++axis) {
@@ -172,15 +176,18 @@ __device__ inline Decision filter(const double* source, const double* target,
             lo = __fma_rd(factor, cell[3 * row + axis], lo);
             hi = __fma_ru(factor, cell[3 * row + axis], hi);
         }
-        if (!isfinite(lo) || !isfinite(hi)) return Decision::ambiguous;
+        if (!isfinite(lo) || !isfinite(hi))
+            return Decision::ambiguous;
         const double high = fmax(fabs(lo), fabs(hi));
         const double low = lo <= 0 && hi >= 0 ? 0 : fmin(fabs(lo), fabs(hi));
         squared_lo = __fma_rd(low, low, squared_lo);
         squared_hi = __fma_ru(high, high, squared_hi);
     }
-    if (squared_hi < __dmul_rd(cutoff, cutoff)) return Decision::accept;
-    if (squared_lo > __dmul_ru(cutoff, cutoff)) return Decision::reject;
+    if (squared_hi < __dmul_rd(cutoff, cutoff))
+        return Decision::accept;
+    if (squared_lo > __dmul_ru(cutoff, cutoff))
+        return Decision::reject;
     return Decision::ambiguous;
 }
 
-}  // namespace tonari::cuda_detail
+} // namespace tonari::cuda_detail
