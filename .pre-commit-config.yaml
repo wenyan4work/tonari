@@ -39,12 +39,12 @@ repos:
           uv run --locked --no-sync python -c
           "import sys; bad = [p for p in sys.argv[1:] if p not in {'README.md', 'AGENTS.md'}]; sys.exit(f'Extra markdown docs forbidden by AGENTS.md: {bad}') if bad else None"
         language: system
-        files: \.md$
+        files: (?i)\.(md|markdown)$
       - id: forbid-test-refs-in-prod
         name: Keep pymatgen/scipy out of production code
         entry: >-
           uv run --locked --no-sync python -c
-          "import pathlib, re, sys; pat = re.compile(r'\b(pymatgen|scipy)\b'); bad = [f'{p}:{i}' for p in sys.argv[1:] for i, l in enumerate(pathlib.Path(p).read_text(encoding='utf-8').splitlines(), 1) if pat.search(l)]; sys.exit(f'Forbidden test reference in production code: {bad}') if bad else None"
+          "import pathlib, re, sys; pat = re.compile(r'\b(pymatgen|scipy)\b', re.IGNORECASE); bad = [f'{p}:{i}' for p in sys.argv[1:] for i, l in enumerate(pathlib.Path(p).read_text(encoding='utf-8').splitlines(), 1) if pat.search(l)]; sys.exit(f'Forbidden test reference in production code: {bad}') if bad else None"
         language: system
         files: ^(src|csrc|include)/
         types: [text]

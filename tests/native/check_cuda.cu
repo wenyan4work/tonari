@@ -224,24 +224,98 @@ template <Coordinate T> void test_device_resident(cudaStream_t stream) {
               "device-resident batch key mismatch");
     }
 
-    // Unsupported host fallback (extreme exponent) must throw SearchError, never copy over PCIe.
-    const std::array<T, 6> extreme_host{0, 0, 0, std::numeric_limits<T>::max(), 0, 0};
-    auto extreme_dev = to_device<T>(extreme_host, 0, stream);
-    const std::array<int64_t, 2> e_off{0, 2};
-    const std::array<T, 9> zero_cell{};
-    const std::array<uint8_t, 3> zero_pbc{};
-    SearchOptions e_opt;
-    e_opt.cutoff = static_cast<double>(std::numeric_limits<T>::max());
-    bool rejected_fallback = false;
-    try {
-        static_cast<void>(neighbor_list_device(
+    // Extreme exponents, cancellation, and periodic Tensor Core all execute 100% on GPU
+    // in GPU-resident mode without host fallback.
+    for (const T extreme : {std::numeric_limits<T>::denorm_min(), std::numeric_limits<T>::max()}) {
+        const std::array<T, 6> extreme_host{0, 0, 0, std::nextafter(extreme, T{0}), 0, 0};
+        auto extreme_dev = to_device<T>(extreme_host, 0, stream);
+        const std::array<int64_t, 2> e_off{0, 2};
+        const std::array<T, 9> zero_cell{};
+        const std::array<uint8_t, 3> zero_pbc{};
+        SearchOptions e_opt;
+        e_opt.cutoff = static_cast<double>(extreme);
+        e_opt.ordering = Ordering::lexicographic;
+        const auto e_res = neighbor_list_device(
             BatchView<T>{std::span<const T>(extreme_dev.data(), extreme_dev.size()), e_off,
                          zero_cell, zero_pbc},
-            e_opt, CudaExecution{0, stream, PositionMemory::device}));
-    } catch (const SearchError&) {
-        rejected_fallback = true;
+            e_opt, CudaExecution{0, stream, PositionMemory::device});
+        check(e_res.edge_count == 2, "neighbor_list_device extreme-exponent edge count mismatch");
     }
-    check(rejected_fallback, "neighbor_list_device silently fell back to host staging");
+
+    // Periodic experimental Tensor Core runs completely on GPU in GPU-resident mode.
+    {
+        SearchOptions tc_opt;
+        tc_opt.cutoff = 1.0;
+        tc_opt.algorithm = Algorithm::experimental_tensor_core;
+        tc_opt.vectors = true;
+        tc_opt.ordering = Ordering::lexicographic;
+        const auto tc_ref = neighbor_list(BatchView<T>{host_pos, offsets, skew_cell, pbc3}, tc_opt,
+                                          CudaExecution{0, stream});
+        const auto tc_dev =
+            neighbor_list_device(BatchView<T>{std::span<const T>(dev_pos.data(), dev_pos.size()),
+                                              offsets, skew_cell, pbc3},
+                                 tc_opt, CudaExecution{0, stream, PositionMemory::device});
+        check(tc_dev.edge_count == tc_ref.edges.size(),
+              "neighbor_list_device periodic tensor_core edge count mismatch");
+    }
+
+    // GPU-resident explicit-image search matches host explicit-image search.
+    {
+        const std::array<T, 3> src_pos{0, 0, 0};
+        const std::array<int64_t, 1> src_ids{42};
+        const std::array<int64_t, 3> src_wraps{0, 0, 0};
+        const std::array<T, 6> tgt_pos{0, 0, 0, 0, 0, 0};
+        const std::array<int64_t, 2> tgt_ids{11, 11};
+        const std::array<int64_t, 6> tgt_wraps{0, 0, 0, 0, 0, 0};
+        const std::array<int64_t, 6> tgt_imgs{-1, 0, 0, 1, 0, 0};
+        const std::array<T, 9> unit_cell{1, 0, 0, 0, 0, 0, 0, 0, 0};
+        auto d_sp = to_device<T>(src_pos, 0, stream);
+        auto d_si = to_device<int64_t>(src_ids, 0, stream);
+        auto d_sw = to_device<int64_t>(src_wraps, 0, stream);
+        auto d_tp = to_device<T>(tgt_pos, 0, stream);
+        auto d_ti = to_device<int64_t>(tgt_ids, 0, stream);
+        auto d_tw = to_device<int64_t>(tgt_wraps, 0, stream);
+        auto d_tm = to_device<int64_t>(tgt_imgs, 0, stream);
+        SearchOptions ex_opt;
+        ex_opt.cutoff = 1.25;
+        ex_opt.vectors = true;
+        ex_opt.distances = true;
+        ex_opt.ordering = Ordering::lexicographic;
+        const ExplicitImages<T> dev_ex{std::span<const T>(d_sp.data(), d_sp.size()),
+                                       std::span<const int64_t>(d_si.data(), d_si.size()),
+                                       std::span<const int64_t>(d_sw.data(), d_sw.size()),
+                                       std::span<const T>(d_tp.data(), d_tp.size()),
+                                       std::span<const int64_t>(d_ti.data(), d_ti.size()),
+                                       std::span<const int64_t>(d_tw.data(), d_tw.size()),
+                                       std::span<const int64_t>(d_tm.data(), d_tm.size()),
+                                       unit_cell};
+        const auto ex_res = search_explicit_images_device(
+            dev_ex, ex_opt, CudaExecution{0, stream, PositionMemory::device});
+        check(ex_res.edge_count == 2, "search_explicit_images_device edge count mismatch");
+        const auto ex_src = to_host(ex_res.source);
+        const auto ex_dst = to_host(ex_res.target);
+        const auto ex_sh = to_host(ex_res.shifts);
+        check(ex_src[0] == 42 && ex_dst[0] == 11 && ex_sh[0] == -1 && ex_src[1] == 42 &&
+                  ex_dst[1] == 11 && ex_sh[3] == 1,
+              "search_explicit_images_device key mismatch");
+    }
+
+    // Exceeding a search budget in GPU-resident mode must throw SearchError.
+    {
+        SearchOptions lim_opt;
+        lim_opt.cutoff = 1.0;
+        lim_opt.budget.edges = 1;
+        bool rejected_budget = false;
+        try {
+            static_cast<void>(neighbor_list_device(
+                BatchView<T>{std::span<const T>(dev_pos.data(), dev_pos.size()), offsets, skew_cell,
+                             pbc3},
+                lim_opt, CudaExecution{0, stream, PositionMemory::device}));
+        } catch (const SearchError&) {
+            rejected_budget = true;
+        }
+        check(rejected_budget, "neighbor_list_device did not enforce edge budget");
+    }
 }
 
 void test_tiling(cudaStream_t stream) {

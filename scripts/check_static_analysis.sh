@@ -40,7 +40,8 @@ else
         ;;
     esac
   done
-  if [[ $has_header -eq 1 && ${#targets[@]} -eq 0 ]]; then
+  if [[ $has_header -eq 1 ]]; then
+    targets=()
     for src in csrc/core/*.cpp; do
       [[ -f "$src" ]] && targets+=("$src")
     done

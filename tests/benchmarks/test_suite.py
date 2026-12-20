@@ -2,7 +2,12 @@ from __future__ import annotations
 
 import pytest
 
-from benchmarks.memory import ALL_SCALE_SIZES, MAX_SCALE_POINTS, MIN_SCALE_POINTS
+from benchmarks.memory import (
+    ALL_SCALE_SIZES,
+    MAX_SCALE_POINTS,
+    MIN_SCALE_POINTS,
+    is_oom_error,
+)
 from benchmarks.suite import (
     build_scenarios,
     format_markdown_table,
@@ -58,6 +63,17 @@ def test_suite_scenarios_cover_all_dimensions_and_scale_range() -> None:
         assert positions.shape == (scenario.points, 3)
         assert cell.shape == (3, 3)
         assert pbc.shape == (3,)
+
+
+def test_is_oom_error_recognizes_cuda_host_and_device_errors() -> None:
+    assert is_oom_error(
+        RuntimeError("resource limit exceeded: CUDA host output allocation")
+    )
+    assert is_oom_error(
+        RuntimeError("resource limit exceeded: CUDA host metadata allocation")
+    )
+    assert is_oom_error(RuntimeError("allocate CUDA search buffer: out of memory"))
+    assert not is_oom_error(RuntimeError("resource limit exceeded: output edges"))
 
 
 def test_suite_skips_and_marks_host_oom() -> None:

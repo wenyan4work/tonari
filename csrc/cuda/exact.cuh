@@ -159,6 +159,31 @@ __device__ inline double as_double(Component value) {
     return negative ? -rounded : rounded;
 }
 
+__device__ __forceinline__ double fast_or_exact_displacement(const double* source,
+                                                             const double* target,
+                                                             const double* cell,
+                                                             const int64_t (&shift)[3], int axis) {
+    double lo = __dsub_rd(target[axis], source[axis]);
+    double hi = __dsub_ru(target[axis], source[axis]);
+    for (int row = 0; row < 3; ++row) {
+        if (shift[row] != 0) {
+            const double factor = static_cast<double>(shift[row]);
+            lo = __fma_rd(factor, cell[3 * row + axis], lo);
+            hi = __fma_ru(factor, cell[3 * row + axis], hi);
+        }
+    }
+    if (isfinite(lo) && isfinite(hi)) {
+        if (lo == hi) {
+            return lo;
+        }
+        const double mag = fmax(fabs(lo), fabs(hi));
+        if (fabs(hi - lo) <= 0x1p-46 * mag) {
+            return 0.5 * lo + 0.5 * hi;
+        }
+    }
+    return as_double(displacement(source, target, cell, shift, axis));
+}
+
 enum class Decision : uint8_t { reject, accept, ambiguous };
 
 __device__ inline Decision filter(const double* source, const double* target, const double* cell,

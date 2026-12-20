@@ -58,6 +58,8 @@ def test_compare_replays_skew_periodic_fp32_with_both_references(skew_case, caps
         assert method["atoms_per_second"] > 0
         assert method["edges_per_second"] > 0
     assert row["methods"]["tonari"]["step3_median_seconds"] > 0
+    assert row["methods"]["tonari"]["step3_atoms_per_second"] > 0
+    assert row["methods"]["tonari"]["step3_edges_per_second"] > 0
     for checks in row["comparisons"].values():
         assert len(checks) == 2
         assert all(check["passed"] and check["actual_edges"] > 0 for check in checks)

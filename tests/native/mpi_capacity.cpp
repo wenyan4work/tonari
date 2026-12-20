@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <limits>
 #include <string_view>
+#include <vector>
 
 namespace {
 
@@ -27,6 +28,7 @@ void cuda_check(int rank, cudaError_t error) {
 
 // Launch with exactly one rank per GPU. Each rank creates its own input.
 // Use --require-multiple-nodes when qualifying the transport on several nodes.
+// Use --device to run the GPU-resident MPI path (requires CUDA-aware MPI).
 // Choose a positive even atom count that exceeds the largest single device's
 // usable memory across all source arrays and still fits each device's shard.
 int main(int argc, char** argv) {
@@ -43,10 +45,15 @@ int main(int argc, char** argv) {
 
     Count n = 0;
     bool require_multi_node = false;
+    bool device_resident = false;
     for (int i = 1; i < argc; ++i) {
         std::string_view arg = argv[i];
         if (arg == "--require-multiple-nodes") {
             require_multi_node = true;
+            continue;
+        }
+        if (arg == "--device") {
+            device_resident = true;
             continue;
         }
         constexpr std::string_view option = "--atoms-per-rank=";
@@ -93,29 +100,66 @@ int main(int argc, char** argv) {
                                       .budget = {.images = 2 * n, .nodes = 2 * n, .edges = 2 * n}};
         auto plan = tonari::mpi::make_plan(MPI_COMM_WORLD, tonari::mpi::Geometry<double>{}, options,
                                            tonari::CudaExecution{device, stream});
-        tonari::mpi::OwnedAtoms<double> owned;
-        {
-            std::vector<double> positions(3 * n);
-            std::vector<Count> ids(n);
-            for (Count i = 0; i < n; ++i) {
-                const auto global = n * rank + i;
-                positions[3 * i] = 4.0 * (global / 2) + (global % 2) * 0.25;
-                ids[i] = 2 * global + 1;
-            }
-            owned = plan.distribute(positions, ids);
-        }
-        const auto result = plan.build(owned);
-        if (Count(result.owned_ids.size()) != n || Count(result.neighbors.edges.size()) != n ||
-            result.metrics.remote_target_images != 0 || result.metrics.target_images != n)
-            fail(rank,
-                 "capacity case must preserve locally owned pairs and prevent target replication");
+
+        std::vector<double> positions(static_cast<std::size_t>(3 * n));
+        std::vector<Count> ids(static_cast<std::size_t>(n));
         for (Count i = 0; i < n; ++i) {
             const auto global = n * rank + i;
-            const tonari::Edge expected{0, 2 * global + 1, 2 * (global ^ 1) + 1, {}};
-            if (result.neighbors.edges[i] != expected)
-                fail(rank, "capacity edge key differs from expected");
+            positions[static_cast<std::size_t>(3 * i)] = 4.0 * (global / 2) + (global % 2) * 0.25;
+            ids[static_cast<std::size_t>(i)] = 2 * global + 1;
         }
-        const auto& diagnostics = result.neighbors.diagnostics;
+
+        tonari::Diagnostics diagnostics{};
+        tonari::mpi::RankMetrics metrics{};
+        if (device_resident) {
+            auto d_pos = tonari::to_device<double>(positions, device, stream);
+            auto d_ids = tonari::to_device<Count>(ids, device, stream);
+            positions.clear();
+            positions.shrink_to_fit();
+            ids.clear();
+            ids.shrink_to_fit();
+            const auto result =
+                plan.search_device(std::span<const double>(d_pos.data(), d_pos.size()),
+                                   std::span<const Count>(d_ids.data(), d_ids.size()));
+            diagnostics = result.neighbors.diagnostics;
+            metrics = result.metrics;
+            if (Count(result.neighbors.edge_count) != n || metrics.input_atoms != n ||
+                metrics.spatial_atoms != n || metrics.remote_target_images != 0 ||
+                metrics.target_images != n || metrics.routed_edges_sent != 0 ||
+                metrics.routed_edges_received != 0 || metrics.host_storage_bytes != 0)
+                fail(rank, "GPU-resident capacity case must keep pairs spatially local with zero "
+                           "edge routing and zero host storage");
+            const auto h_src = tonari::to_host(result.neighbors.source);
+            const auto h_dst = tonari::to_host(result.neighbors.target);
+            const auto h_slot = tonari::to_host(result.source_input_slot);
+            for (Count i = 0; i < n; ++i) {
+                const auto global = n * rank + i;
+                const auto idx = static_cast<std::size_t>(i);
+                if (h_src[idx] != 2 * global + 1 || h_dst[idx] != 2 * (global ^ 1) + 1 ||
+                    h_slot[idx] != i)
+                    fail(rank,
+                         "GPU-resident capacity edge key or input slot differs from expected");
+            }
+        } else {
+            const auto result = plan.search(positions, ids);
+            diagnostics = result.neighbors.diagnostics;
+            metrics = result.metrics;
+            if (Count(result.source_ids.size()) != n || Count(result.neighbors.edges.size()) != n ||
+                metrics.input_atoms != n || metrics.spatial_atoms != n ||
+                metrics.remote_target_images != 0 || metrics.target_images != n ||
+                metrics.routed_edges_sent != 0 || metrics.routed_edges_received != 0)
+                fail(rank, "capacity case must preserve locally owned pairs, skip edge routing, "
+                           "and prevent target replication");
+            for (Count i = 0; i < n; ++i) {
+                const auto global = n * rank + i;
+                const auto idx = static_cast<std::size_t>(i);
+                const tonari::Edge expected{0, 2 * global + 1, 2 * (global ^ 1) + 1, {}};
+                if (result.neighbors.edges[idx] != expected || result.source_input_slot[idx] != i ||
+                    result.source_local[idx] != i)
+                    fail(rank, "capacity edge key or slot differs from expected");
+            }
+        }
+
         if (diagnostics.cell_list_sources != std::uint64_t(n) ||
             diagnostics.device_source_bytes == 0 ||
             diagnostics.device_source_bytes > diagnostics.device_storage_bytes)
@@ -123,26 +167,30 @@ int main(int argc, char** argv) {
         std::uint64_t unique_source_bytes = 0;
         MPI_Allreduce(&diagnostics.device_source_bytes, &unique_source_bytes, 1, MPI_UINT64_T,
                       MPI_SUM, MPI_COMM_WORLD);
-        const auto& metrics = result.metrics;
         char processor[MPI_MAX_PROCESSOR_NAME]{};
         int processor_name_size = 0;
         MPI_Get_processor_name(processor, &processor_name_size);
         qualification::RankRecord record{};
         const int length = std::snprintf(
             record.data(), record.size(),
-            "capacity rank=%d host=%.*s device=%d device_total_bytes=%llu "
+            "capacity rank=%d host=%.*s device=%d residency=%s device_total_bytes=%llu "
             "device_usable_bytes=%llu device_source_bytes=%llu device_workspace_peak_bytes=%llu "
-            "host_owned_bytes=%lld host_halo_bytes=%lld host_result_bytes=%lld "
-            "host_halo_transport_bytes=%lld halo_bytes_sent=%lld halo_bytes_received=%lld "
-            "refined=%llu candidates=%llu wall_seconds=%.9g max_rank_wall_seconds=%.9g\n",
-            rank, processor_name_size, processor, device, static_cast<unsigned long long>(total),
-            static_cast<unsigned long long>(usable),
+            "input_atoms=%lld spatial_atoms=%lld target_images=%lld remote_images=%lld "
+            "routed_sent=%lld routed_received=%lld host_storage_bytes=%lld transport_bytes=%lld "
+            "halo_bytes_sent=%lld halo_bytes_received=%lld refined=%llu candidates=%llu "
+            "wall_seconds=%.9g max_rank_wall_seconds=%.9g\n",
+            rank, processor_name_size, processor, device, device_resident ? "device" : "host",
+            static_cast<unsigned long long>(total), static_cast<unsigned long long>(usable),
             static_cast<unsigned long long>(diagnostics.device_source_bytes),
             static_cast<unsigned long long>(diagnostics.device_storage_bytes),
-            static_cast<long long>(metrics.host_owned_storage_bytes),
-            static_cast<long long>(metrics.host_halo_storage_bytes),
-            static_cast<long long>(metrics.host_result_storage_bytes),
-            static_cast<long long>(metrics.host_halo_transport_bytes),
+            static_cast<long long>(metrics.input_atoms),
+            static_cast<long long>(metrics.spatial_atoms),
+            static_cast<long long>(metrics.target_images),
+            static_cast<long long>(metrics.remote_target_images),
+            static_cast<long long>(metrics.routed_edges_sent),
+            static_cast<long long>(metrics.routed_edges_received),
+            static_cast<long long>(metrics.host_storage_bytes),
+            static_cast<long long>(metrics.transport_bytes),
             static_cast<long long>(metrics.halo_bytes_sent),
             static_cast<long long>(metrics.halo_bytes_received),
             static_cast<unsigned long long>(diagnostics.exact_resolutions),

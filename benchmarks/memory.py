@@ -18,16 +18,11 @@ _OOM_MARKERS = (
     "out of memory",
     "bad_alloc",
     "host allocation",
-    "host staging allocation",
+    "host output allocation",
+    "host metadata allocation",
     "memory allocation",
     "unable to allocate",
 )
-
-
-def _bit_ceil(value: int) -> int:
-    if value <= 1:
-        return 1
-    return 1 << (value - 1).bit_length()
 
 
 def format_bytes(num_bytes: int) -> str:
@@ -102,7 +97,6 @@ def _load_cudart() -> ctypes.CDLL | None:
     candidates = [
         "libcudart.so",
         "libcudart.so.13",
-        "libcudart.so.12",
         ctypes.util.find_library("cudart"),
     ]
     for name in candidates:

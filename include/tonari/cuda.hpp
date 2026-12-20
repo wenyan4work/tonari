@@ -153,4 +153,14 @@ template <Coordinate T>
 NeighborList<T> search_explicit_images(ExplicitImages<T> view, const SearchOptions& options,
                                        CudaExecution execution = {});
 
+// GPU-resident explicit-image search: every non-empty span in view (sources,
+// source_ids, source_wraps, targets, target_ids, target_wraps, target_images)
+// must reside in CUDA device memory on (execution.device, execution.stream).
+// Returned neighbor arrays reside in CUDA device memory on the same
+// (device, stream) with no host coordinate/result round-trips.
+template <Coordinate T>
+DeviceNeighborList<T> search_explicit_images_device(ExplicitImages<T> view,
+                                                    const SearchOptions& options,
+                                                    CudaExecution execution = {});
+
 } // namespace tonari

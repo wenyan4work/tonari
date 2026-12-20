@@ -1,4 +1,4 @@
-"""Complete performance and scaling benchmark suite for extended Tonari.
+"""Complete performance and scaling benchmark suite for Tonari (pure-CUDA, GPU-resident).
 
 Monitors performance and verifies exact full-key correctness across:
 - point counts N as powers of 2 from 65,536 (2^16) to 65,536 * 1024 (2^26),

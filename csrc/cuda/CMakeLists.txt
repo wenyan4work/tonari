@@ -1,4 +1,4 @@
-add_library(tonari_cuda STATIC search.cu $<TARGET_OBJECTS:tonari_core>)
+add_library(tonari_cuda STATIC search.cu gpu_distributed.cu $<TARGET_OBJECTS:tonari_core>)
 add_library(tonari::cuda ALIAS tonari_cuda)
 target_link_libraries(tonari_cuda PUBLIC CUDA::cudart PRIVATE Threads::Threads)
 target_include_directories(tonari_cuda

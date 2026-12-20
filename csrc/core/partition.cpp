@@ -1,7 +1,5 @@
 #include "partition.hpp"
 
-#include "binning.hpp"
-
 #include <algorithm>
 #include <cmath>
 #include <limits>

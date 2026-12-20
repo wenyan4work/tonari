@@ -2,7 +2,7 @@ add_library(tonari_mpi STATIC mpi.cpp)
 add_library(tonari::mpi ALIAS tonari_mpi)
 set_target_properties(tonari_mpi PROPERTIES EXPORT_NAME mpi POSITION_INDEPENDENT_CODE ON)
 target_link_libraries(tonari_mpi PUBLIC tonari::cuda MPI::MPI_CXX)
-target_include_directories(tonari_mpi PRIVATE ../core)
+target_include_directories(tonari_mpi PRIVATE ../core ../cuda)
 # Request the MPI C API from mpi.h, even in implementations with old C++ bindings.
 target_compile_definitions(tonari_mpi PUBLIC MPICH_SKIP_MPICXX OMPI_SKIP_MPICXX)
 if(MSVC)

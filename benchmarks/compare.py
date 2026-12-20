@@ -356,9 +356,16 @@ def _measure(
                     if len(step3_secs) > 1
                     else [s3_med] * 3
                 )
+                med_edges = median(edge_counts) if edge_counts else None
                 reports[name]["step3_samples_seconds"] = step3_secs
                 reports[name]["step3_median_seconds"] = s3_med
                 reports[name]["step3_iqr_seconds"] = s3_q3 - s3_q1
+                reports[name]["step3_atoms_per_second"] = (
+                    points / s3_med if s3_med > 0 else None
+                )
+                reports[name]["step3_edges_per_second"] = (
+                    med_edges / s3_med if s3_med > 0 and med_edges is not None else None
+                )
     statuses = {report["status"] for report in reports.values()}
     statuses.update(
         check["status"] for checks in comparisons.values() for check in checks

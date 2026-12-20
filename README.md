@@ -1,6 +1,6 @@
 # Tonari
 
-Tonari is a pure-CUDA (CUDA 13+, C++20) exact neighbor-search library for Cartesian point clouds and periodic atomistic structures. Every valid periodic atom-image pair strictly inside the Euclidean cutoff (`<` on represented FP32 or FP64 inputs) is returned exactly once, keyed by `(structure, source, target, shift)` in the user's original coordinates and cell basis. General triclinic cells, 0P/1P/2P/3P periodicity, unwrapped coordinates, arbitrary multi-image cutoffs, non-resident (host I/O) and GPU-resident modes, and multi-GPU MPI execution are supported.
+Tonari is a pure-CUDA (CUDA 13+, C++20) exact neighbor-search library for Cartesian point clouds and periodic atomistic structures. All neighbor search computation runs strictly on the GPU with zero host computation or host-staging fallback. Every valid periodic atom-image pair strictly inside the Euclidean cutoff (`<` on represented FP32 or FP64 inputs) is returned exactly once, keyed by `(structure, source, target, shift)` in the user's original coordinates and cell basis. General triclinic cells, 0P/1P/2P/3P periodicity, unwrapped coordinates, arbitrary multi-image cutoffs, non-resident (host I/O) and GPU-resident modes, and multi-GPU MPI execution are supported.
 
 ## Build and install (C++20 / CUDA 13+)
 
@@ -11,7 +11,7 @@ ctest --preset cuda
 cmake --install .artifacts/cuda --prefix "$PWD/.artifacts/install"
 ```
 
-Requires CMake 3.24+, a C++20 compiler, and CUDA 13+. Set `CUDACXX` to select a toolkit and `CMAKE_CUDA_ARCHITECTURES` / `CUDAARCHS` to override target architectures (defaults to `native`). Use the `cuda-mpi` preset with MPI compiler wrappers and launcher on `PATH` to build multi-GPU MPI support.
+Requires CMake 3.24+, a C++20 compiler, and CUDA 13+. Set `CUDACXX` to select a toolkit and `CMAKE_CUDA_ARCHITECTURES` / `CUDAARCHS` to override target architectures (defaults to `native`). Use the `cuda-mpi` preset with MPI compiler wrappers and launcher on `PATH` to build multi-GPU CUDA+MPI support.
 
 Consume an installed package via CMake:
 
@@ -34,22 +34,38 @@ std::array<std::int64_t, 2> offsets{0, 2};
 tonari::SearchOptions options{
     .cutoff = 1.5, .vectors = true, .ordering = tonari::Ordering::lexicographic};
 
-// Non-resident (host I/O) mode:
+// Non-resident (host I/O) mode (H2D input -> GPU-only search -> D2H output):
 auto host_result = tonari::neighbor_list(
     tonari::BatchView<double>{positions, offsets, cell, pbc}, options, tonari::CudaExecution{});
 
-// GPU-resident mode (zero H2D/D2H inside search):
+// GPU-resident mode (zero H2D/D2H coordinate or neighbor-result transfers):
 auto d_pos = tonari::to_device<double>(positions, 0);
 auto dev_result = tonari::neighbor_list_device(
     tonari::BatchView<double>{{d_pos.data(), d_pos.size()}, offsets, cell, pbc},
     options, tonari::CudaExecution{0, nullptr, tonari::PositionMemory::device});
 ```
 
+Multi-GPU execution over an application-owned `MPI_Comm` uses `<tonari/mpi.hpp>`:
+
+```cpp
+#include <tonari/mpi.hpp>
+
+auto plan = tonari::mpi::make_plan(
+    comm, tonari::mpi::Geometry<double>{cell, pbc}, options, tonari::CudaExecution{dev});
+
+// Host+MPI: edges are returned to the rank that supplied each source point.
+auto host_mpi = plan.search(local_positions, local_ids);
+
+// GPU-resident+MPI: device positions/IDs -> device edges (requires CUDA-aware MPI for >1 rank).
+auto dev_mpi = plan.search_device(d_local_positions, d_local_ids);
+```
+
+- All neighbor search computation executes strictly on GPU in both non-resident and GPU-resident modes (including extreme exponents, large coordinate cancellations, and periodic `experimental_tensor_core`), with no host computation or host-staging fallback.
 - `FP32` mode (`float`) accepts FP32 inputs and returns FP32-accurate results; `FP64` mode (`double`) accepts FP64 inputs and returns FP64-accurate results.
 - Target shifts apply to original coordinates: displacement is `target - source + shift * cell`.
 - `half_list` keeps the lexicographically smaller forward/reverse edge key; `include_self` toggles only the zero-shift self edge.
 - `tonari::Algorithm::experimental_tensor_core` enables opt-in FP16 WMMA Tensor Core screening backed by proven bounds and exact GPU refinement.
-- Include `<tonari/mpi.hpp>` for multi-GPU CUDA+MPI execution over an application-owned `MPI_Comm`.
+- `<tonari/mpi.hpp>` returns all edges for each source point to its supplying rank (including canonical edges under `half_list=true`) via `Plan<T>` (`search`, `search_device`, optional `gather` / `gather_device`), one-shot `neighbor_list` / `neighbor_list_device`, and whole-batch `distribute_batch` / `gather_batch` / `distribute_batch_device` / `gather_batch_device`.
 
 ## Python (3.12+)
 
@@ -84,7 +100,7 @@ uv run --locked --no-sync pytest -q
 bash scripts/check_native.sh cuda
 ```
 
-Run the example, GPU-resident benchmark suite, or single-case comparison:
+Run the example, GPU-resident benchmark suite (mixed `half_list`, `vectors=True`, end-to-end and Step 3 `gpu_search_ns` timing), or single-case comparison:
 
 ```sh
 uv run --locked --no-sync python -m examples.point_cloud

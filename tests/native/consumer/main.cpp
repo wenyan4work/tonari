@@ -61,17 +61,69 @@ void check_mpi() {
         throw std::runtime_error("consumer expects two initial shards");
     const std::array<std::int64_t, 1> ids{rank == 0 ? 20 : 10};
     const std::array<double, 3> point{0.25 * rank, 0, 0};
-    auto plan = tonari::mpi::make_plan(MPI_COMM_WORLD, tonari::mpi::Geometry<double>{},
-                                       {.cutoff = 0.5, .half_list = true, .vectors = true},
+    const tonari::SearchOptions options{.cutoff = 0.5, .half_list = true, .vectors = true};
+    auto plan = tonari::mpi::make_plan(MPI_COMM_WORLD, tonari::mpi::Geometry<double>{}, options,
                                        tonari::CudaExecution{});
-    auto owned = plan.distribute(point, ids);
-    const auto result = plan.gather(plan.build(owned), 0);
+    const auto local = plan.search(point, ids);
     const std::vector<tonari::Edge> expected{{0, 10, 20, {0, 0, 0}}};
-    if (rank == 0 && (result.edges != expected ||
-                      result.vectors != std::vector<std::array<double, 3>>{{-0.25, 0, 0}}))
+    const std::vector<std::array<double, 3>> expected_vec{{-0.25, 0, 0}};
+    // Under half_list=true, canonical edge (10 -> 20) belongs to rank 1 (which supplied 10).
+    if (rank == 0) {
+        if (!local.neighbors.edges.empty() || local.source_ids != std::vector<std::int64_t>{20} ||
+            local.row_offsets != std::vector<std::int64_t>{0, 0})
+            throw std::runtime_error("input-rank ownership violation on rank 0");
+    } else {
+        if (local.neighbors.edges != expected || local.neighbors.vectors != expected_vec ||
+            local.source_ids != std::vector<std::int64_t>{10} ||
+            local.row_offsets != std::vector<std::int64_t>{0, 1} ||
+            local.source_local != std::vector<std::int64_t>{0} ||
+            local.source_input_slot != std::vector<std::int64_t>{0})
+            throw std::runtime_error("input-rank ownership violation on rank 1");
+    }
+    const auto gathered = plan.gather(local, 0);
+    if (rank == 0 && (gathered.edges != expected || gathered.vectors != expected_vec))
         throw std::runtime_error("installed CUDA MPI backend lost an atom identity or vector");
-    if (rank != 0 && !result.edges.empty())
+    if (rank != 0 && !gathered.edges.empty())
         throw std::runtime_error("gather root mismatch");
+
+    // Verify single-rank GPU-resident MPI path (works on all MPI stacks via D2D).
+    {
+        const std::array<double, 6> two_pts{0.0, 0.0, 0.0, 0.25, 0.0, 0.0};
+        const std::array<std::int64_t, 2> two_ids{20, 10};
+        auto d_pos = tonari::to_device<double>(two_pts, 0);
+        auto d_ids = tonari::to_device<std::int64_t>(two_ids, 0);
+        const auto d_self = tonari::mpi::neighbor_list_device<double>(
+            MPI_COMM_SELF, std::span<const double>(d_pos.data(), d_pos.size()),
+            std::span<const std::int64_t>(d_ids.data(), d_ids.size()),
+            tonari::mpi::Geometry<double>{}, options, tonari::CudaExecution{});
+        if (d_self.neighbors.edge_count != 1 || tonari::to_host(d_self.neighbors.source)[0] != 10 ||
+            tonari::to_host(d_self.neighbors.target)[0] != 20 ||
+            tonari::to_host(d_self.source_input_slot)[0] != 1)
+            throw std::runtime_error("single-rank GPU-resident MPI returned incorrect edge");
+    }
+
+    // Verify multi-rank GPU-resident MPI path when CUDA-aware MPI is available.
+    try {
+        auto d_pos = tonari::to_device<double>(point, 0);
+        auto d_ids = tonari::to_device<std::int64_t>(ids, 0);
+        const auto d_local =
+            plan.search_device(std::span<const double>(d_pos.data(), d_pos.size()),
+                               std::span<const std::int64_t>(d_ids.data(), d_ids.size()));
+        if (rank == 0 && d_local.neighbors.edge_count != 0)
+            throw std::runtime_error("GPU-resident input-rank ownership violation on rank 0");
+        if (rank == 1 && (d_local.neighbors.edge_count != 1 ||
+                          tonari::to_host(d_local.neighbors.source)[0] != 10 ||
+                          tonari::to_host(d_local.neighbors.target)[0] != 20 ||
+                          tonari::to_host(d_local.source_input_slot)[0] != 0))
+            throw std::runtime_error("GPU-resident input-rank ownership violation on rank 1");
+        const auto d_gathered = plan.gather_device(d_local, 0);
+        if (rank == 0 && d_gathered.edge_count != 1)
+            throw std::runtime_error("GPU-resident gather_device returned wrong edge count");
+        if (rank != 0 && d_gathered.edge_count != 0)
+            throw std::runtime_error("GPU-resident gather_device root mismatch");
+    } catch (const tonari::mpi::MpiError&) {
+        // Non-CUDA-aware MPI stacks cleanly report MpiError for multi-rank device collectives.
+    }
 }
 #endif
 

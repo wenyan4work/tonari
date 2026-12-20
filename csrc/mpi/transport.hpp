@@ -2,11 +2,20 @@
 
 #include <tonari/mpi.hpp>
 
+#if defined(OPEN_MPI) && defined(__has_include)
+#if __has_include(<mpi-ext.h>)
+#include <mpi-ext.h>
+#endif
+#endif
+
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstdio>
 #include <limits>
 #include <numeric>
+#include <string>
+#include <type_traits>
 #include <utility>
 
 namespace tonari::mpi::detail {
@@ -20,6 +29,86 @@ inline void check(int code, const char* operation) {
     int length = 0;
     MPI_Error_string(code, buffer, &length);
     throw MpiError(std::string(operation) + ": " + std::string(buffer, length));
+}
+
+inline void cuda_check(cudaError_t status, const char* operation) {
+    if (status != cudaSuccess)
+        throw SearchError(std::string(operation) + ": " + cudaGetErrorString(status));
+}
+
+inline void require_cuda_aware_mpi() {
+#ifdef MPIX_CUDA_AWARE_SUPPORT
+#if MPIX_CUDA_AWARE_SUPPORT
+    if (MPIX_Query_cuda_support() != 1)
+        throw MpiError("GPU-resident MPI requires a CUDA-aware MPI runtime "
+                       "(MPIX_Query_cuda_support() == 0)");
+#else
+    throw MpiError("GPU-resident MPI requires a CUDA-aware MPI build "
+                   "(MPIX_CUDA_AWARE_SUPPORT == 0)");
+#endif
+#elif defined(OPEN_MPI)
+    throw MpiError("GPU-resident MPI requires a CUDA-aware OpenMPI build "
+                   "(MPIX_CUDA_AWARE_SUPPORT is not defined)");
+#endif
+}
+
+class DeviceScope {
+    int previous_{};
+    bool restore_ = false;
+
+public:
+    explicit DeviceScope(int device) {
+        if (device < 0)
+            throw InputError("CUDA execution requires a nonnegative device index");
+        cuda_check(cudaGetDevice(&previous_), "cudaGetDevice");
+        if (previous_ != device) {
+            cuda_check(cudaSetDevice(device), "cudaSetDevice");
+            restore_ = true;
+        }
+    }
+    DeviceScope(const DeviceScope&) = delete;
+    DeviceScope& operator=(const DeviceScope&) = delete;
+    ~DeviceScope() {
+        if (restore_)
+            cudaSetDevice(previous_);
+    }
+};
+
+inline void validate_cuda_stream(int device, cudaStream_t stream) {
+    const DeviceScope scope(device);
+    int stream_device = -1;
+    cuda_check(cudaStreamGetDevice(stream, &stream_device), "cudaStreamGetDevice");
+    if (stream_device != device)
+        throw InputError("CUDA stream must belong to the execution device");
+}
+
+inline void validate_device_pointer(const void* ptr, std::size_t size, int device) {
+    if (size == 0)
+        return;
+    if (ptr == nullptr)
+        throw InputError("device span is null with nonzero length");
+    const DeviceScope scope(device);
+    cudaPointerAttributes attr{};
+    const cudaError_t status = cudaPointerGetAttributes(&attr, ptr);
+    if (status == cudaErrorInvalidValue) {
+        cudaGetLastError();
+        throw InputError("expected CUDA device memory pointer");
+    }
+    cuda_check(status, "cudaPointerGetAttributes");
+    if (attr.type != cudaMemoryTypeDevice || attr.device != device)
+        throw InputError("expected CUDA device memory pointer on the execution device");
+}
+
+template <class T>
+DeviceArray<T> allocate_device_array(std::size_t n, int device, cudaStream_t stream) {
+    if (n == 0)
+        return DeviceArray<T>(nullptr, 0, 0, device, stream, false);
+    if (n > std::numeric_limits<std::size_t>::max() / sizeof(T))
+        throw SearchError("CUDA device buffer byte size exceeds addressable size");
+    bool async_pool = false;
+    void* raw =
+        tonari::cuda_detail::allocate_device_bytes(n * sizeof(T), device, stream, async_pool);
+    return DeviceArray<T>(static_cast<T*>(raw), n, n, device, stream, async_pool);
 }
 
 inline Count count(std::size_t n) {
@@ -93,6 +182,9 @@ public:
         int kind = 0;
         try {
             std::forward<F>(action)();
+        } catch (const MpiError& e) {
+            kind = 3;
+            std::snprintf(message.data(), message.size(), "%s", e.what());
         } catch (const std::invalid_argument& e) {
             kind = 1;
             std::snprintf(message.data(), message.size(), "%s", e.what());
@@ -115,6 +207,8 @@ public:
         const auto what = "rank " + std::to_string(first) + ": " + message.data();
         if (kind == 1)
             throw InputError(what);
+        if (kind == 3)
+            throw MpiError(what);
         throw SearchError(what);
     }
 
@@ -284,9 +378,8 @@ Transfer<T> exchange_payload(const Runtime& rt, std::vector<std::vector<T>>& out
     }
     // Give every process the same number of rounds. MPI send/recv matching
     // then holds even when a rank has neither a send nor a receive in a round.
-    const Count local_largest =
-        std::max(*std::max_element(result.sent.begin(), result.sent.end()),
-                 *std::max_element(result.received.begin(), result.received.end()));
+    const Count local_largest = std::max(*std::ranges::max_element(result.sent),
+                                         *std::ranges::max_element(result.received));
     Count largest = 0;
     check(MPI_Allreduce(&local_largest, &largest, 1, MPI_INT64_T, MPI_MAX, rt.comm()),
           "MPI_Allreduce(peer payload)");
@@ -307,6 +400,206 @@ Transfer<T> exchange_payload(const Runtime& rt, std::vector<std::vector<T>>& out
     }
 #endif
     return result;
+}
+
+template <class T> struct DeviceTransfer {
+    DeviceArray<T> data;
+    std::vector<Count> received, sent;
+    Count transport_bytes{};
+};
+
+// Collective CUDA-aware MPI all-to-all exchange of contiguous device packet
+// buckets. Packet must be trivially copyable (no host staging or PCIe copies).
+// When rt.size == 1, executes a pure cudaMemcpyAsync D2D transfer on stream.
+// When rt.size > 1, synchronizes stream and transfers directly between CUDA
+// device buffers using MPI_BYTE over CUDA-aware MPI.
+template <class Packet>
+DeviceTransfer<Packet>
+exchange_device_packets(const Runtime& rt, const Packet* send_ptr,
+                        const std::vector<Count>& send_counts, int device, cudaStream_t stream,
+                        Count receive_limit = std::numeric_limits<Count>::max()) {
+    static_assert(std::is_trivially_copyable_v<Packet>);
+    DeviceTransfer<Packet> result;
+    constexpr auto width = static_cast<Count>(sizeof(Packet));
+    if (rt.size == 1) {
+        rt.prepare([&] {
+            if (send_counts.size() != 1 || send_counts[0] < 0)
+                throw InputError("invalid single-rank device send count");
+            if (send_counts[0] > receive_limit)
+                throw SearchError("MPI receive resource limit exceeded: demand " +
+                                  std::to_string(send_counts[0]) + ", limit " +
+                                  std::to_string(receive_limit));
+            const Count total_bytes = bytes(send_counts[0], width);
+            if (total_bytes > 0 && send_ptr == nullptr)
+                throw InputError("null device send buffer for nonzero transfer");
+            if (!std::in_range<std::size_t>(send_counts[0]))
+                throw SearchError("MPI device receive buffer exceeds addressable size");
+            result.sent = send_counts;
+            result.received = send_counts;
+            result.transport_bytes = sum(total_bytes, total_bytes);
+            const DeviceScope scope(device);
+            result.data = allocate_device_array<Packet>(static_cast<std::size_t>(send_counts[0]),
+                                                        device, stream);
+            if (total_bytes > 0) {
+                cuda_check(cudaMemcpyAsync(result.data.data(), send_ptr,
+                                           static_cast<std::size_t>(total_bytes),
+                                           cudaMemcpyDeviceToDevice, stream),
+                           "cudaMemcpyAsync(single-rank device exchange)");
+            }
+        });
+        return result;
+    }
+
+    std::vector<Count> send_byte_counts, recv_byte_counts;
+    std::vector<Count> send_byte_offsets, recv_byte_offsets;
+    rt.prepare([&] {
+        require_cuda_aware_mpi();
+        if (std::cmp_not_equal(send_counts.size(), rt.size))
+            throw InputError("MPI device send counts do not match communicator size");
+        result.sent = send_counts;
+        result.received.resize(rt.size);
+        send_byte_counts.resize(rt.size);
+        recv_byte_counts.resize(rt.size);
+        send_byte_offsets.resize(static_cast<std::size_t>(rt.size) + 1);
+        recv_byte_offsets.resize(static_cast<std::size_t>(rt.size) + 1);
+        for (int peer = 0; peer < rt.size; ++peer) {
+            if (result.sent[peer] < 0)
+                throw InputError("negative MPI device send count");
+            send_byte_counts[peer] = bytes(result.sent[peer], width);
+            send_byte_offsets[static_cast<std::size_t>(peer) + 1] =
+                sum(send_byte_offsets[peer], send_byte_counts[peer]);
+        }
+        if (send_byte_offsets.back() > 0 && send_ptr == nullptr)
+            throw InputError("null device send buffer for nonzero MPI transfer");
+    });
+
+    check(MPI_Alltoall(result.sent.data(), 1, MPI_INT64_T, result.received.data(), 1, MPI_INT64_T,
+                       rt.comm()),
+          "MPI_Alltoall(device packet counts)");
+
+    DeviceArray<std::byte> dummy_dev;
+#if MPI_VERSION >= 4
+    std::vector<MPI_Count> sends, recvs;
+    std::vector<MPI_Aint> send_displacements, recv_displacements;
+#else
+    std::vector<int> sends, recvs, send_displacements, recv_displacements;
+#endif
+    rt.prepare([&] {
+        Count recv_total_packets = 0;
+        for (int peer = 0; peer < rt.size; ++peer) {
+            recv_total_packets = sum(recv_total_packets, result.received[peer]);
+            recv_byte_counts[peer] = bytes(result.received[peer], width);
+            recv_byte_offsets[static_cast<std::size_t>(peer) + 1] =
+                sum(recv_byte_offsets[peer], recv_byte_counts[peer]);
+        }
+        if (recv_total_packets > receive_limit)
+            throw SearchError("MPI receive resource limit exceeded: demand " +
+                              std::to_string(recv_total_packets) + ", limit " +
+                              std::to_string(receive_limit));
+        if (!std::in_range<std::size_t>(recv_total_packets))
+            throw SearchError("MPI device receive buffer exceeds addressable size");
+        result.transport_bytes = sum(send_byte_offsets.back(), recv_byte_offsets.back());
+        const DeviceScope scope(device);
+        result.data = allocate_device_array<Packet>(static_cast<std::size_t>(recv_total_packets),
+                                                    device, stream);
+#if MPI_VERSION >= 4
+        if (send_byte_offsets.back() == 0 || recv_byte_offsets.back() == 0)
+            dummy_dev = allocate_device_array<std::byte>(2, device, stream);
+#else
+        // Always keep a live 2-byte device dummy under MPI-3 so both zero-byte
+        // Alltoallv buffers and empty chunks in Sendrecv never form a null pointer.
+        dummy_dev = allocate_device_array<std::byte>(2, device, stream);
+#endif
+        // Complete all prior producer kernels and stream-ordered allocations
+        // before CUDA-aware MPI accesses device pointers.
+        cuda_check(cudaStreamSynchronize(stream), "cudaStreamSynchronize(before CUDA-aware MPI)");
+        sends.resize(rt.size);
+        recvs.resize(rt.size);
+        send_displacements.resize(rt.size);
+        recv_displacements.resize(rt.size);
+        for (int peer = 0; peer < rt.size; ++peer) {
+#if MPI_VERSION >= 4
+            if (!std::in_range<MPI_Count>(send_byte_counts[peer]) ||
+                !std::in_range<MPI_Count>(recv_byte_counts[peer]) ||
+                !std::in_range<MPI_Aint>(send_byte_offsets[peer]) ||
+                !std::in_range<MPI_Aint>(recv_byte_offsets[peer]))
+                throw SearchError(
+                    "MPI device payload exceeds the implementation's large-count range");
+#else
+            if (!std::in_range<int>(send_byte_offsets.back()) ||
+                !std::in_range<int>(recv_byte_offsets.back()))
+                break; // Chunked Sendrecv path uses the 64-bit byte vectors.
+#endif
+            sends[peer] = static_cast<decltype(sends)::value_type>(send_byte_counts[peer]);
+            recvs[peer] = static_cast<decltype(recvs)::value_type>(recv_byte_counts[peer]);
+            send_displacements[peer] =
+                static_cast<decltype(send_displacements)::value_type>(send_byte_offsets[peer]);
+            recv_displacements[peer] =
+                static_cast<decltype(recv_displacements)::value_type>(recv_byte_offsets[peer]);
+        }
+    });
+
+    const auto* send_bytes = send_byte_offsets.back() == 0
+                                 ? static_cast<const std::byte*>(dummy_dev.data())
+                                 : reinterpret_cast<const std::byte*>(send_ptr);
+    auto* recv_bytes = recv_byte_offsets.back() == 0
+                           ? dummy_dev.data() + 1
+                           : reinterpret_cast<std::byte*>(result.data.data());
+    {
+        const DeviceScope mpi_scope(device);
+#if MPI_VERSION >= 4
+        check(MPI_Alltoallv_c(send_bytes, sends.data(), send_displacements.data(), MPI_BYTE,
+                              recv_bytes, recvs.data(), recv_displacements.data(), MPI_BYTE,
+                              rt.comm()),
+              "MPI_Alltoallv_c(device bytes)");
+#else
+        constexpr Count chunk = std::numeric_limits<int>::max();
+        const Count local_extent = std::max(send_byte_offsets.back(), recv_byte_offsets.back());
+        Count extent = 0;
+        check(MPI_Allreduce(&local_extent, &extent, 1, MPI_INT64_T, MPI_MAX, rt.comm()),
+              "MPI_Allreduce(device payload extent)");
+        if (extent <= chunk) {
+            check(MPI_Alltoallv(send_bytes, sends.data(), send_displacements.data(), MPI_BYTE,
+                                recv_bytes, recvs.data(), recv_displacements.data(), MPI_BYTE,
+                                rt.comm()),
+                  "MPI_Alltoallv(device bytes)");
+        } else {
+            const Count local_largest = std::max(*std::ranges::max_element(send_byte_counts),
+                                                 *std::ranges::max_element(recv_byte_counts));
+            Count largest = 0;
+            check(MPI_Allreduce(&local_largest, &largest, 1, MPI_INT64_T, MPI_MAX, rt.comm()),
+                  "MPI_Allreduce(device peer payload)");
+            for (Count offset = 0; offset < largest; offset += std::min(chunk, largest - offset)) {
+                for (int delta = 0; delta < rt.size; ++delta) {
+                    const auto to =
+                        static_cast<int>((static_cast<Count>(rt.rank) + delta) % rt.size);
+                    const auto from =
+                        static_cast<int>((static_cast<Count>(rt.rank) + rt.size - delta) % rt.size);
+                    const auto nsend = static_cast<int>(
+                        std::clamp(send_byte_counts[to] - offset, Count{0}, chunk));
+                    const auto nrecv = static_cast<int>(
+                        std::clamp(recv_byte_counts[from] - offset, Count{0}, chunk));
+                    const auto* s_ptr = nsend ? send_bytes + send_byte_offsets[to] + offset
+                                              : static_cast<const std::byte*>(dummy_dev.data());
+                    auto* r_ptr = nrecv ? recv_bytes + recv_byte_offsets[from] + offset
+                                        : dummy_dev.data() + 1;
+                    check(MPI_Sendrecv(s_ptr, nsend, MPI_BYTE, to, 0, r_ptr, nrecv, MPI_BYTE, from,
+                                       0, rt.comm(), MPI_STATUS_IGNORE),
+                          "MPI_Sendrecv(device payload chunk)");
+                }
+            }
+        }
+#endif
+    }
+    return result;
+}
+
+inline DeviceTransfer<std::byte>
+exchange_device_bytes(const Runtime& rt, const void* send_ptr,
+                      const std::vector<Count>& send_byte_counts, int device, cudaStream_t stream,
+                      Count receive_byte_limit = std::numeric_limits<Count>::max()) {
+    return exchange_device_packets<std::byte>(rt, static_cast<const std::byte*>(send_ptr),
+                                              send_byte_counts, device, stream, receive_byte_limit);
 }
 
 } // namespace tonari::mpi::detail

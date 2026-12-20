@@ -46,15 +46,21 @@ def run_examples() -> dict[str, int]:
         [[4.0, 0.0, 0.0], [28.0, 0.25, 0.0], [0.0, 0.0, 4.0]], dtype=np.float32
     )
     d_skew_pos = to_device(np.zeros((1, 3), dtype=np.float32), device=0)
-    skew = neighbor_list(
+    skew_dev = neighbor_list(
         d_skew_pos,
         0.375,
         cell=skew_cell,
         pbc=[True, True, True],
+        vectors=True,
         ordering="lexicographic",
-    ).to_host()
+    )
+    if not skew_dev.is_device:
+        raise RuntimeError("GPU-resident example did not return DeviceArray outputs")
+    skew = skew_dev.to_host()
     if skew.shifts.tolist() != [[-7, 1, 0], [7, -1, 0]]:
         raise RuntimeError(f"unexpected skew triclinic shifts: {skew.shifts.tolist()}")
+    if skew.vectors is None or skew.vectors.dtype != np.float32:
+        raise RuntimeError("GPU-resident FP32 example did not return float32 vectors")
 
     return {
         "nonperiodic_edges": len(nonperiodic),
