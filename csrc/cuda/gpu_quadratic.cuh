@@ -992,8 +992,10 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
         check(cudaGetLastError(), "launch CUDA shared-memory WMMA Tensor Core search");
     }
 
-    unsigned long long status_host[6]{};
-    int shift_err = 0;
+    PinnedCtrlPage ctrl_page;
+    auto& ctrl = ctrl_page.get();
+    unsigned long long* status_host = ctrl.status;
+    int& shift_err = ctrl.shift_err;
     download(std::span<unsigned long long>(status_host, 6), d_status.data(), stream);
     download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
     finish(stream);
@@ -1260,6 +1262,8 @@ bool try_run_gpu_brute_force_periodic(
     DeviceBuffer<unsigned long long> d_status(storage, 6);
     DeviceBuffer<int> d_bad_shift(storage, 1);
 
+    PinnedCtrlPage ctrl_page;
+    auto& ctrl = ctrl_page.get();
     size_t batch_size = count;
     size_t first = 0;
     while (first < count) {
@@ -1293,8 +1297,8 @@ bool try_run_gpu_brute_force_periodic(
         }
         check(cudaGetLastError(), "launch CUDA periodic brute-force search");
 
-        unsigned long long status_host[6]{};
-        int shift_err = 0;
+        unsigned long long* status_host = ctrl.status;
+        int& shift_err = ctrl.shift_err;
         download(std::span<unsigned long long>(status_host, 6), d_status.data(), stream);
         download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
         finish(stream);

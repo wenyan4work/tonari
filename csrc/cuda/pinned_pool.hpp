@@ -25,8 +25,10 @@ namespace tonari::cuda_detail {
 class PinnedHostPool {
 public:
     static constexpr size_t kMinSlabBytes = 64ULL * 1024ULL;
-    static constexpr size_t kMaxSlabBytes = 256ULL * 1024ULL * 1024ULL;
-    static constexpr size_t kMaxCachedBytes = 768ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kLinearGranularityStart = 64ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kLinearStepBytes = 32ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kMaxSlabBytes = 512ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kMaxCachedBytes = 1024ULL * 1024ULL * 1024ULL;
 
     struct Slab {
         void* ptr = nullptr;
@@ -39,21 +41,34 @@ public:
         return *pool;
     }
 
+    static size_t bucket_size(size_t needed_bytes) {
+        if (needed_bytes <= kLinearGranularityStart) {
+            return std::max<size_t>(kMinSlabBytes, std::bit_ceil(needed_bytes));
+        }
+        return ((needed_bytes + kLinearStepBytes - 1U) / kLinearStepBytes) * kLinearStepBytes;
+    }
+
     Slab acquire(size_t needed_bytes) {
         if (needed_bytes == 0) {
             return {};
         }
         if (needed_bytes <= kMaxSlabBytes) {
-            const size_t bucket = std::max<size_t>(kMinSlabBytes, std::bit_ceil(needed_bytes));
+            const size_t bucket = bucket_size(needed_bytes);
             {
                 std::lock_guard<std::mutex> lock(mu_);
+                auto best = free_list_.end();
                 for (auto it = free_list_.begin(); it != free_list_.end(); ++it) {
-                    if (it->bytes == bucket) {
-                        Slab s = *it;
-                        free_list_.erase(it);
-                        cached_bytes_ -= s.bytes;
-                        return s;
+                    if (it->bytes >= needed_bytes && it->bytes <= bucket + kLinearStepBytes) {
+                        if (best == free_list_.end() || it->bytes < best->bytes) {
+                            best = it;
+                        }
                     }
+                }
+                if (best != free_list_.end()) {
+                    Slab s = *best;
+                    free_list_.erase(best);
+                    cached_bytes_ -= s.bytes;
+                    return s;
                 }
             }
             void* ptr = nullptr;
@@ -137,6 +152,35 @@ public:
         cudaFreeHost(pair.buf[1]);
     }
 
+    void* acquire_ctrl() {
+        std::lock_guard<std::mutex> lock(mu_);
+        if (!ctrl_free_.empty()) {
+            void* p = ctrl_free_.back();
+            ctrl_free_.pop_back();
+            return p;
+        }
+        void* p = nullptr;
+        if (cudaHostAlloc(&p, 4096U, cudaHostAllocDefault) != cudaSuccess) {
+            cudaGetLastError();
+            return nullptr;
+        }
+        return p;
+    }
+
+    void release_ctrl(void* p) noexcept {
+        if (p == nullptr) {
+            return;
+        }
+        if (!shutdown_.load(std::memory_order_acquire)) {
+            std::lock_guard<std::mutex> lock(mu_);
+            if (!shutdown_.load(std::memory_order_relaxed) && ctrl_free_.size() < 8U) {
+                ctrl_free_.push_back(p);
+                return;
+            }
+        }
+        cudaFreeHost(p);
+    }
+
     void clear() noexcept {
         std::lock_guard<std::mutex> lock(mu_);
         for (const Slab& s : free_list_) {
@@ -149,6 +193,10 @@ public:
             cudaFreeHost(p.buf[1]);
         }
         staging_free_.clear();
+        for (void* p : ctrl_free_) {
+            cudaFreeHost(p);
+        }
+        ctrl_free_.clear();
     }
 
     void mark_shutdown() noexcept {
@@ -177,6 +225,7 @@ private:
     std::mutex mu_;
     std::vector<Slab> free_list_;
     std::vector<StagingPair> staging_free_;
+    std::vector<void*> ctrl_free_;
     size_t cached_bytes_ = 0;
     std::atomic<bool> shutdown_{false};
 };

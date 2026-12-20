@@ -1457,9 +1457,9 @@ emit_soa_pair(const T* __restrict__ positions, const DenseSearchParams& params, 
 // - Stack-free (0 B local stack, low register count -> high SM occupancy):
 //   never instantiates filter() or arbitrary-precision displacement() in the
 //   hot kernel; boundary-band or cancellation pairs are pushed to d_ambig.
-// - Register-buffers up to 10 accepted neighbor ordinals per thread for
-//   zero-wrap fast path EVEN WHEN vectors/distances are requested, flushing
-//   ONCE at thread exit via 1 warp-aggregated warp_reserve_full!
+// - Buffers up to 8 accepted neighbor ordinals per thread in bank-conflict-free
+//   shared memory for the zero-wrap fast path EVEN WHEN vectors/distances are
+//   requested, flushing ONCE at thread exit via 1 warp-aggregated reserve!
 // - Zero random positions[] gathers: FP32 uses exact SortedFmid directly when
 //   origin == 0; FP64 uses cell-sorted SortedPosD (L1-hot).
 template <class T, bool HasWraps, bool HalfList>
@@ -1471,8 +1471,8 @@ __global__ void search_core_halfshell_kernel(
     int32_t* __restrict__ out_shifts, T* __restrict__ out_vectors, T* __restrict__ out_distances,
     int64_t out_cap, AmbiguousPair* __restrict__ ambig_out, int64_t ambig_cap,
     unsigned long long* __restrict__ status, int* __restrict__ bad_shift) {
-    constexpr int kRegBuf = 10;
-    int32_t reg_idx[kRegBuf];
+    constexpr int kRegBuf = 8;
+    __shared__ int32_t smem_idx[HasWraps ? 1 : kRegBuf][kBlock];
     int reg_n = 0;
     int32_t s = 0;
     float sm[3] = {0.0f, 0.0f, 0.0f};
@@ -1486,7 +1486,7 @@ __global__ void search_core_halfshell_kernel(
     auto write_buffered_edges = [&](unsigned long long base, int n_items) {
         const int64_t s_id = params.structure_offset + static_cast<int64_t>(s);
         for (int k = 0; k < n_items; ++k) {
-            const int32_t idx = reg_idx[k];
+            const int32_t idx = smem_idx[k][threadIdx.x];
             const SortedFmid tm = sorted_fmid[idx];
             const int32_t t = tm.atom;
             const int64_t t_id = params.structure_offset + static_cast<int64_t>(t);
@@ -1695,7 +1695,7 @@ __global__ void search_core_halfshell_kernel(
                 const bool fast_acc = d2 < acc_r2;
                 if constexpr (!HasWraps) {
                     if (fast_acc) {
-                        reg_idx[reg_n++] = idx;
+                        smem_idx[reg_n++][threadIdx.x] = idx;
                         if (reg_n == kRegBuf) {
                             if (!flush_reg_overflow()) {
                                 aborted = true;
@@ -2323,7 +2323,7 @@ inline bool build_grid_geom(const double src_min[3], const double src_max[3], do
     if (raw_cells > kMaxIdealCells) {
         bin_scale = std::clamp(std::cbrt(raw_cells / kMaxIdealCells), 1.0, 2.0);
     } else if (raw_cells > kL2Cells) {
-        bin_scale = std::clamp(std::cbrt(raw_cells / kL2Cells), 1.0, 1.20);
+        bin_scale = std::clamp(std::cbrt(raw_cells / kL2Cells), 1.0, 1.35);
     }
     if (tensor_core && device_supports_tc_s8()) {
         double vol = dom_vol;
@@ -2413,6 +2413,42 @@ inline bool build_fp32_screen_params(double max_err, double max_mag, double cuto
     }
     return true;
 }
+
+// Reusable 4 KiB pinned host control page for low-latency metadata/status DMA.
+struct PinnedCtrlPage {
+    struct Layout {
+        WrapSummary wrap;
+        CountSummary csum;
+        unsigned long long status[6];
+        int shift_err;
+        int32_t count_a;
+        int32_t count_b;
+    };
+    static_assert(sizeof(Layout) <= 4096U);
+
+    Layout* ptr = nullptr;
+    bool pinned = false;
+    Layout fallback{};
+
+    PinnedCtrlPage() {
+        void* p = PinnedHostPool::instance().acquire_ctrl();
+        if (p != nullptr) {
+            ptr = static_cast<Layout*>(p);
+            pinned = true;
+        } else {
+            ptr = &fallback;
+        }
+    }
+    ~PinnedCtrlPage() {
+        if (pinned) {
+            PinnedHostPool::instance().release_ctrl(ptr);
+        }
+    }
+    PinnedCtrlPage(const PinnedCtrlPage&) = delete;
+    PinnedCtrlPage& operator=(const PinnedCtrlPage&) = delete;
+
+    Layout& get() noexcept { return *ptr; }
+};
 
 #include "gpu_quadratic.cuh"
 #include "gpu_tensor_core.cuh"
@@ -2640,7 +2676,11 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
               "clear CUDA fused 3P boundary cursor");
     }
 
-    WrapSummary init_wrap{};
+    PinnedCtrlPage ctrl_page;
+    auto& ctrl = ctrl_page.get();
+
+    WrapSummary& init_wrap = ctrl.wrap;
+    init_wrap = WrapSummary{};
     const uint64_t pos_inf_ord = double_to_ordered(std::numeric_limits<double>::infinity());
     const uint64_t neg_inf_ord = double_to_ordered(-std::numeric_limits<double>::infinity());
     for (int c = 0; c < 3; ++c) {
@@ -2667,7 +2707,7 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             d_pos_ptr, static_cast<int64_t>(count), d_wrap_summary.data());
     }
     check(cudaGetLastError(), "launch CUDA GPU wrap and bounds");
-    WrapSummary wrap_summary{};
+    WrapSummary& wrap_summary = ctrl.wrap;
     download(std::span<WrapSummary>(&wrap_summary, 1), d_wrap_summary.data(), stream);
     finish(stream);
 
@@ -2943,8 +2983,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                 }
                 check(cudaGetLastError(), "launch CUDA 0P half-shell search");
             }
-            unsigned long long status_host[6]{};
-            int shift_err = 0;
+            unsigned long long* status_host = ctrl.status;
+            int& shift_err = ctrl.shift_err;
             download(std::span<unsigned long long>(status_host, 6), d_status.data(), stream);
             download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
             finish(stream);
@@ -2954,11 +2994,10 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                     throw SearchError("resource limit exceeded: output edges");
                 }
                 if (use_tc_s8_0p && !tc_tiles_exact_known) {
-                    int32_t exact_tiles = 0;
-                    download(std::span<int32_t>(&exact_tiles, 1),
+                    download(std::span<int32_t>(&ctrl.count_a, 1),
                              d_tile_offsets.data() + total_cells, stream);
                     finish(stream);
-                    total_items = static_cast<size_t>(std::max(0, exact_tiles));
+                    total_items = static_cast<size_t>(std::max(0, ctrl.count_a));
                     tc_tiles_exact_known = true;
                     batch_size = std::max<size_t>(1, total_items / 2U);
                     continue;
@@ -2983,6 +3022,15 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                 if (status_host[3] != 0ULL) {
                     if (status_host[2] > remaining_budget) {
                         throw SearchError("resource limit exceeded: output edges");
+                    }
+                    if (use_tc_s8_0p && !tc_tiles_exact_known) {
+                        download(std::span<int32_t>(&ctrl.count_a, 1),
+                                 d_tile_offsets.data() + total_cells, stream);
+                        finish(stream);
+                        total_items = static_cast<size_t>(std::max(0, ctrl.count_a));
+                        tc_tiles_exact_known = true;
+                        batch_size = std::max<size_t>(1, total_items / 2U);
+                        continue;
                     }
                     if (n > 1) {
                         batch_size = std::max<size_t>(1, n / 2U);
@@ -3225,7 +3273,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         DeviceBuffer<uint4> d_halo_tc_b(storage, 0);
 
         int64_t halo_node_count = 0;
-        CountSummary halo_csum{double_to_ordered(0.0), double_to_ordered(0.0), 0};
+        CountSummary& halo_csum = ctrl.csum;
+        halo_csum = CountSummary{double_to_ordered(0.0), double_to_ordered(0.0), 0};
         {
             DeviceBuffer<int32_t> d_cell_counts(storage, fused_ready ? 0 : total_cells + 1);
             if (fused_ready) {
@@ -3295,7 +3344,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                                                     d_cell_counts.data(), d_halo_start.data(),
                                                     static_cast<int64_t>(total_cells + 1), stream),
                       "scan CUDA halo cell offsets");
-                int32_t halo_n32 = 0;
+                int32_t& halo_n32 = ctrl.count_a;
+                halo_n32 = 0;
                 download(std::span<CountSummary>(&halo_csum, 1), d_csum.data(), stream);
                 download(std::span<int32_t>(&halo_n32, 1), d_halo_start.data() + total_cells,
                          stream);
@@ -3587,8 +3637,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             overflowed = false;
             const uint64_t remaining_budget =
                 static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
-            unsigned long long status_host[6]{};
-            int shift_err = 0;
+            unsigned long long* status_host = ctrl.status;
+            int& shift_err = ctrl.shift_err;
             download(std::span<unsigned long long>(status_host, 6), d_status.data(), stream);
             download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
             finish(stream);
@@ -3708,17 +3758,17 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             size_t core_items = core_total_init;
             size_t halo_items = halo_total_init;
             if (use_tc_s8_split) {
-                int32_t exact_core_tiles = 0;
-                download(std::span<int32_t>(&exact_core_tiles, 1),
+                ctrl.count_a = 0;
+                ctrl.count_b = 0;
+                download(std::span<int32_t>(&ctrl.count_a, 1),
                          d_core_tile_offsets.data() + total_cells, stream);
-                int32_t exact_halo_tiles = 0;
                 if (halo_node_count > 0) {
-                    download(std::span<int32_t>(&exact_halo_tiles, 1),
+                    download(std::span<int32_t>(&ctrl.count_b, 1),
                              d_halo_q_tile_offsets.data() + total_cells, stream);
                 }
                 finish(stream);
-                core_items = static_cast<size_t>(std::max(0, exact_core_tiles));
-                halo_items = static_cast<size_t>(std::max(0, exact_halo_tiles));
+                core_items = static_cast<size_t>(std::max(0, ctrl.count_a));
+                halo_items = static_cast<size_t>(std::max(0, ctrl.count_b));
             }
             int32_t* core_shifts_ptr = skip_core_shifts ? nullptr : d_out_shifts.data();
             size_t batch_size = std::min<size_t>(core_items, 4'194'304U);
@@ -3783,7 +3833,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     DeviceBuffer<uint4> d_sorted_tc_b(storage, 0);
     DeviceBuffer<int32_t> d_zero_ords(storage, count);
     int64_t node_count = 0;
-    CountSummary count_summary{double_to_ordered(0.0), double_to_ordered(0.0), 0};
+    CountSummary& count_summary = ctrl.csum;
+    count_summary = CountSummary{double_to_ordered(0.0), double_to_ordered(0.0), 0};
     {
         DeviceBuffer<int32_t> d_cell_counts(storage, total_cells + 1);
         DeviceBuffer<int32_t> d_cell_cursor(storage, total_cells + 1);
@@ -3813,7 +3864,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                                             static_cast<int64_t>(total_cells + 1), stream),
               "scan CUDA unified cell offsets");
 
-        int32_t node_count_32 = 0;
+        int32_t& node_count_32 = ctrl.count_a;
+        node_count_32 = 0;
         download(std::span<CountSummary>(&count_summary, 1), d_csum.data(), stream);
         download(std::span<int32_t>(&node_count_32, 1), d_cell_start.data() + total_cells, stream);
         finish(stream);
@@ -4029,8 +4081,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             check(cudaGetLastError(), "launch CUDA unified periodic search");
         }
 
-        unsigned long long status_host[6]{};
-        int shift_err = 0;
+        unsigned long long* status_host = ctrl.status;
+        int& shift_err = ctrl.shift_err;
         download(std::span<unsigned long long>(status_host, 6), d_status.data(), stream);
         download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
         finish(stream);
@@ -4040,11 +4092,10 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                 throw SearchError("resource limit exceeded: output edges");
             }
             if (use_tc_s8_uni && !uni_tiles_exact_known) {
-                int32_t exact_tiles = 0;
-                download(std::span<int32_t>(&exact_tiles, 1),
+                download(std::span<int32_t>(&ctrl.count_a, 1),
                          d_src_tile_offsets.data() + total_cells, stream);
                 finish(stream);
-                uni_total_items = static_cast<size_t>(std::max(0, exact_tiles));
+                uni_total_items = static_cast<size_t>(std::max(0, ctrl.count_a));
                 uni_tiles_exact_known = true;
                 batch_size = std::max<size_t>(1, uni_total_items / 2U);
                 continue;
@@ -4069,6 +4120,15 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             if (status_host[3] != 0ULL) {
                 if (status_host[2] > remaining_budget) {
                     throw SearchError("resource limit exceeded: output edges");
+                }
+                if (use_tc_s8_uni && !uni_tiles_exact_known) {
+                    download(std::span<int32_t>(&ctrl.count_a, 1),
+                             d_src_tile_offsets.data() + total_cells, stream);
+                    finish(stream);
+                    uni_total_items = static_cast<size_t>(std::max(0, ctrl.count_a));
+                    uni_tiles_exact_known = true;
+                    batch_size = std::max<size_t>(1, uni_total_items / 2U);
+                    continue;
                 }
                 if (n > 1) {
                     batch_size = std::max<size_t>(1, n / 2U);

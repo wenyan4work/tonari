@@ -59,6 +59,10 @@ struct PyDeviceArray {
     int device() const {
         return std::visit([](const auto& a) { return a.device(); }, storage);
     }
+    void* stream_ptr() const {
+        return std::visit([](const auto& a) -> void* { return static_cast<void*>(a.stream()); },
+                          storage);
+    }
     std::uintptr_t data_ptr() const {
         return std::visit([](const auto& a) { return reinterpret_cast<std::uintptr_t>(a.data()); },
                           storage);
@@ -123,6 +127,74 @@ template <class U> PyDeviceArray upload_to_device(const Array<U>& array, int dev
         dev = tonari::to_device<U>(span, device);
     }
     return PyDeviceArray(std::move(dev), std::move(dims));
+}
+
+py::tuple download_device_arrays(const py::sequence& arrays) {
+    const std::size_t n = py::len(arrays);
+    if (n == 0) {
+        return py::tuple(0);
+    }
+    using HostVariant = std::variant<std::monostate, tonari::cuda_detail::HostBuffer<float>,
+                                     tonari::cuda_detail::HostBuffer<double>,
+                                     tonari::cuda_detail::HostBuffer<std::int64_t>,
+                                     tonari::cuda_detail::HostBuffer<std::int32_t>>;
+    std::vector<const PyDeviceArray*> refs(n);
+    std::vector<HostVariant> bufs(n);
+    std::vector<tonari::cuda_detail::BatchDownloadItem> items;
+    items.reserve(n);
+
+    int common_device = -1;
+    void* common_stream = nullptr;
+    bool same_stream = true;
+    for (std::size_t i = 0; i < n; ++i) {
+        refs[i] = &arrays[i].cast<const PyDeviceArray&>();
+        if (refs[i]->size() > 0) {
+            if (common_device < 0) {
+                common_device = refs[i]->device();
+                common_stream = refs[i]->stream_ptr();
+            } else if (refs[i]->device() != common_device ||
+                       refs[i]->stream_ptr() != common_stream) {
+                same_stream = false;
+            }
+        }
+    }
+    if (!same_stream) {
+        py::tuple out(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            out[i] = refs[i]->to_numpy();
+        }
+        return out;
+    }
+    if (common_device >= 0) {
+        py::gil_scoped_release release;
+        for (std::size_t i = 0; i < n; ++i) {
+            std::visit(
+                [&]<class U>(const tonari::DeviceArray<U>& a) {
+                    if (a.empty()) {
+                        return;
+                    }
+                    auto buf = tonari::cuda_detail::allocate_host_buffer<U>(a.size());
+                    items.push_back(tonari::cuda_detail::BatchDownloadItem{
+                        a.data(), buf.data(), a.size_bytes(), buf.is_pinned()});
+                    bufs[i] = std::move(buf);
+                },
+                refs[i]->storage);
+        }
+        tonari::cuda_detail::download_device_batch(items, common_device, common_stream);
+    }
+    py::tuple out(n);
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = std::visit(
+            [&]<class U>(const tonari::DeviceArray<U>& a) -> py::array {
+                if (a.empty()) {
+                    return py::array_t<U>(refs[i]->shape);
+                }
+                auto& h = std::get<tonari::cuda_detail::HostBuffer<U>>(bufs[i]);
+                return wrap_host_buffer(std::move(h), refs[i]->shape);
+            },
+            refs[i]->storage);
+    }
+    return out;
 }
 
 template <tonari::Coordinate T>
@@ -216,6 +288,7 @@ template <tonari::Coordinate T> void bind_search(py::module_& module) {
 PYBIND11_MODULE(_native, module) {
     Py_AtExit([]() { tonari::cuda_detail::shutdown_pinned_host_pool(); });
     module.def("clear_pinned_pool", &tonari::cuda_detail::clear_pinned_host_pool);
+    module.def("download_device_arrays", &download_device_arrays, py::arg("arrays"));
     py::class_<PyDeviceArray>(module, "DeviceArray")
         .def_property_readonly("shape", &PyDeviceArray::py_shape)
         .def_property_readonly("ndim", [](const PyDeviceArray& a) { return a.shape.size(); })

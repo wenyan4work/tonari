@@ -596,6 +596,67 @@ private:
     std::vector<std::jthread> workers_;
 };
 
+inline void upload_fast_bytes(void* dev_dst, const void* host_src, bool src_pinned, size_t bytes,
+                              cudaStream_t stream, LocalCopyTeam* team = nullptr) {
+    if (bytes == 0) {
+        return;
+    }
+    if (src_pinned || bytes < 16ULL * 1024ULL * 1024ULL) {
+        check(cudaMemcpyAsync(dev_dst, host_src, bytes, cudaMemcpyHostToDevice, stream),
+              "upload CUDA input buffer");
+        return;
+    }
+    auto staging = PinnedHostPool::instance().acquire_staging();
+    if (staging.buf[0] == nullptr) {
+        check(cudaMemcpyAsync(dev_dst, host_src, bytes, cudaMemcpyHostToDevice, stream),
+              "upload CUDA input buffer");
+        return;
+    }
+    struct StagingGuard {
+        PinnedHostPool::StagingPair pair;
+        ~StagingGuard() { PinnedHostPool::instance().release_staging(pair); }
+    } sg{staging};
+
+    cudaEvent_t ev[2]{};
+    check(cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming), "create H2D event 0");
+    check(cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming), "create H2D event 1");
+    struct EventGuard {
+        cudaEvent_t e[2];
+        ~EventGuard() {
+            cudaEventDestroy(e[0]);
+            cudaEventDestroy(e[1]);
+        }
+    } eg{{ev[0], ev[1]}};
+
+    auto* dst = static_cast<std::byte*>(dev_dst);
+    const auto* src = static_cast<const std::byte*>(host_src);
+    constexpr size_t kChunk = PinnedHostPool::StagingPair::kChunkBytes;
+    bool in_flight[2] = {false, false};
+    int cur = 0;
+    for (size_t off = 0; off < bytes; off += kChunk) {
+        const size_t len = std::min(kChunk, bytes - off);
+        if (in_flight[cur]) {
+            check(cudaEventSynchronize(ev[cur]), "sync CUDA H2D chunk event");
+            in_flight[cur] = false;
+        }
+        if (team != nullptr) {
+            team->copy(staging.buf[cur], src + off, len);
+        } else {
+            std::memcpy(staging.buf[cur], src + off, len);
+        }
+        check(cudaMemcpyAsync(dst + off, staging.buf[cur], len, cudaMemcpyHostToDevice, stream),
+              "pipeline CUDA pinned H2D chunk");
+        check(cudaEventRecord(ev[cur], stream), "record CUDA H2D chunk event");
+        in_flight[cur] = true;
+        cur = 1 - cur;
+    }
+    for (int i = 0; i < 2; ++i) {
+        if (in_flight[i]) {
+            check(cudaEventSynchronize(ev[i]), "sync final CUDA H2D chunk event");
+        }
+    }
+}
+
 inline void download_fast_bytes(void* dst, bool dst_pinned, const void* dev_src, size_t bytes,
                                 cudaStream_t stream, LocalCopyTeam* team = nullptr) {
     if (bytes == 0) {

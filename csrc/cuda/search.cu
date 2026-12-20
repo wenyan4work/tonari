@@ -540,9 +540,10 @@ void copy_host_to_device_bytes(void* dst, const void* src, std::size_t bytes, in
     check(cudaPointerGetAttributes(&attr, src), "inspect host source pointer for H2D copy");
     require_input(attr.type == cudaMemoryTypeHost || attr.type == cudaMemoryTypeUnregistered,
                   "to_device source must reside in host memory");
+    const bool src_pinned = (attr.type == cudaMemoryTypeHost);
+    gpu_native::LocalCopyTeam team(!src_pinned && bytes >= 16ULL * 1024ULL * 1024ULL ? 4 : 1);
     const StreamOnError guard(stream);
-    check(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream),
-          "copy host array to CUDA device");
+    gpu_native::upload_fast_bytes(dst, src, src_pinned, bytes, stream, &team);
     finish(stream);
 }
 
@@ -558,6 +559,46 @@ void copy_device_to_host_bytes(void* dst, const void* src, std::size_t bytes, in
     gpu_native::LocalCopyTeam team(bytes >= 32ULL * 1024ULL * 1024ULL ? 4 : 1);
     const StreamOnError guard(stream);
     gpu_native::download_fast_bytes(dst, false, src, bytes, stream, &team);
+    finish(stream);
+}
+
+template <class U> HostBuffer<U> allocate_host_buffer(std::size_t count) {
+    HostBuffer<U> out;
+    if (count == 0) {
+        return out;
+    }
+    gpu_native::ensure_host_buffer_capacity(out, count);
+    out.set_size(count);
+    return out;
+}
+
+template HostBuffer<float> allocate_host_buffer(std::size_t);
+template HostBuffer<double> allocate_host_buffer(std::size_t);
+template HostBuffer<std::int64_t> allocate_host_buffer(std::size_t);
+template HostBuffer<std::int32_t> allocate_host_buffer(std::size_t);
+
+void download_device_batch(std::span<const BatchDownloadItem> items, int device, void* stream_ptr) {
+    if (items.empty()) {
+        return;
+    }
+    auto* stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    const DeviceScope scope(device);
+    bool any_large_pageable = false;
+    for (const auto& item : items) {
+        if (!item.host_pinned && item.bytes >= 16ULL * 1024ULL * 1024ULL) {
+            any_large_pageable = true;
+            break;
+        }
+    }
+    gpu_native::LocalCopyTeam team(any_large_pageable ? 4 : 1);
+    const StreamOnError guard(stream);
+    for (const auto& item : items) {
+        if (item.bytes == 0) {
+            continue;
+        }
+        gpu_native::download_fast_bytes(item.host_ptr, item.host_pinned, item.dev_ptr, item.bytes,
+                                        stream, &team);
+    }
     finish(stream);
 }
 

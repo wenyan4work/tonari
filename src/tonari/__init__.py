@@ -57,13 +57,27 @@ class NeighborList:
         """Return a host-resident NeighborList (copies from GPU if device-resident)."""
         if not self.is_device:
             return self
+        dev_arrays = [self.structure, self.source, self.target, self.shifts]
+        if self.vectors is not None:
+            dev_arrays.append(self.vectors)
+        if self.distances is not None:
+            dev_arrays.append(self.distances)
+        host_arrays = _native.download_device_arrays(dev_arrays)
+        idx = 4
+        vectors = None
+        if self.vectors is not None:
+            vectors = host_arrays[idx]
+            idx += 1
+        distances = None
+        if self.distances is not None:
+            distances = host_arrays[idx]
         return NeighborList(
-            structure=self.structure.to_numpy(),
-            source=self.source.to_numpy(),
-            target=self.target.to_numpy(),
-            shifts=self.shifts.to_numpy(),
-            vectors=None if self.vectors is None else self.vectors.to_numpy(),
-            distances=None if self.distances is None else self.distances.to_numpy(),
+            structure=host_arrays[0],
+            source=host_arrays[1],
+            target=host_arrays[2],
+            shifts=host_arrays[3],
+            vectors=vectors,
+            distances=distances,
             diagnostics=self.diagnostics,
         )
 
