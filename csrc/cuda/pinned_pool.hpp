@@ -27,8 +27,8 @@ public:
     static constexpr size_t kMinSlabBytes = 64ULL * 1024ULL;
     static constexpr size_t kLinearGranularityStart = 64ULL * 1024ULL * 1024ULL;
     static constexpr size_t kLinearStepBytes = 32ULL * 1024ULL * 1024ULL;
-    static constexpr size_t kMaxSlabBytes = 512ULL * 1024ULL * 1024ULL;
-    static constexpr size_t kMaxCachedBytes = 1024ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kMaxSlabBytes = 256ULL * 1024ULL * 1024ULL;
+    static constexpr size_t kMaxCachedBytes = 1280ULL * 1024ULL * 1024ULL;
 
     struct Slab {
         void* ptr = nullptr;
