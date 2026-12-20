@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 from scipy.spatial import cKDTree
 
-from tonari import neighbor_list
+from tonari import neighbor_list, to_device
 
 
 def run_examples() -> dict[str, int]:
@@ -41,17 +41,18 @@ def run_examples() -> dict[str, int]:
         ordering="lexicographic",
     )
 
-    # 3. Skewed, non-reduced 3P triclinic cell (FP32 positions and FP32 cell).
+    # 3. Skewed, non-reduced 3P triclinic cell in GPU-resident FP32 mode.
     skew_cell = np.array(
         [[4.0, 0.0, 0.0], [28.0, 0.25, 0.0], [0.0, 0.0, 4.0]], dtype=np.float32
     )
+    d_skew_pos = to_device(np.zeros((1, 3), dtype=np.float32), device=0)
     skew = neighbor_list(
-        np.zeros((1, 3), dtype=np.float32),
+        d_skew_pos,
         0.375,
         cell=skew_cell,
         pbc=[True, True, True],
         ordering="lexicographic",
-    )
+    ).to_host()
     if skew.shifts.tolist() != [[-7, 1, 0], [7, -1, 0]]:
         raise RuntimeError(f"unexpected skew triclinic shifts: {skew.shifts.tolist()}")
 

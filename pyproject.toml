@@ -1,7 +1,7 @@
 [project]
 name = "tonari"
 version = "0.1.0"
-description = "Exact atom-image neighbor search for Cartesian structures"
+description = "Pure-CUDA exact atom-image neighbor search for Cartesian structures"
 requires-python = ">=3.12"
 readme = "README.md"
 license = "MIT"
@@ -49,7 +49,6 @@ testpaths = ["tests"]
 addopts = ["--strict-config", "--strict-markers"]
 cache_dir = ".artifacts/pytest-cache"
 markers = [
-  "cuda: uses the CUDA Python backend on a GPU",
   "benchmark: runs the full performance and scaling benchmark suite",
 ]
 
@@ -70,7 +69,7 @@ ignore = ["E501"]
 known-first-party = ["tonari", "benchmarks", "scripts", "examples", "tests"]
 
 [tool.codespell]
-skip = ".git,.venv,.artifacts,uv.lock,tests/data/geometry/cases.json"
+skip = ".git,.venv,.artifacts,uv.lock,tests/data/geometry/cases.json,.gitleaksignore"
 ignore-words-list = "te,thi"
 
 [tool.scikit-build]
@@ -83,4 +82,3 @@ install.components = ["python"]
 BUILD_TESTING = "OFF"
 BUILD_SHARED_LIBS = "OFF"
 TONARI_BUILD_PYTHON = "ON"
-TONARI_BUILD_CUDA = "OFF"

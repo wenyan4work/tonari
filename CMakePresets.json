@@ -7,36 +7,14 @@
   },
   "configurePresets": [
     {
-      "name": "cpu",
-      "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/.artifacts/${presetName}",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "BUILD_TESTING": "ON",
-        "TONARI_BUILD_CUDA": "OFF",
-        "TONARI_BUILD_MPI": "OFF"
-      }
-    },
-    {
       "name": "cuda",
       "generator": "Unix Makefiles",
       "binaryDir": "${sourceDir}/.artifacts/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "ON",
-        "TONARI_BUILD_CUDA": "ON",
         "TONARI_BUILD_MPI": "OFF"
-      }
-    },
-    {
-      "name": "cpu-mpi",
-      "generator": "Unix Makefiles",
-      "binaryDir": "${sourceDir}/.artifacts/${presetName}",
-      "cacheVariables": {
-        "CMAKE_BUILD_TYPE": "Release",
-        "BUILD_TESTING": "ON",
-        "TONARI_BUILD_CUDA": "OFF",
-        "TONARI_BUILD_MPI": "ON"
       }
     },
     {
@@ -45,24 +23,16 @@
       "binaryDir": "${sourceDir}/.artifacts/${presetName}",
       "cacheVariables": {
         "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "BUILD_TESTING": "ON",
-        "TONARI_BUILD_CUDA": "ON",
         "TONARI_BUILD_MPI": "ON"
       }
     }
   ],
   "buildPresets": [
     {
-      "name": "cpu",
-      "configurePreset": "cpu"
-    },
-    {
       "name": "cuda",
       "configurePreset": "cuda"
-    },
-    {
-      "name": "cpu-mpi",
-      "configurePreset": "cpu-mpi"
     },
     {
       "name": "cuda-mpi",
@@ -71,28 +41,8 @@
   ],
   "testPresets": [
     {
-      "name": "cpu",
-      "configurePreset": "cpu",
-      "output": {
-        "outputOnFailure": true
-      },
-      "execution": {
-        "noTestsAction": "error"
-      }
-    },
-    {
       "name": "cuda",
       "configurePreset": "cuda",
-      "output": {
-        "outputOnFailure": true
-      },
-      "execution": {
-        "noTestsAction": "error"
-      }
-    },
-    {
-      "name": "cpu-mpi",
-      "configurePreset": "cpu-mpi",
       "output": {
         "outputOnFailure": true
       },

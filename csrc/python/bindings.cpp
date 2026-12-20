@@ -1,16 +1,14 @@
-#include <tonari/neighbor_list.hpp>
-#ifdef TONARI_PYTHON_CUDA
 #include <cuda_soa.hpp>
 #include <tonari/cuda.hpp>
-#endif
 
 #include <pybind11/numpy.h>
 #include <pybind11/pybind11.h>
 
-#include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <span>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace py = pybind11;
@@ -22,7 +20,6 @@ template <class T> std::span<const T> view(const Array<T>& array) {
     return {array.data(), static_cast<std::size_t>(array.size())};
 }
 
-#ifdef TONARI_PYTHON_CUDA
 template <class U>
 py::array_t<U> wrap_host_buffer(tonari::cuda_detail::HostBuffer<U>&& buf,
                                 std::vector<py::ssize_t> shape) {
@@ -36,103 +33,209 @@ py::array_t<U> wrap_host_buffer(tonari::cuda_detail::HostBuffer<U>&& buf,
     owned.release();
     return py::array_t<U>(std::move(shape), data, owner);
 }
-#endif
+
+struct PyDeviceArray {
+    using Storage =
+        std::variant<tonari::DeviceArray<float>, tonari::DeviceArray<double>,
+                     tonari::DeviceArray<std::int64_t>, tonari::DeviceArray<std::int32_t>>;
+    Storage storage;
+    std::vector<py::ssize_t> shape;
+
+    template <class U>
+    PyDeviceArray(tonari::DeviceArray<U>&& arr, std::vector<py::ssize_t> dims)
+        : storage(std::move(arr)), shape(std::move(dims)) {}
+
+    PyDeviceArray(const PyDeviceArray&) = delete;
+    PyDeviceArray& operator=(const PyDeviceArray&) = delete;
+    PyDeviceArray(PyDeviceArray&&) noexcept = default;
+    PyDeviceArray& operator=(PyDeviceArray&&) noexcept = default;
+
+    std::size_t size() const {
+        return std::visit([](const auto& a) { return a.size(); }, storage);
+    }
+    std::size_t nbytes() const {
+        return std::visit([](const auto& a) { return a.size_bytes(); }, storage);
+    }
+    int device() const {
+        return std::visit([](const auto& a) { return a.device(); }, storage);
+    }
+    std::uintptr_t data_ptr() const {
+        return std::visit([](const auto& a) { return reinterpret_cast<std::uintptr_t>(a.data()); },
+                          storage);
+    }
+    const char* typestr() const {
+        return std::visit(
+            []<class U>(const tonari::DeviceArray<U>&) -> const char* {
+                if constexpr (std::is_same_v<U, float>) {
+                    return "<f4";
+                } else if constexpr (std::is_same_v<U, double>) {
+                    return "<f8";
+                } else if constexpr (std::is_same_v<U, std::int64_t>) {
+                    return "<i8";
+                } else {
+                    return "<i4";
+                }
+            },
+            storage);
+    }
+    py::tuple py_shape() const {
+        py::tuple out(shape.size());
+        for (std::size_t i = 0; i < shape.size(); ++i) {
+            out[i] = shape[i];
+        }
+        return out;
+    }
+    py::dtype py_dtype() const { return py::dtype::from_args(py::str(typestr())); }
+    py::array to_numpy() const {
+        return std::visit(
+            [&]<class U>(const tonari::DeviceArray<U>& a) -> py::array {
+                if (a.empty()) {
+                    return py::array_t<U>(shape);
+                }
+                tonari::cuda_detail::HostBuffer<U> buf;
+                {
+                    py::gil_scoped_release release;
+                    buf = tonari::cuda_detail::copy_device_array_to_host_buffer(a);
+                }
+                return wrap_host_buffer(std::move(buf), shape);
+            },
+            storage);
+    }
+    py::dict cuda_array_interface() const {
+        py::dict d;
+        d["shape"] = py_shape();
+        d["typestr"] = py::str(typestr());
+        d["data"] = py::make_tuple(size() == 0 ? std::uintptr_t{0} : data_ptr(), false);
+        d["version"] = 3;
+        return d;
+    }
+};
+
+template <class U> PyDeviceArray upload_to_device(const Array<U>& array, int device) {
+    std::vector<py::ssize_t> dims(static_cast<std::size_t>(array.ndim()));
+    for (py::ssize_t i = 0; i < array.ndim(); ++i) {
+        dims[static_cast<std::size_t>(i)] = array.shape(i);
+    }
+    const auto span = view(array);
+    tonari::DeviceArray<U> dev;
+    {
+        py::gil_scoped_release release;
+        dev = tonari::to_device<U>(span, device);
+    }
+    return PyDeviceArray(std::move(dev), std::move(dims));
+}
 
 template <tonari::Coordinate T>
-py::tuple search(const Array<T>& positions, const Array<std::int64_t>& offsets,
-                 const Array<T>& cells, const Array<std::uint8_t>& pbc, double cutoff,
-                 tonari::Algorithm algorithm, bool half_list, bool include_self, bool vectors,
-                 bool distances, tonari::Ordering ordering, tonari::SearchBudget budget,
-                 std::int64_t threads, int cuda_device) {
+py::tuple search_host(const Array<T>& positions, const Array<std::int64_t>& offsets,
+                      const Array<T>& cells, const Array<std::uint8_t>& pbc, double cutoff,
+                      tonari::Algorithm algorithm, bool half_list, bool include_self, bool vectors,
+                      bool distances, tonari::Ordering ordering, tonari::SearchBudget budget,
+                      int cuda_device) {
     const tonari::BatchView<T> batch{view(positions), view(offsets), view(cells), view(pbc)};
     const tonari::SearchOptions options{cutoff,  algorithm, half_list, include_self,
                                         vectors, distances, ordering,  budget};
-    if (cuda_device >= 0) {
-#ifdef TONARI_PYTHON_CUDA
-        tonari::cuda_detail::SoaNeighborList<T> soa;
-        {
-            py::gil_scoped_release release;
-            soa = tonari::cuda_detail::neighbor_list_soa(batch, options,
-                                                         tonari::CudaExecution{cuda_device});
-        }
-        const auto count = static_cast<py::ssize_t>(soa.source.size());
-        auto structures = wrap_host_buffer(std::move(soa.structure), {count});
-        auto sources = wrap_host_buffer(std::move(soa.source), {count});
-        auto targets = wrap_host_buffer(std::move(soa.target), {count});
-        auto shifts = wrap_host_buffer(std::move(soa.shifts), {count, py::ssize_t{3}});
-        py::object output_vectors = py::none();
-        if (vectors) {
-            output_vectors = wrap_host_buffer(std::move(soa.vectors), {count, py::ssize_t{3}});
-        }
-        py::object output_distances = py::none();
-        if (distances) {
-            output_distances = wrap_host_buffer(std::move(soa.distances), {count});
-        }
-        return py::make_tuple(std::move(structures), std::move(sources), std::move(targets),
-                              std::move(shifts), std::move(output_vectors),
-                              std::move(output_distances), soa.diagnostics);
-#else
-        throw tonari::SearchError("this installation has no CUDA backend");
-#endif
-    }
-
-    tonari::NeighborList<T> result;
+    tonari::cuda_detail::SoaNeighborList<T> soa;
     {
         py::gil_scoped_release release;
-        result = tonari::neighbor_list(batch, options, tonari::CpuExecution{threads});
+        soa = tonari::cuda_detail::neighbor_list_soa(batch, options,
+                                                     tonari::CudaExecution{cuda_device});
     }
-
-    const auto count = static_cast<py::ssize_t>(result.edges.size());
-    py::array_t<std::int64_t> structures(count), sources(count), targets(count);
-    py::array_t<std::int32_t> shifts({count, py::ssize_t{3}});
-    auto* structure_data = structures.mutable_data();
-    auto* source_data = sources.mutable_data();
-    auto* target_data = targets.mutable_data();
-    auto* shift_data = shifts.mutable_data();
-    for (py::ssize_t row = 0; row < count; ++row) {
-        const auto& edge = result.edges[row];
-        structure_data[row] = edge.structure;
-        source_data[row] = edge.source;
-        target_data[row] = edge.target;
-        std::ranges::copy(edge.shift, shift_data + 3 * row);
-    }
+    const auto count = static_cast<py::ssize_t>(soa.source.size());
+    auto structures = wrap_host_buffer(std::move(soa.structure), {count});
+    auto sources = wrap_host_buffer(std::move(soa.source), {count});
+    auto targets = wrap_host_buffer(std::move(soa.target), {count});
+    auto shifts = wrap_host_buffer(std::move(soa.shifts), {count, py::ssize_t{3}});
     py::object output_vectors = py::none();
     if (vectors) {
-        py::array_t<T> array({count, py::ssize_t{3}});
-        auto* data = array.mutable_data();
-        for (py::ssize_t row = 0; row < count; ++row)
-            std::ranges::copy(result.vectors[row], data + 3 * row);
-        output_vectors = std::move(array);
+        output_vectors = wrap_host_buffer(std::move(soa.vectors), {count, py::ssize_t{3}});
     }
     py::object output_distances = py::none();
     if (distances) {
-        py::array_t<T> array(count);
-        std::ranges::copy(result.distances, array.mutable_data());
-        output_distances = std::move(array);
+        output_distances = wrap_host_buffer(std::move(soa.distances), {count});
     }
-    return py::make_tuple(structures, sources, targets, shifts, output_vectors, output_distances,
-                          result.diagnostics);
+    return py::make_tuple(std::move(structures), std::move(sources), std::move(targets),
+                          std::move(shifts), std::move(output_vectors), std::move(output_distances),
+                          soa.diagnostics);
+}
+
+template <tonari::Coordinate T>
+py::tuple search_device(std::uintptr_t pos_ptr, std::size_t n_atoms,
+                        const Array<std::int64_t>& offsets, const Array<T>& cells,
+                        const Array<std::uint8_t>& pbc, double cutoff, tonari::Algorithm algorithm,
+                        bool half_list, bool include_self, bool vectors, bool distances,
+                        tonari::Ordering ordering, tonari::SearchBudget budget, int cuda_device,
+                        std::uintptr_t stream_ptr) {
+    const auto* dev_pos = reinterpret_cast<const T*>(pos_ptr);
+    const tonari::BatchView<T> batch{std::span<const T>(dev_pos, 3U * n_atoms), view(offsets),
+                                     view(cells), view(pbc)};
+    const tonari::SearchOptions options{cutoff,  algorithm, half_list, include_self,
+                                        vectors, distances, ordering,  budget};
+    auto* stream = reinterpret_cast<cudaStream_t>(stream_ptr);
+    tonari::DeviceNeighborList<T> res;
+    {
+        py::gil_scoped_release release;
+        res = tonari::neighbor_list_device<T>(
+            batch, options,
+            tonari::CudaExecution{cuda_device, stream, tonari::PositionMemory::device});
+    }
+    const auto count = static_cast<py::ssize_t>(res.edge_count);
+    auto structures = PyDeviceArray(std::move(res.structure), {count});
+    auto sources = PyDeviceArray(std::move(res.source), {count});
+    auto targets = PyDeviceArray(std::move(res.target), {count});
+    auto shifts = PyDeviceArray(std::move(res.shifts), {count, py::ssize_t{3}});
+    py::object out_vectors = py::none();
+    if (vectors) {
+        out_vectors = py::cast(PyDeviceArray(std::move(res.vectors), {count, py::ssize_t{3}}));
+    }
+    py::object out_distances = py::none();
+    if (distances) {
+        out_distances = py::cast(PyDeviceArray(std::move(res.distances), {count}));
+    }
+    return py::make_tuple(std::move(structures), std::move(sources), std::move(targets),
+                          std::move(shifts), std::move(out_vectors), std::move(out_distances),
+                          res.diagnostics);
 }
 
 template <tonari::Coordinate T> void bind_search(py::module_& module) {
-    module.def("search", &search<T>, py::arg("positions").noconvert(),
+    module.def(
+        "search", &search_host<T>, py::arg("positions").noconvert(), py::arg("offsets").noconvert(),
+        py::arg("cells").noconvert(), py::arg("pbc").noconvert(), py::arg("cutoff"),
+        py::arg("algorithm"), py::arg("half_list"), py::arg("include_self"), py::arg("vectors"),
+        py::arg("distances"), py::arg("ordering"), py::arg("budget"), py::arg("cuda_device"));
+    module.def("search_device", &search_device<T>, py::arg("pos_ptr"), py::arg("n_atoms"),
                py::arg("offsets").noconvert(), py::arg("cells").noconvert(),
                py::arg("pbc").noconvert(), py::arg("cutoff"), py::arg("algorithm"),
                py::arg("half_list"), py::arg("include_self"), py::arg("vectors"),
-               py::arg("distances"), py::arg("ordering"), py::arg("budget"), py::arg("threads"),
-               py::arg("cuda_device"));
+               py::arg("distances"), py::arg("ordering"), py::arg("budget"), py::arg("cuda_device"),
+               py::arg("stream_ptr") = std::uintptr_t{0});
 }
 
 } // namespace
 
 PYBIND11_MODULE(_native, module) {
-#ifdef TONARI_PYTHON_CUDA
-    module.attr("cuda_enabled") = true;
     Py_AtExit([]() { tonari::cuda_detail::shutdown_pinned_host_pool(); });
     module.def("clear_pinned_pool", &tonari::cuda_detail::clear_pinned_host_pool);
-#else
-    module.attr("cuda_enabled") = false;
-#endif
+    py::class_<PyDeviceArray>(module, "DeviceArray")
+        .def_property_readonly("shape", &PyDeviceArray::py_shape)
+        .def_property_readonly("ndim", [](const PyDeviceArray& a) { return a.shape.size(); })
+        .def_property_readonly("size", &PyDeviceArray::size)
+        .def_property_readonly("nbytes", &PyDeviceArray::nbytes)
+        .def_property_readonly("device", &PyDeviceArray::device)
+        .def_property_readonly("data_ptr", &PyDeviceArray::data_ptr)
+        .def_property_readonly("dtype", &PyDeviceArray::py_dtype)
+        .def_property_readonly("__cuda_array_interface__", &PyDeviceArray::cuda_array_interface)
+        .def("__len__",
+             [](const PyDeviceArray& a) { return a.shape.empty() ? py::ssize_t{0} : a.shape[0]; })
+        .def("to_numpy", &PyDeviceArray::to_numpy);
+    module.def("to_device", &upload_to_device<float>, py::arg("array").noconvert(),
+               py::arg("device") = 0);
+    module.def("to_device", &upload_to_device<double>, py::arg("array").noconvert(),
+               py::arg("device") = 0);
+    module.def("to_device", &upload_to_device<std::int64_t>, py::arg("array").noconvert(),
+               py::arg("device") = 0);
+    module.def("to_device", &upload_to_device<std::int32_t>, py::arg("array").noconvert(),
+               py::arg("device") = 0);
+
     py::register_exception<tonari::InputError>(module, "InputError", PyExc_ValueError);
     py::register_exception<tonari::SearchError>(module, "SearchError", PyExc_RuntimeError);
 

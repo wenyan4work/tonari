@@ -6,7 +6,7 @@ Monitors performance and verifies exact full-key correctness across:
 - unit cell shapes and partial periodicity (0P, 1P wire, 2P slab, anisotropic,
   skew triclinic, heavily skewed non-reduced triclinic), and
 - search parameters (cutoffs, multi-image r_c > L, FP32/FP64, half_list,
-  include_self, vectors/distances, ordering, threads, and algorithms).
+  include_self, vectors/distances, ordering, and algorithms).
 
 Automatically skips and marks benchmarks as OOM when host RAM or GPU VRAM
 is insufficient.
@@ -38,13 +38,12 @@ from benchmarks.memory import (
     check_memory,
     estimate_ckdtree_host_bytes,
     estimate_cloud_host_bytes,
-    estimate_cpu_host_bytes,
     estimate_cuda_memory_bytes,
     is_oom_error,
 )
 from tests.support.ckdtree_reference import ckdtree_reference
 from tests.support.clouds import compare_keys, generate_cloud
-from tonari import NeighborList, SearchBudget, cuda_enabled, neighbor_list
+from tonari import NeighborList, SearchBudget, neighbor_list, to_device
 
 DIAGNOSTICS = (
     "brute_force_sources",
@@ -101,7 +100,7 @@ MULTI_IMAGE_CELL = ((1.5, 0.0, 0.0), (0.5, 6.0, 0.0), (0.25, 0.25, 6.0))
 def build_scenarios(
     profile: Literal["quick", "standard", "full"] = "standard",
     *,
-    include_tensor_core: bool = False,
+    include_tensor_core: bool = True,
 ) -> list[Scenario]:
     """Return structured benchmark scenarios with N as powers of 2 in [65536, 65536*1024]."""
     if profile == "quick":
@@ -122,18 +121,40 @@ def build_scenarios(
 
     scenarios: list[Scenario] = []
 
-    # 1. Fixed-density scaling with point count (nonperiodic & skew-periodic 3P).
+    # 1. Fixed-density scaling with point count (mix of half_list=False and half_list=True).
     for n in scaling_sizes:
         scenarios.append(
             Scenario(
-                "scaling", f"nonperiodic-N{n}", n, CUBIC_CELL, (False, False, False)
+                "scaling",
+                f"nonperiodic-N{n}",
+                n,
+                CUBIC_CELL,
+                (False, False, False),
+                half_list=False,
             )
         )
         scenarios.append(
-            Scenario("scaling", f"skew3p-N{n}", n, SKEW_CELL, (True, True, True))
+            Scenario(
+                "scaling",
+                f"skew3p-N{n}",
+                n,
+                SKEW_CELL,
+                (True, True, True),
+                half_list=False,
+            )
+        )
+        scenarios.append(
+            Scenario(
+                "scaling",
+                f"skew3p-half-N{n}",
+                n,
+                SKEW_CELL,
+                (True, True, True),
+                half_list=True,
+            )
         )
 
-    # 2. Point distribution sensitivity.
+    # 2. Point distribution sensitivity (mix of half_list=False and half_list=True).
     scenarios.extend(
         [
             Scenario(
@@ -143,6 +164,7 @@ def build_scenarios(
                 SKEW_CELL,
                 (True, True, True),
                 distribution="uniform",
+                half_list=False,
             ),
             Scenario(
                 "distribution",
@@ -153,6 +175,7 @@ def build_scenarios(
                 distribution="clusters",
                 clusters=64,
                 cluster_width=0.04,
+                half_list=True,
             ),
             Scenario(
                 "distribution",
@@ -162,6 +185,7 @@ def build_scenarios(
                 (True, True, True),
                 distribution="normal",
                 scale=0.2,
+                half_list=False,
             ),
             Scenario(
                 "distribution",
@@ -172,11 +196,12 @@ def build_scenarios(
                 distribution="normal",
                 scale=0.35,
                 wrap_periodic=False,
+                half_list=True,
             ),
         ]
     )
 
-    # 3. Unit cell shape & partial periodicity (0P / 1P / 2P / 3P).
+    # 3. Unit cell shape & partial periodicity (0P / 1P / 2P / 3P, mixed half_list).
     scenarios.extend(
         [
             Scenario(
@@ -185,6 +210,7 @@ def build_scenarios(
                 mid_n,
                 CUBIC_CELL,
                 (False, False, False),
+                half_list=False,
             ),
             Scenario(
                 "cell_shape",
@@ -192,6 +218,7 @@ def build_scenarios(
                 mid_n,
                 WIRE_CELL,
                 (True, False, False),
+                half_list=True,
             ),
             Scenario(
                 "cell_shape",
@@ -199,6 +226,7 @@ def build_scenarios(
                 mid_n,
                 SLAB_CELL,
                 (True, True, False),
+                half_list=False,
             ),
             Scenario(
                 "cell_shape",
@@ -206,6 +234,7 @@ def build_scenarios(
                 mid_n,
                 ANISO_CELL,
                 (True, True, True),
+                half_list=True,
             ),
             Scenario(
                 "cell_shape",
@@ -213,6 +242,7 @@ def build_scenarios(
                 mid_n,
                 SKEW_CELL,
                 (True, True, True),
+                half_list=False,
             ),
             Scenario(
                 "cell_shape",
@@ -220,6 +250,7 @@ def build_scenarios(
                 mid_n,
                 HIGH_SKEW_CELL,
                 (True, True, True),
+                half_list=True,
             ),
         ]
     )
@@ -234,6 +265,7 @@ def build_scenarios(
                 SKEW_CELL,
                 (True, True, True),
                 cutoff=0.75,
+                half_list=True,
             ),
             Scenario(
                 "search_params",
@@ -242,6 +274,7 @@ def build_scenarios(
                 SKEW_CELL,
                 (True, True, True),
                 cutoff=1.75,
+                half_list=False,
             ),
             Scenario(
                 "search_params",
@@ -251,6 +284,7 @@ def build_scenarios(
                 (True, True, True),
                 cutoff=2.0,
                 scale_mode="slab_fixed_x",
+                half_list=False,
             ),
             Scenario(
                 "search_params",
@@ -259,6 +293,7 @@ def build_scenarios(
                 SKEW_CELL,
                 (True, True, True),
                 dtype="float32",
+                half_list=False,
             ),
             Scenario(
                 "search_params",
@@ -275,6 +310,7 @@ def build_scenarios(
                 mid_n,
                 SKEW_CELL,
                 (True, True, True),
+                half_list=False,
                 vectors=True,
                 distances=True,
                 ordering="lexicographic",
@@ -282,7 +318,7 @@ def build_scenarios(
         ]
     )
 
-    # 5. Algorithms comparison at N = algo_n.
+    # 5. Algorithms comparison at N = algo_n (mixed half_list).
     scenarios.append(
         Scenario(
             "algorithms",
@@ -291,6 +327,7 @@ def build_scenarios(
             SKEW_CELL,
             (True, True, True),
             algorithm="cell_list",
+            half_list=False,
         )
     )
     if include_brute_force:
@@ -302,6 +339,7 @@ def build_scenarios(
                 CUBIC_CELL,
                 (False, False, False),
                 algorithm="brute_force",
+                half_list=True,
                 quadratic=True,
             )
         )
@@ -314,6 +352,7 @@ def build_scenarios(
                 CUBIC_CELL,
                 (False, False, False),
                 algorithm="experimental_tensor_core",
+                half_list=True,
                 quadratic=True,
             )
         )
@@ -452,8 +491,6 @@ def run_suite(
     profile: Literal["quick", "standard", "full"] = "standard",
     groups: tuple[str, ...] | None = None,
     dtype: Literal["float32", "float64"] | None = None,
-    cpu_threads: tuple[int, ...] = (1, 4, 8),
-    run_cuda: bool = False,
     device: int = 0,
     warmup: int = 1,
     repeats: int = 5,
@@ -463,8 +500,8 @@ def run_suite(
     gpu_memory_limit_bytes: int | None = None,
     memory_safety_fraction: float = 0.80,
 ) -> dict:
-    """Execute the benchmark suite with host/GPU OOM detection and return a report."""
-    scenarios = build_scenarios(profile, include_tensor_core=run_cuda and cuda_enabled)
+    """Execute the pure-CUDA GPU-resident benchmark suite with OOM detection."""
+    scenarios = build_scenarios(profile, include_tensor_core=True)
     if groups:
         allowed = set(groups)
         scenarios = [s for s in scenarios if s.group in allowed]
@@ -478,22 +515,7 @@ def run_suite(
     for scenario in scenarios:
         est_nodes, est_edges = _estimate_workload(scenario)
         budget = _budget_for(est_nodes, est_edges)
-
-        configs: list[tuple[str, dict]] = []
-        if scenario.algorithm != "experimental_tensor_core":
-            active_threads = (
-                (max(cpu_threads),)
-                if (
-                    scenario.quadratic
-                    and scenario.points >= MIN_SCALE_POINTS
-                    and cpu_threads
-                )
-                else cpu_threads
-            )
-            for t in active_threads:
-                configs.append((f"cpu_{t}t", {"backend": "cpu", "threads": t}))
-        if run_cuda and cuda_enabled:
-            configs.append(("cuda", {"backend": "cuda", "device": device}))
+        configs: list[tuple[str, dict]] = [("cuda", {"device": device})]
 
         row: dict = {
             "group": scenario.group,
@@ -504,6 +526,7 @@ def run_suite(
             "cutoff": scenario.cutoff,
             "distribution": scenario.distribution,
             "wrapped": scenario.wrap_periodic,
+            "half_list": scenario.half_list,
             "algorithm": scenario.algorithm,
             "edges": None,
             "ckdtree": None,
@@ -616,26 +639,15 @@ def run_suite(
 
         for label, backend_kwargs in configs:
             gc.collect()
-            is_cuda = backend_kwargs.get("backend") == "cuda"
-            if is_cuda:
-                need_host, need_gpu = estimate_cuda_memory_bytes(
-                    scenario.points,
-                    estimated_nodes=est_nodes,
-                    estimated_edges=est_edges,
-                    vectors=scenario.vectors,
-                    distances=scenario.distances,
-                    dtype=scenario.dtype,
-                )
-            else:
-                need_host = estimate_cpu_host_bytes(
-                    scenario.points,
-                    estimated_nodes=est_nodes,
-                    estimated_edges=est_edges,
-                    vectors=scenario.vectors,
-                    distances=scenario.distances,
-                    dtype=scenario.dtype,
-                )
-                need_gpu = 0
+            need_host, need_gpu = estimate_cuda_memory_bytes(
+                scenario.points,
+                estimated_nodes=est_nodes,
+                estimated_edges=est_edges,
+                vectors=scenario.vectors,
+                distances=scenario.distances,
+                dtype=scenario.dtype,
+                resident=True,
+            )
 
             oom = check_memory(
                 need_host,
@@ -651,34 +663,51 @@ def run_suite(
                 any_oom = True
                 continue
 
-            run_warmup = 0 if (scenario.quadratic and not is_cuda) else warmup
-            run_repeats = 1 if (scenario.quadratic and not is_cuda) else repeats
+            def _run_search(
+                kw=backend_kwargs,
+                p=positions,
+                c=cell,
+                m=pbc,
+                sc=scenario,
+                b=budget,
+            ) -> NeighborList:
+                dev = kw["device"]
+                # Step 2: H2D upload
+                d_pos = to_device(p, device=dev)
+                # Steps 3 & 4: GPU-resident search returning GPU-resident results
+                d_out = neighbor_list(
+                    d_pos,
+                    sc.cutoff,
+                    cell=c,
+                    pbc=m,
+                    algorithm=sc.algorithm,
+                    half_list=sc.half_list,
+                    include_self=sc.include_self,
+                    vectors=sc.vectors,
+                    distances=sc.distances,
+                    ordering=sc.ordering,
+                    budget=b,
+                    device=dev,
+                )
+                if not d_out.is_device:
+                    raise RuntimeError(
+                        "CUDA benchmark did not execute in GPU-resident mode"
+                    )
+                # Step 5: D2H copy back to host
+                host_out = d_out.to_host()
+                del d_out, d_pos
+                return host_out
 
             try:
                 out, samples, step3_samples = _time_call(
-                    lambda kw=backend_kwargs, p=positions, c=cell, m=pbc, sc=scenario, b=budget: (
-                        neighbor_list(
-                            p,
-                            sc.cutoff,
-                            cell=c,
-                            pbc=m,
-                            algorithm=sc.algorithm,
-                            half_list=sc.half_list,
-                            include_self=sc.include_self,
-                            vectors=sc.vectors,
-                            distances=sc.distances,
-                            ordering=sc.ordering,
-                            budget=b,
-                            **kw,
-                        )
-                    ),
-                    warmup=run_warmup,
-                    repeats=run_repeats,
+                    _run_search,
+                    warmup=warmup,
+                    repeats=repeats,
                 )
             except Exception as exc:
                 if not is_oom_error(exc):
                     raise
-                kind = _oom_kind_from_error(exc, is_cuda=is_cuda)
+                kind = _oom_kind_from_error(exc, is_cuda=True)
                 row["results"][label] = _oom_entry(kind, str(exc) or f"{kind} OOM")
                 oom_skipped += 1
                 any_oom = True
@@ -700,6 +729,7 @@ def run_suite(
             if row["edges"] is None:
                 row["edges"] = len(out)
             stats = _summary(samples, scenario.points, len(out))
+            stats["residency"] = "device"
             if step3_samples:
                 s3_med = median(step3_samples)
                 s3_q1, _, s3_q3 = (
@@ -792,7 +822,6 @@ def run_suite(
         "passed": all_passed,
         "oom_skipped": oom_skipped,
         "platform": platform.platform(),
-        "cuda_enabled": cuda_enabled,
         "memory": {
             "host_available_bytes": (
                 available_host_memory_bytes()
@@ -800,11 +829,7 @@ def run_suite(
                 else host_memory_limit_bytes
             ),
             "gpu_available_bytes": (
-                (
-                    available_gpu_memory_bytes(device)
-                    if run_cuda and cuda_enabled
-                    else None
-                )
+                available_gpu_memory_bytes(device)
                 if gpu_memory_limit_bytes is None
                 else gpu_memory_limit_bytes
             ),
@@ -858,7 +883,7 @@ def format_markdown_table(report: dict) -> str:
                 col_headers.extend(["cuda (e2e)", "cuda (step3)"])
             else:
                 col_headers.append(label)
-        header = ["Scenario", "N", "Edges", *col_headers]
+        header = ["Scenario", "N", "Half", "Edges", *col_headers]
         if has_ck:
             header.append("cKDTree (1T)")
             header.append("Best speedup")
@@ -866,7 +891,8 @@ def format_markdown_table(report: dict) -> str:
         lines.append("| " + " | ".join(["---"] * len(header)) + " |")
         for r in group_rows:
             edges_text = "-" if r["edges"] is None else str(r["edges"])
-            cells = [r["name"], str(r["points"]), edges_text]
+            half_text = "yes" if r.get("half_list") else "no"
+            cells = [r["name"], str(r["points"]), half_text, edges_text]
             best_ms = math.inf
             for label in labels:
                 entry = r["results"].get(label)
@@ -907,8 +933,6 @@ def main(argv: list[str] | None = None) -> int:
         choices=("float32", "float64"),
         help="override dtype for all scenarios (default: scenario defaults)",
     )
-    parser.add_argument("--threads", type=int, nargs="+", default=[1, 4, 8])
-    parser.add_argument("--cuda", action="store_true", help="include CUDA backend")
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=5)
@@ -946,8 +970,6 @@ def main(argv: list[str] | None = None) -> int:
         profile=args.profile,
         groups=tuple(args.groups) if args.groups else None,
         dtype=args.dtype,
-        cpu_threads=tuple(dict.fromkeys(args.threads)),
-        run_cuda=args.cuda,
         device=args.device,
         warmup=args.warmup,
         repeats=args.repeats,

@@ -647,10 +647,312 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
             d_out_target, d_out_shifts, d_out_vectors, d_out_distances, options.vectors,
             options.distances, storage, stream);
     }
-    step3_timer.end_before_d2h(stream);
-    sink.receive(edge_count, d_out_source.data(), d_out_target.data(), nullptr,
-                 options.vectors ? d_out_vectors.data() : nullptr,
-                 options.distances ? d_out_distances.data() : nullptr, storage, stream);
-    step3_timer.commit(sink.diagnostics().gpu_search_ns, edge_count == 0);
+    if constexpr (Sink::kIsDeviceSink) {
+        sink.receive(edge_count, d_out_source.data(), d_out_target.data(), nullptr,
+                     options.vectors ? d_out_vectors.data() : nullptr,
+                     options.distances ? d_out_distances.data() : nullptr, storage, stream);
+        step3_timer.end_before_d2h(stream);
+        finish(stream);
+        step3_timer.commit(sink.diagnostics().gpu_search_ns);
+    } else {
+        step3_timer.end_before_d2h(stream);
+        sink.receive(edge_count, d_out_source.data(), d_out_target.data(), nullptr,
+                     options.vectors ? d_out_vectors.data() : nullptr,
+                     options.distances ? d_out_distances.data() : nullptr, storage, stream);
+        step3_timer.commit(sink.diagnostics().gpu_search_ns, edge_count == 0);
+    }
+    return true;
+}
+
+template <class T, bool HalfList>
+__global__ void brute_force_periodic_kernel(
+    const T* __restrict__ positions, const float4* __restrict__ w_f4,
+    const int4* __restrict__ wraps4, int64_t count, int64_t first_s, int64_t batch_s,
+    const GpuImage* __restrict__ images, int num_images, DenseSearchParams params,
+    int64_t* __restrict__ out_source, int64_t* __restrict__ out_target,
+    int32_t* __restrict__ out_shifts, T* __restrict__ out_vectors, T* __restrict__ out_distances,
+    int64_t out_cap, AmbiguousPair* __restrict__ ambig_out, int64_t ambig_cap,
+    unsigned long long* __restrict__ status, int* __restrict__ bad_shift) {
+    int64_t visited = 0;
+    const int64_t total_work = batch_s * static_cast<int64_t>(num_images);
+    const float rej_r2 = params.fast_reject_r2;
+    const float acc_r2 = params.fast_accept_r2;
+    const bool use_fp32 = params.fast_fp32;
+
+    for (int64_t work = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         work < total_work; work += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const int32_t s = static_cast<int32_t>(first_s + work / num_images);
+        const int img_idx = static_cast<int>(work % num_images);
+        const GpuImage im = images[img_idx];
+        const int64_t s64 = static_cast<int64_t>(s);
+        const float4 sf = w_f4[s64];
+        const int4 sw = wraps4[s64];
+        const double sp[3] = {static_cast<double>(positions[3 * s64]),
+                              static_cast<double>(positions[3 * s64 + 1]),
+                              static_cast<double>(positions[3 * s64 + 2])};
+
+        for (int32_t t = 0; t < static_cast<int32_t>(count); ++t) {
+            const int64_t t64 = static_cast<int64_t>(t);
+            const int4 tw = wraps4[t64];
+            const int64_t shift[3] = {
+                static_cast<int64_t>(im.img[0]) + static_cast<int64_t>(sw.x) -
+                    static_cast<int64_t>(tw.x),
+                static_cast<int64_t>(im.img[1]) + static_cast<int64_t>(sw.y) -
+                    static_cast<int64_t>(tw.y),
+                static_cast<int64_t>(im.img[2]) + static_cast<int64_t>(sw.z) -
+                    static_cast<int64_t>(tw.z),
+            };
+            const bool zero_shift = shift[0] == 0 && shift[1] == 0 && shift[2] == 0;
+            if (s == t && zero_shift) {
+                if (!params.include_self) {
+                    continue;
+                }
+            } else if constexpr (HalfList) {
+                if (s > t) {
+                    continue;
+                }
+                if (s == t) {
+                    const bool keep =
+                        shift[0] < 0 ||
+                        (shift[0] == 0 && (shift[1] < 0 || (shift[1] == 0 && shift[2] < 0)));
+                    if (!keep) {
+                        continue;
+                    }
+                }
+            }
+            ++visited;
+            Decision dec = Decision::reject;
+            if (s == t && zero_shift) {
+                dec = Decision::accept;
+            } else {
+                if (use_fp32) {
+                    const float4 tf = w_f4[t64];
+                    const float dx = (tf.x + im.sh_mid_f[0]) - sf.x;
+                    const float dy = (tf.y + im.sh_mid_f[1]) - sf.y;
+                    const float dz = (tf.z + im.sh_mid_f[2]) - sf.z;
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 > rej_r2) {
+                        continue;
+                    }
+                    if (d2 < acc_r2) {
+                        dec = Decision::accept;
+                    }
+                }
+                if (dec == Decision::reject) {
+                    const double tp[3] = {static_cast<double>(positions[3 * t64]),
+                                          static_cast<double>(positions[3 * t64 + 1]),
+                                          static_cast<double>(positions[3 * t64 + 2])};
+                    dec = filter(sp, tp, params.cell, shift, params.cutoff);
+                }
+            }
+            if (dec == Decision::accept) {
+                const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
+                if (pos < static_cast<unsigned long long>(out_cap)) {
+                    emit_soa_edge<T>(positions, params, s, t, shift, pos, out_source, out_target,
+                                     out_shifts, out_vectors, out_distances, bad_shift);
+                } else {
+                    atomicExch(&status[3], 1ULL);
+                    break;
+                }
+            } else if (dec == Decision::ambiguous) {
+                const unsigned long long pos = warp_atomic_add(&status[1], 1ULL);
+                if (pos < static_cast<unsigned long long>(ambig_cap)) {
+                    ambig_out[pos] = AmbiguousPair{s, t, {shift[0], shift[1], shift[2]}, 0U};
+                } else {
+                    atomicExch(&status[3], 1ULL);
+                    break;
+                }
+            }
+        }
+    }
+
+    using BlockReduce = cub::BlockReduce<int64_t, kBlock>;
+    __shared__ typename BlockReduce::TempStorage workspace;
+    const int64_t total = BlockReduce(workspace).Sum(visited);
+    if (threadIdx.x == 0 && total > 0) {
+        atomicAdd(&status[0], static_cast<unsigned long long>(total));
+    }
+}
+
+template <Coordinate T, class Sink>
+bool try_run_gpu_brute_force_periodic(
+    const T* d_pos_ptr, const float4* d_w_f4, const int4* d_wraps4, size_t count,
+    const std::array<double, 9>& cell, const std::vector<GpuImage>& active_images,
+    int64_t image_count, int64_t max_shift_est, const WrapSummary& wrap_summary, int64_t offset,
+    const SearchOptions& options, bool single_batch, DeviceStorage& storage, cudaStream_t stream,
+    GpuStep3Timer& step3_timer, Sink& sink, bool& gpu_sorted) {
+    if (active_images.empty()) {
+        return true;
+    }
+    const uint64_t est_nodes = static_cast<uint64_t>(count) * active_images.size();
+    if (est_nodes > static_cast<uint64_t>(options.budget.nodes)) {
+        return false;
+    }
+
+    double max_err = ordered_to_double(wrap_summary.max_err_ord);
+    double max_mag = std::max(options.cutoff, ordered_to_double(wrap_summary.max_mag_ord));
+    double max_sh_err = 0.0;
+    double max_sh_mag = 0.0;
+    for (const auto& im : active_images) {
+        for (int c = 0; c < 3; ++c) {
+            max_sh_err = std::max(max_sh_err, static_cast<double>(im.sh_err_f[c]));
+            max_sh_mag = std::max(max_sh_mag, std::abs(static_cast<double>(im.sh_mid_f[c])));
+        }
+    }
+    max_err = max_err + max_sh_err + 0x1p-22 * (max_mag + max_sh_mag) + 0x1p-115;
+    max_mag = max_mag + max_sh_mag;
+
+    float r_pad_f = 0.0f;
+    bool fast_fp32 = false;
+    float fast_reject_r2 = 0.0f;
+    float fast_accept_r2 = -1.0f;
+    if (!build_fp32_screen_params(max_err, max_mag, options.cutoff, r_pad_f, fast_fp32,
+                                  fast_reject_r2, fast_accept_r2)) {
+        // Still exact on GPU using pure directed-FP64 filter + integer refinement!
+        fast_fp32 = false;
+    }
+
+    DeviceBuffer<GpuImage> d_images(storage, active_images.size());
+    upload(d_images.data(), std::span<const GpuImage>(active_images), stream);
+
+    sink.diagnostics().images += static_cast<uint64_t>(image_count);
+    sink.diagnostics().target_nodes =
+        std::max<uint64_t>(sink.diagnostics().target_nodes, est_nodes);
+    sink.diagnostics().brute_force_sources += count;
+
+    DenseSearchParams sp{};
+    std::copy(cell.begin(), cell.end(), sp.cell);
+    for (int i = 0; i < 9; ++i) {
+        sp.cell_f[i] = static_cast<float>(cell[i]);
+    }
+    sp.cutoff = options.cutoff;
+    sp.structure_offset = offset;
+    sp.fast_reject_r2 = fast_reject_r2;
+    sp.fast_accept_r2 = fast_accept_r2;
+    sp.fast_fp32 = fast_fp32;
+    sp.periodic = true;
+    sp.half_list = options.half_list;
+    sp.include_self = options.include_self;
+    sp.need_vectors = options.vectors;
+    sp.need_distances = options.distances;
+
+    const uint64_t init_budget = static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
+    constexpr uint64_t kMaxBatchEdges = 1ULL << 23;
+    const uint64_t desired_cap =
+        std::max<uint64_t>(uint64_t{1} << 16, std::min<uint64_t>(est_nodes * 4ULL, kMaxBatchEdges));
+    const int64_t out_cap = static_cast<int64_t>(std::min<uint64_t>(
+        std::max<uint64_t>(init_budget, 1ULL), std::min(desired_cap, kMaxBatchEdges)));
+    const int64_t ambig_cap = std::min<int64_t>(out_cap, 1 << 18);
+
+    DeviceBuffer<int64_t> d_out_source(storage, static_cast<size_t>(out_cap));
+    DeviceBuffer<int64_t> d_out_target(storage, static_cast<size_t>(out_cap));
+    DeviceBuffer<int32_t> d_out_shifts(storage, 3 * static_cast<size_t>(out_cap));
+    DeviceBuffer<T> d_out_vectors(storage, options.vectors ? 3 * static_cast<size_t>(out_cap) : 0);
+    DeviceBuffer<T> d_out_distances(storage, options.distances ? static_cast<size_t>(out_cap) : 0);
+    DeviceBuffer<AmbiguousPair> d_ambig(storage, static_cast<size_t>(ambig_cap));
+    DeviceBuffer<unsigned long long> d_status(storage, 4);
+    DeviceBuffer<int> d_bad_shift(storage, 1);
+
+    size_t batch_size = count;
+    size_t first = 0;
+    while (first < count) {
+        step3_timer.begin(stream);
+        const size_t n = std::min(batch_size, count - first);
+        const uint64_t remaining_budget =
+            static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
+        check(cudaMemsetAsync(d_status.data(), 0, 4 * sizeof(unsigned long long), stream),
+              "clear CUDA periodic brute-force status");
+        check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
+              "clear CUDA shift status");
+        const uint64_t total_work = static_cast<uint64_t>(n) * active_images.size();
+        const unsigned blocks =
+            static_cast<unsigned>(std::min<uint64_t>((total_work + kBlock - 1) / kBlock, 65535ULL));
+        if (options.half_list) {
+            brute_force_periodic_kernel<T, true><<<blocks, kBlock, 0, stream>>>(
+                d_pos_ptr, d_w_f4, d_wraps4, static_cast<int64_t>(count),
+                static_cast<int64_t>(first), static_cast<int64_t>(n), d_images.data(),
+                static_cast<int>(active_images.size()), sp, d_out_source.data(),
+                d_out_target.data(), d_out_shifts.data(), d_out_vectors.data(),
+                d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
+                d_bad_shift.data());
+        } else {
+            brute_force_periodic_kernel<T, false><<<blocks, kBlock, 0, stream>>>(
+                d_pos_ptr, d_w_f4, d_wraps4, static_cast<int64_t>(count),
+                static_cast<int64_t>(first), static_cast<int64_t>(n), d_images.data(),
+                static_cast<int>(active_images.size()), sp, d_out_source.data(),
+                d_out_target.data(), d_out_shifts.data(), d_out_vectors.data(),
+                d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
+                d_bad_shift.data());
+        }
+        check(cudaGetLastError(), "launch CUDA periodic brute-force search");
+
+        unsigned long long status_host[4]{};
+        int shift_err = 0;
+        download(std::span<unsigned long long>(status_host, 4), d_status.data(), stream);
+        download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
+        finish(stream);
+
+        if (status_host[3] != 0ULL) {
+            if (status_host[2] > remaining_budget) {
+                throw SearchError("resource limit exceeded: output edges");
+            }
+            if (n > 1) {
+                batch_size = std::max<size_t>(1, n / 2U);
+                continue;
+            }
+            throw SearchError("resource limit exceeded: output edges");
+        }
+        if (status_host[1] > 0ULL) {
+            const int64_t ambig_n = static_cast<int64_t>(status_host[1]);
+            const unsigned rblocks = static_cast<unsigned>((ambig_n + kBlock - 1) / kBlock);
+            refine_dense_kernel<T><<<rblocks, kBlock, 0, stream>>>(
+                d_pos_ptr, d_ambig.data(), ambig_n, sp, d_out_source.data(), d_out_target.data(),
+                d_out_shifts.data(), d_out_vectors.data(), d_out_distances.data(), out_cap,
+                d_status.data(), d_bad_shift.data());
+            check(cudaGetLastError(), "launch CUDA periodic brute-force refinement");
+            download(std::span<unsigned long long>(status_host, 4), d_status.data(), stream);
+            download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
+            finish(stream);
+            if (status_host[3] != 0ULL) {
+                if (status_host[2] > remaining_budget) {
+                    throw SearchError("resource limit exceeded: output edges");
+                }
+                if (n > 1) {
+                    batch_size = std::max<size_t>(1, n / 2U);
+                    continue;
+                }
+                throw SearchError("resource limit exceeded: output edges");
+            }
+        }
+        require_search(shift_err == 0,
+                       "a cell shift required by the neighbor list exceeds the int32 output range");
+        require_search(status_host[2] <= remaining_budget, "resource limit exceeded: output edges");
+        sink.diagnostics().candidates += status_host[0];
+        sink.diagnostics().exact_resolutions += status_host[1];
+
+        const int64_t edge_count = static_cast<int64_t>(status_host[2]);
+        const bool is_whole_single_batch = single_batch && first == 0 && first + n == count;
+        if (is_whole_single_batch && options.ordering != Ordering::unspecified) {
+            gpu_sorted = sort_soa_on_device<T>(
+                edge_count, options.ordering, offset + static_cast<int64_t>(count),
+                max_shift_est <= 127LL, d_out_source, d_out_target, d_out_shifts, d_out_vectors,
+                d_out_distances, options.vectors, options.distances, storage, stream);
+        }
+        if constexpr (Sink::kIsDeviceSink) {
+            sink.receive(edge_count, d_out_source.data(), d_out_target.data(), d_out_shifts.data(),
+                         options.vectors ? d_out_vectors.data() : nullptr,
+                         options.distances ? d_out_distances.data() : nullptr, storage, stream);
+            step3_timer.end_before_d2h(stream);
+            finish(stream);
+            step3_timer.commit(sink.diagnostics().gpu_search_ns);
+        } else {
+            step3_timer.end_before_d2h(stream);
+            sink.receive(edge_count, d_out_source.data(), d_out_target.data(), d_out_shifts.data(),
+                         options.vectors ? d_out_vectors.data() : nullptr,
+                         options.distances ? d_out_distances.data() : nullptr, storage, stream);
+            step3_timer.commit(sink.diagnostics().gpu_search_ns, edge_count == 0);
+        }
+        first += n;
+    }
     return true;
 }

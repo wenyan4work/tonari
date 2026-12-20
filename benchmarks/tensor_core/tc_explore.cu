@@ -8,7 +8,7 @@
 // Band refinement for exact Tensor Core methods is deferred out of the MMA loop
 // into a compact refine_band kernel (certified FP32 test + Tonari FP64/exact
 // predicate), keeping the MMA loop free of register bloat and branch divergence.
-#include <tonari/neighbor_list.hpp>
+#include <tonari/cuda.hpp>
 
 #include "exact.cuh"
 
@@ -1217,7 +1217,7 @@ Keys reference(const std::vector<double>& pos, double cutoff, const std::string&
     options.budget.edges = int64_t(1) << 31;
     options.budget.nodes = int64_t(1) << 31;
     const auto list = tonari::neighbor_list(tonari::BatchView<double>{pos, offsets, cell, pbc},
-                                            options, tonari::CpuExecution{16});
+                                            options, tonari::CudaExecution{});
     truth.reserve(list.edges.size());
     for (const auto& e : list.edges)
         truth.emplace_back(int(e.source), int(e.target));

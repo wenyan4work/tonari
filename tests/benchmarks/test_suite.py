@@ -9,7 +9,6 @@ from benchmarks.suite import (
     materialize_scenario,
     run_suite,
 )
-from tonari import cuda_enabled
 
 
 def _is_power_of_two(value: int) -> bool:
@@ -19,6 +18,8 @@ def _is_power_of_two(value: int) -> bool:
 def test_suite_scenarios_cover_all_dimensions_and_scale_range() -> None:
     for profile in ("quick", "standard", "full"):
         scenarios = build_scenarios(profile, include_tensor_core=True)
+        assert any(s.half_list for s in scenarios), profile
+        assert any(not s.half_list for s in scenarios), profile
         for scenario in scenarios:
             assert _is_power_of_two(scenario.points), scenario.name
             assert MIN_SCALE_POINTS <= scenario.points <= MAX_SCALE_POINTS, (
@@ -63,8 +64,6 @@ def test_suite_skips_and_marks_host_oom() -> None:
     report = run_suite(
         profile="quick",
         groups=("scaling",),
-        cpu_threads=(1,),
-        run_cuda=False,
         warmup=0,
         repeats=1,
         verify=True,
@@ -75,20 +74,16 @@ def test_suite_skips_and_marks_host_oom() -> None:
     for row in report["rows"]:
         assert row["status"] == "oom"
         assert row["ckdtree"]["status"] == "oom"
-        assert row["results"]["cpu_1t"]["status"] == "oom"
-        assert row["results"]["cpu_1t"]["oom_kind"] == "host"
+        assert row["results"]["cuda"]["status"] == "oom"
+        assert row["results"]["cuda"]["oom_kind"] == "host"
     table = format_markdown_table(report)
     assert "OOM (host)" in table
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(not cuda_enabled, reason="built without CUDA")
 def test_suite_skips_and_marks_gpu_oom() -> None:
     report = run_suite(
         profile="quick",
         groups=("scaling",),
-        cpu_threads=(),
-        run_cuda=True,
         warmup=0,
         repeats=1,
         verify=False,
@@ -105,42 +100,25 @@ def test_suite_skips_and_marks_gpu_oom() -> None:
 
 
 @pytest.mark.benchmark
-def test_benchmark_suite_cpu() -> None:
-    report = run_suite(
-        profile="quick",
-        groups=("scaling", "cell_shape"),
-        cpu_threads=(1, 4),
-        run_cuda=False,
-        warmup=0,
-        repeats=1,
-        verify=True,
-    )
-    assert report["passed"]
-    table = format_markdown_table(report)
-    assert "### scaling" in table
-    assert "### cell_shape" in table
-
-
-@pytest.mark.benchmark
-@pytest.mark.cuda
-@pytest.mark.skipif(not cuda_enabled, reason="built without CUDA")
-def test_benchmark_suite_cuda() -> None:
+def test_benchmark_suite_cuda_resident() -> None:
     report = run_suite(
         profile="quick",
         groups=("scaling", "algorithms"),
-        cpu_threads=(),
-        run_cuda=True,
         warmup=0,
         repeats=1,
         verify=True,
     )
     assert report["passed"]
+    assert any(row["half_list"] for row in report["rows"])
+    assert any(not row["half_list"] for row in report["rows"])
     for row in report["rows"]:
         cuda_res = row["results"]["cuda"]
         assert cuda_res["status"] == "passed"
+        assert cuda_res["residency"] == "device"
         assert cuda_res["step3_median_ms"] > 0
         assert cuda_res["diagnostics"]["gpu_search_ns"] > 0
     table = format_markdown_table(report)
     assert "experimental-tc" in table
     assert "cuda (e2e)" in table
     assert "cuda (step3)" in table
+    assert "| Half |" in table

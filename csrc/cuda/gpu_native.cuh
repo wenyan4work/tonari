@@ -2104,6 +2104,177 @@ bool sort_soa_on_device(int64_t count, Ordering ordering, int64_t max_atom_id,
     return true;
 }
 
+__global__ void fill_i64_kernel(int64_t* __restrict__ dst, int64_t n, int64_t val) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < n;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        dst[i] = val;
+    }
+}
+
+struct MultiLexKey {
+    int64_t structure;
+    int64_t source;
+    int64_t target;
+    int32_t sx;
+    int32_t sy;
+    int32_t sz;
+};
+
+struct MultiLexKeyDecomposer {
+    __host__ __device__ auto operator()(MultiLexKey& k) const {
+        return cuda::std::tie(k.structure, k.source, k.target, k.sx, k.sy, k.sz);
+    }
+};
+
+struct MultiSrcKey {
+    int64_t structure;
+    int64_t source;
+};
+
+struct MultiSrcKeyDecomposer {
+    __host__ __device__ auto operator()(MultiSrcKey& k) const {
+        return cuda::std::tie(k.structure, k.source);
+    }
+};
+
+__global__ void build_multi_lex_keys_kernel(const int64_t* __restrict__ structure,
+                                            const int64_t* __restrict__ source,
+                                            const int64_t* __restrict__ target,
+                                            const int32_t* __restrict__ shifts, int64_t count,
+                                            MultiLexKey* __restrict__ keys,
+                                            int32_t* __restrict__ perm) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        keys[i] = MultiLexKey{structure[i],      source[i],         target[i],
+                              shifts[3 * i + 0], shifts[3 * i + 1], shifts[3 * i + 2]};
+        perm[i] = static_cast<int32_t>(i);
+    }
+}
+
+__global__ void build_multi_src_keys_kernel(const int64_t* __restrict__ structure,
+                                            const int64_t* __restrict__ source, int64_t count,
+                                            MultiSrcKey* __restrict__ keys,
+                                            int32_t* __restrict__ perm) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        keys[i] = MultiSrcKey{structure[i], source[i]};
+        perm[i] = static_cast<int32_t>(i);
+    }
+}
+
+template <class T>
+__global__ void gather_device_list_kernel(
+    const int32_t* __restrict__ perm, int64_t count, const int64_t* __restrict__ in_structure,
+    const int64_t* __restrict__ in_source, const int64_t* __restrict__ in_target,
+    const int32_t* __restrict__ in_shifts, const T* __restrict__ in_vectors,
+    const T* __restrict__ in_distances, int64_t* __restrict__ out_structure,
+    int64_t* __restrict__ out_source, int64_t* __restrict__ out_target,
+    int32_t* __restrict__ out_shifts, T* __restrict__ out_vectors, T* __restrict__ out_distances) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const int64_t src = static_cast<int64_t>(perm[i]);
+        out_structure[i] = in_structure[src];
+        out_source[i] = in_source[src];
+        out_target[i] = in_target[src];
+        out_shifts[3 * i + 0] = in_shifts[3 * src + 0];
+        out_shifts[3 * i + 1] = in_shifts[3 * src + 1];
+        out_shifts[3 * i + 2] = in_shifts[3 * src + 2];
+        if (out_vectors != nullptr) {
+            out_vectors[3 * i + 0] = in_vectors[3 * src + 0];
+            out_vectors[3 * i + 1] = in_vectors[3 * src + 1];
+            out_vectors[3 * i + 2] = in_vectors[3 * src + 2];
+        }
+        if (out_distances != nullptr) {
+            out_distances[i] = in_distances[src];
+        }
+    }
+}
+
+template <Coordinate T>
+void sort_device_neighbor_list(DeviceNeighborList<T>& result, Ordering ordering, int device,
+                               cudaStream_t stream) {
+    if (ordering == Ordering::unspecified || result.edge_count <= 1U) {
+        return;
+    }
+    require_search(result.edge_count <= static_cast<size_t>(INT32_MAX),
+                   "CUDA device sort edge count exceeds checked range");
+    const size_t n = result.edge_count;
+    const int64_t count = static_cast<int64_t>(n);
+    const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
+    const bool async_pool = device_supports_async_pool(device);
+    DeviceStorage storage{0, result.diagnostics.device_storage_bytes, stream, async_pool};
+    DeviceBuffer<int32_t> d_perm_in(storage, n);
+    DeviceBuffer<int32_t> d_perm_out(storage, n);
+    if (ordering == Ordering::source) {
+        DeviceBuffer<MultiSrcKey> d_k_in(storage, n);
+        DeviceBuffer<MultiSrcKey> d_k_out(storage, n);
+        build_multi_src_keys_kernel<<<blocks, kBlock, 0, stream>>>(
+            result.structure.data(), result.source.data(), count, d_k_in.data(), d_perm_in.data());
+        check(cudaGetLastError(), "build CUDA device source sort keys");
+        size_t sort_bytes = 0;
+        check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, d_k_in.data(), d_k_out.data(),
+                                              d_perm_in.data(), d_perm_out.data(), count,
+                                              MultiSrcKeyDecomposer{}, stream),
+              "size CUDA device source radix sort");
+        DeviceBuffer<std::byte> ws(storage, sort_bytes);
+        check(cub::DeviceRadixSort::SortPairs(ws.data(), sort_bytes, d_k_in.data(), d_k_out.data(),
+                                              d_perm_in.data(), d_perm_out.data(), count,
+                                              MultiSrcKeyDecomposer{}, stream),
+              "run CUDA device source radix sort");
+    } else {
+        DeviceBuffer<MultiLexKey> d_k_in(storage, n);
+        DeviceBuffer<MultiLexKey> d_k_out(storage, n);
+        build_multi_lex_keys_kernel<<<blocks, kBlock, 0, stream>>>(
+            result.structure.data(), result.source.data(), result.target.data(),
+            result.shifts.data(), count, d_k_in.data(), d_perm_in.data());
+        check(cudaGetLastError(), "build CUDA device lex sort keys");
+        size_t sort_bytes = 0;
+        check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, d_k_in.data(), d_k_out.data(),
+                                              d_perm_in.data(), d_perm_out.data(), count,
+                                              MultiLexKeyDecomposer{}, stream),
+              "size CUDA device lex radix sort");
+        DeviceBuffer<std::byte> ws(storage, sort_bytes);
+        check(cub::DeviceRadixSort::SortPairs(ws.data(), sort_bytes, d_k_in.data(), d_k_out.data(),
+                                              d_perm_in.data(), d_perm_out.data(), count,
+                                              MultiLexKeyDecomposer{}, stream),
+              "run CUDA device lex radix sort");
+    }
+
+    auto alloc_exact = [&]<class U>(size_t elems) {
+        if (elems == 0) {
+            return DeviceArray<U>(nullptr, 0, 0, device, stream, false);
+        }
+        bool ap = false;
+        void* raw = allocate_device_bytes(elems * sizeof(U), device, stream, ap);
+        return DeviceArray<U>(static_cast<U*>(raw), elems, elems, device, stream, ap);
+    };
+    const bool has_vec = !result.vectors.empty();
+    const bool has_dist = !result.distances.empty();
+    auto out_structure = alloc_exact.template operator()<int64_t>(n);
+    auto out_source = alloc_exact.template operator()<int64_t>(n);
+    auto out_target = alloc_exact.template operator()<int64_t>(n);
+    auto out_shifts = alloc_exact.template operator()<int32_t>(3 * n);
+    auto out_vectors = alloc_exact.template operator()<T>(has_vec ? 3 * n : 0);
+    auto out_distances = alloc_exact.template operator()<T>(has_dist ? n : 0);
+    gather_device_list_kernel<T><<<blocks, kBlock, 0, stream>>>(
+        d_perm_out.data(), count, result.structure.data(), result.source.data(),
+        result.target.data(), result.shifts.data(), has_vec ? result.vectors.data() : nullptr,
+        has_dist ? result.distances.data() : nullptr, out_structure.data(), out_source.data(),
+        out_target.data(), out_shifts.data(), has_vec ? out_vectors.data() : nullptr,
+        has_dist ? out_distances.data() : nullptr);
+    check(cudaGetLastError(), "gather CUDA sorted device neighbor list");
+    result.structure = std::move(out_structure);
+    result.source = std::move(out_source);
+    result.target = std::move(out_target);
+    result.shifts = std::move(out_shifts);
+    if (has_vec) {
+        result.vectors = std::move(out_vectors);
+    }
+    if (has_dist) {
+        result.distances = std::move(out_distances);
+    }
+}
+
 template <class T>
 __global__ void pack_edges_aos_kernel(int64_t structure, const int64_t* __restrict__ source,
                                       const int64_t* __restrict__ target,
@@ -2326,6 +2497,7 @@ template <class U> void ensure_host_buffer_capacity(HostBuffer<U>& buf, size_t n
 }
 
 template <Coordinate T> struct AosSink {
+    static constexpr bool kIsDeviceSink = false;
     NeighborList<T>& result;
     int64_t structure;
 
@@ -2377,6 +2549,7 @@ template <Coordinate T> struct AosSink {
 };
 
 template <Coordinate T> struct SoaSink {
+    static constexpr bool kIsDeviceSink = false;
     SoaNeighborList<T>& result;
     int64_t structure;
 
@@ -2474,6 +2647,125 @@ template <Coordinate T> struct SoaSink {
         result.target.set_size(total);
         result.shifts.set_size(3 * total);
         finish(stream);
+    }
+};
+
+template <class U>
+void ensure_device_array_capacity(DeviceArray<U>& buf, size_t needed_elements, int device,
+                                  cudaStream_t stream) {
+    if (needed_elements <= buf.capacity()) {
+        return;
+    }
+    const size_t new_cap = buf.capacity() == 0
+                               ? needed_elements
+                               : std::max(needed_elements, buf.capacity() + buf.capacity() / 2U);
+    require_search(new_cap <= std::numeric_limits<size_t>::max() / sizeof(U),
+                   "CUDA device result allocation exceeds checked range");
+    bool async_pool = false;
+    void* raw = allocate_device_bytes(new_cap * sizeof(U), device, stream, async_pool);
+    DeviceArray<U> fresh(static_cast<U*>(raw), buf.size(), new_cap, device, stream, async_pool);
+    if (buf.size() > 0) {
+        check(cudaMemcpyAsync(fresh.data(), buf.data(), buf.size_bytes(), cudaMemcpyDeviceToDevice,
+                              stream),
+              "grow CUDA device result array");
+    }
+    buf = std::move(fresh);
+}
+
+template <Coordinate T> struct DeviceSink {
+    static constexpr bool kIsDeviceSink = true;
+    DeviceNeighborList<T>& result;
+    int64_t structure;
+    int device;
+    cudaStream_t stream;
+
+    uint64_t current_edges() const { return result.edge_count; }
+    Diagnostics& diagnostics() { return result.diagnostics; }
+
+    uint64_t resident_bytes() const {
+        return result.structure.capacity_bytes() + result.source.capacity_bytes() +
+               result.target.capacity_bytes() + result.shifts.capacity_bytes() +
+               result.vectors.capacity_bytes() + result.distances.capacity_bytes();
+    }
+
+    void reserve_hint(uint64_t total_edges, bool need_vectors, bool need_distances) {
+        const auto cap = static_cast<size_t>(total_edges);
+        ensure_device_array_capacity(result.structure, cap, device, stream);
+        ensure_device_array_capacity(result.source, cap, device, stream);
+        ensure_device_array_capacity(result.target, cap, device, stream);
+        ensure_device_array_capacity(result.shifts, 3 * cap, device, stream);
+        if (need_vectors) {
+            ensure_device_array_capacity(result.vectors, 3 * cap, device, stream);
+        }
+        if (need_distances) {
+            ensure_device_array_capacity(result.distances, cap, device, stream);
+        }
+    }
+
+    void receive(int64_t count, const int64_t* d_source, const int64_t* d_target,
+                 const int32_t* d_shifts, const T* d_vectors, const T* d_distances,
+                 DeviceStorage& storage, cudaStream_t active_stream) {
+        if (count == 0) {
+            return;
+        }
+        const size_t old_n = result.edge_count;
+        const size_t n = static_cast<size_t>(count);
+        const size_t total = old_n + n;
+        ensure_device_array_capacity(result.structure, total, device, active_stream);
+        ensure_device_array_capacity(result.source, total, device, active_stream);
+        ensure_device_array_capacity(result.target, total, device, active_stream);
+        ensure_device_array_capacity(result.shifts, 3 * total, device, active_stream);
+        if (d_vectors != nullptr) {
+            ensure_device_array_capacity(result.vectors, 3 * total, device, active_stream);
+        }
+        if (d_distances != nullptr) {
+            ensure_device_array_capacity(result.distances, total, device, active_stream);
+        }
+
+        storage.peak = std::max(storage.peak, storage.active + resident_bytes());
+
+        if (structure == 0) {
+            check(cudaMemsetAsync(result.structure.data() + old_n, 0, n * sizeof(int64_t),
+                                  active_stream),
+                  "zero CUDA device structure IDs");
+        } else {
+            const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
+            fill_i64_kernel<<<blocks, kBlock, 0, active_stream>>>(result.structure.data() + old_n,
+                                                                  count, structure);
+            check(cudaGetLastError(), "fill CUDA device structure IDs");
+        }
+        check(cudaMemcpyAsync(result.source.data() + old_n, d_source, n * sizeof(int64_t),
+                              cudaMemcpyDeviceToDevice, active_stream),
+              "copy CUDA device source IDs");
+        check(cudaMemcpyAsync(result.target.data() + old_n, d_target, n * sizeof(int64_t),
+                              cudaMemcpyDeviceToDevice, active_stream),
+              "copy CUDA device target IDs");
+        if (d_shifts != nullptr) {
+            check(cudaMemcpyAsync(result.shifts.data() + 3 * old_n, d_shifts,
+                                  3 * n * sizeof(int32_t), cudaMemcpyDeviceToDevice, active_stream),
+                  "copy CUDA device shifts");
+        } else {
+            check(cudaMemsetAsync(result.shifts.data() + 3 * old_n, 0, 3 * n * sizeof(int32_t),
+                                  active_stream),
+                  "zero CUDA device shifts");
+        }
+        if (d_vectors != nullptr) {
+            check(cudaMemcpyAsync(result.vectors.data() + 3 * old_n, d_vectors, 3 * n * sizeof(T),
+                                  cudaMemcpyDeviceToDevice, active_stream),
+                  "copy CUDA device vectors");
+            result.vectors.set_size(3 * total);
+        }
+        if (d_distances != nullptr) {
+            check(cudaMemcpyAsync(result.distances.data() + old_n, d_distances, n * sizeof(T),
+                                  cudaMemcpyDeviceToDevice, active_stream),
+                  "copy CUDA device distances");
+            result.distances.set_size(total);
+        }
+        result.structure.set_size(total);
+        result.source.set_size(total);
+        result.target.set_size(total);
+        result.shifts.set_size(3 * total);
+        result.edge_count = total;
     }
 };
 
@@ -2609,7 +2901,7 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
     const bool periodic = active_mask != 0U;
     const bool quadratic_algo = options.algorithm == Algorithm::brute_force ||
                                 options.algorithm == Algorithm::experimental_tensor_core;
-    if (quadratic_algo && periodic) {
+    if (options.algorithm == Algorithm::experimental_tensor_core && periodic) {
         return false;
     }
     for (int i = 0; i < 9; ++i) {
@@ -3049,11 +3341,20 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
                 sink.reserve_hint(projected, options.vectors, options.distances);
                 reserved_estimate = true;
             }
-            step3_timer.end_before_d2h(stream);
-            sink.receive(edge_count, d_out_source.data(), d_out_target.data(), nullptr,
-                         options.vectors ? d_out_vectors.data() : nullptr,
-                         options.distances ? d_out_distances.data() : nullptr, storage, stream);
-            step3_timer.commit(sink.diagnostics().gpu_search_ns, edge_count == 0);
+            if constexpr (Sink::kIsDeviceSink) {
+                sink.receive(edge_count, d_out_source.data(), d_out_target.data(), nullptr,
+                             options.vectors ? d_out_vectors.data() : nullptr,
+                             options.distances ? d_out_distances.data() : nullptr, storage, stream);
+                step3_timer.end_before_d2h(stream);
+                finish(stream);
+                step3_timer.commit(sink.diagnostics().gpu_search_ns);
+            } else {
+                step3_timer.end_before_d2h(stream);
+                sink.receive(edge_count, d_out_source.data(), d_out_target.data(), nullptr,
+                             options.vectors ? d_out_vectors.data() : nullptr,
+                             options.distances ? d_out_distances.data() : nullptr, storage, stream);
+                step3_timer.commit(sink.diagnostics().gpu_search_ns, edge_count == 0);
+            }
             first += n;
         }
         return true;
@@ -3176,6 +3477,29 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
         }
     }
 
+    // =========================================================================
+    // FAST PATH 1B: PERIODIC GPU-NATIVE BRUTE FORCE (small N / explicit brute_force)
+    // =========================================================================
+    const size_t est_periodic_nodes =
+        active_images.size() <= (std::numeric_limits<size_t>::max() / std::max<size_t>(count, 1U))
+            ? count * active_images.size()
+            : std::numeric_limits<size_t>::max();
+    if (options.algorithm == Algorithm::brute_force ||
+        (options.algorithm == Algorithm::automatic &&
+         !choose_cells(options, count, est_periodic_nodes))) {
+        const int64_t bf_max_shift = std::max({upper[0], upper[1], upper[2]}) +
+                                     2LL * static_cast<int64_t>(wrap_summary.max_abs_wrap);
+        if (try_run_gpu_brute_force_periodic<T>(d_pos_ptr, d_w_f4.data(), d_wraps4.data(), count,
+                                                cell, active_images, image_count, bf_max_shift,
+                                                wrap_summary, offset, options, single_batch,
+                                                storage, stream, step3_timer, sink, gpu_sorted)) {
+            return true;
+        }
+        if (options.algorithm == Algorithm::brute_force) {
+            return false;
+        }
+    }
+
     const size_t boundary_count = static_cast<size_t>(std::max(0, wrap_summary.boundary_count));
     const bool use_split_core_halo = split_ok && boundary_count <= count / 2U;
 
@@ -3261,9 +3585,6 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
                 const int64_t total_nodes = static_cast<int64_t>(count) + halo_node_count;
                 require_search(total_nodes <= options.budget.nodes,
                                "resource limit exceeded: target-image nodes");
-                if (!choose_cells(options, count, static_cast<size_t>(total_nodes))) {
-                    return false;
-                }
                 if (halo_node_count > 0) {
                     DeviceBuffer<SortedFmid> built_hf(storage,
                                                       static_cast<size_t>(halo_node_count));
@@ -3285,9 +3606,6 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
             } else {
                 require_search(static_cast<int64_t>(count) <= options.budget.nodes,
                                "resource limit exceeded: target-image nodes");
-                if (!choose_cells(options, count, count)) {
-                    return false;
-                }
             }
         }
 
@@ -3500,12 +3818,22 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
                 sink.reserve_hint(projected, options.vectors, options.distances);
                 reserved_est = true;
             }
-            step3_timer.end_before_d2h(stream);
-            sink.receive(edge_count, d_out_source.data(), d_out_target.data(),
-                         shifts_ptr != nullptr ? d_out_shifts.data() : nullptr,
-                         options.vectors ? d_out_vectors.data() : nullptr,
-                         options.distances ? d_out_distances.data() : nullptr, storage, stream);
-            step3_timer.commit(sink.diagnostics().gpu_search_ns, edge_count == 0);
+            if constexpr (Sink::kIsDeviceSink) {
+                sink.receive(edge_count, d_out_source.data(), d_out_target.data(),
+                             shifts_ptr != nullptr ? d_out_shifts.data() : nullptr,
+                             options.vectors ? d_out_vectors.data() : nullptr,
+                             options.distances ? d_out_distances.data() : nullptr, storage, stream);
+                step3_timer.end_before_d2h(stream);
+                finish(stream);
+                step3_timer.commit(sink.diagnostics().gpu_search_ns);
+            } else {
+                step3_timer.end_before_d2h(stream);
+                sink.receive(edge_count, d_out_source.data(), d_out_target.data(),
+                             shifts_ptr != nullptr ? d_out_shifts.data() : nullptr,
+                             options.vectors ? d_out_vectors.data() : nullptr,
+                             options.distances ? d_out_distances.data() : nullptr, storage, stream);
+                step3_timer.commit(sink.diagnostics().gpu_search_ns, edge_count == 0);
+            }
         };
 
         bool done_combined = false;
@@ -3632,9 +3960,6 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
         node_count = static_cast<int64_t>(node_count_32);
         require_search(node_count <= options.budget.nodes,
                        "resource limit exceeded: target-image nodes");
-        if (!choose_cells(options, count, static_cast<size_t>(node_count))) {
-            return false;
-        }
 
         DeviceBuffer<SortedFmid> built_fmid(storage, static_cast<size_t>(node_count));
         DeviceBuffer<SortedPubImg> built_pub(storage, static_cast<size_t>(node_count));
@@ -3809,11 +4134,20 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
             sink.reserve_hint(projected, options.vectors, options.distances);
             reserved_estimate = true;
         }
-        step3_timer.end_before_d2h(stream);
-        sink.receive(edge_count, d_out_source.data(), d_out_target.data(), d_out_shifts.data(),
-                     options.vectors ? d_out_vectors.data() : nullptr,
-                     options.distances ? d_out_distances.data() : nullptr, storage, stream);
-        step3_timer.commit(sink.diagnostics().gpu_search_ns, edge_count == 0);
+        if constexpr (Sink::kIsDeviceSink) {
+            sink.receive(edge_count, d_out_source.data(), d_out_target.data(), d_out_shifts.data(),
+                         options.vectors ? d_out_vectors.data() : nullptr,
+                         options.distances ? d_out_distances.data() : nullptr, storage, stream);
+            step3_timer.end_before_d2h(stream);
+            finish(stream);
+            step3_timer.commit(sink.diagnostics().gpu_search_ns);
+        } else {
+            step3_timer.end_before_d2h(stream);
+            sink.receive(edge_count, d_out_source.data(), d_out_target.data(), d_out_shifts.data(),
+                         options.vectors ? d_out_vectors.data() : nullptr,
+                         options.distances ? d_out_distances.data() : nullptr, storage, stream);
+            step3_timer.commit(sink.diagnostics().gpu_search_ns, edge_count == 0);
+        }
         first += n;
     }
     return true;

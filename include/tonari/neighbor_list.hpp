@@ -39,12 +39,10 @@ struct SearchOptions {
     Ordering ordering = Ordering::unspecified;
     SearchBudget budget{};
 };
-struct CpuExecution {
-    std::int64_t threads = 1;
-};
 
-// Contiguous row-major host inputs, borrowed through the synchronous call.
-// Offsets have B+1 entries, cells 9*B, and pbc 3*B (each flag is 0 or 1).
+// Contiguous row-major coordinate and per-structure metadata views, borrowed
+// through the synchronous call. Offsets have B+1 entries, cells 9*B, and pbc
+// 3*B (each flag is 0 or 1).
 template <Coordinate T> struct BatchView {
     std::span<const T> positions;
     std::span<const std::int64_t> offsets;
@@ -67,6 +65,7 @@ struct Edge {
     std::array<std::int32_t, 3> shift;
     auto operator<=>(const Edge&) const = default;
 };
+
 // Counts cover one search. Device storage reports peak requested bytes, including
 // a separate count for unique source records used in spatial capacity measurements.
 // gpu_search_ns reports pure GPU search time (Step 3 only, excluding H2D/D2H).
@@ -75,6 +74,7 @@ struct Diagnostics {
         tensor_core_sources{}, images{}, target_nodes{}, device_storage_bytes{},
         device_source_bytes{}, gpu_search_ns{};
 };
+
 template <Coordinate T> struct NeighborList {
     std::vector<Edge> edges;
     std::vector<std::array<T, 3>> vectors;
@@ -82,10 +82,4 @@ template <Coordinate T> struct NeighborList {
     Diagnostics diagnostics;
 };
 
-template <Coordinate T>
-NeighborList<T> neighbor_list(BatchView<T> batch, const SearchOptions& options,
-                              CpuExecution cpu = {});
-template <Coordinate T>
-NeighborList<T> search_explicit_images(ExplicitImages<T> view, const SearchOptions& options,
-                                       CpuExecution cpu = {});
 } // namespace tonari

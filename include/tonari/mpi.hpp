@@ -1,11 +1,7 @@
 #pragma once
 
 #include <mpi.h>
-#include <tonari/neighbor_list.hpp>
-
-#ifdef TONARI_MPI_WITH_CUDA
 #include <tonari/cuda.hpp>
-#endif
 
 #include <cstddef>
 #include <memory>
@@ -79,16 +75,13 @@ private:
     std::weak_ptr<const void> plan_;
 };
 
-// Collective plan over a duplicate of an application-owned intracommunicator.
-// Calls complete MPI traffic and any CUDA writes before return. CPU and CUDA
-// plans borrow host input spans. Keep the plan alive through all collectives
-// and destroy it on every rank before MPI_Finalize. Use one caller at a time.
+// Collective CUDA+MPI plan over a duplicate of an application-owned
+// intracommunicator. Calls complete MPI traffic and any CUDA writes before
+// return. Keep the plan alive through all collectives and destroy it on every
+// rank before MPI_Finalize. Use one caller at a time.
 template <Coordinate T> class Plan {
 public:
-    Plan(MPI_Comm, Geometry<T>, const SearchOptions&, CpuExecution, Mode = Mode::spatial);
-#ifdef TONARI_MPI_WITH_CUDA
-    Plan(MPI_Comm, Geometry<T>, const SearchOptions&, CudaExecution, Mode = Mode::spatial);
-#endif
+    Plan(MPI_Comm, Geometry<T>, const SearchOptions&, CudaExecution = {}, Mode = Mode::spatial);
     ~Plan();
     Plan(Plan&&) noexcept;
     Plan& operator=(Plan&&) = delete;
@@ -105,9 +98,9 @@ private:
     std::shared_ptr<Impl> impl_;
 };
 
-template <Coordinate T, class Execution>
+template <Coordinate T>
 Plan<T> make_plan(MPI_Comm comm, Geometry<T> geometry, const SearchOptions& options,
-                  Execution execution, Mode mode = Mode::spatial) {
+                  CudaExecution execution = {}, Mode mode = Mode::spatial) {
     return Plan<T>(comm, geometry, options, execution, mode);
 }
 
@@ -118,16 +111,10 @@ template <Coordinate T> struct BatchResult {
 
 // Only root supplies a valid batch and one nonnegative unique ID per
 // structure. Entire structures are assigned round-robin. Edges retain their
-// supplied structure IDs and original concatenated atom indices. All input
-// buffers live on the host, including when execution is CUDA.
+// supplied structure IDs and original concatenated atom indices.
 template <Coordinate T>
 BatchResult<T> distribute_batch(MPI_Comm, int root, BatchView<T>, std::span<const std::int64_t> ids,
-                                const SearchOptions&, CpuExecution = {});
-#ifdef TONARI_MPI_WITH_CUDA
-template <Coordinate T>
-BatchResult<T> distribute_batch(MPI_Comm, int root, BatchView<T>, std::span<const std::int64_t> ids,
-                                const SearchOptions&, CudaExecution);
-#endif
+                                const SearchOptions&, CudaExecution = {});
 
 // Root gets all edges in lexicographic order. Every other rank returns an
 // empty result. max_bytes caps the root's receive and returned edge storage.

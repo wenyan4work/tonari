@@ -133,6 +133,117 @@ template <Coordinate T> void test(cudaStream_t stream, Algorithm algorithm) {
     check(cudaFree(device_positions), "free test device input");
 }
 
+template <Coordinate T> void test_device_resident(cudaStream_t stream) {
+    const std::array<T, 12> host_pos{0, 0, 0, T{0.4}, 0, 0, T{0.9}, 0, 0, T{2.5}, 0, 0};
+    const std::array<int64_t, 2> offsets{0, 4};
+    const std::array<T, 9> skew_cell{3, 0, 0, T{0.5}, 3, 0, 0, 0, 3};
+    const std::array<uint8_t, 3> pbc3{1, 1, 1};
+
+    auto dev_pos = to_device<T>(host_pos, 0, stream);
+    check(dev_pos.size() == host_pos.size() && dev_pos.device() == 0, "to_device size mismatch");
+    const auto roundtrip = to_host(dev_pos);
+    check(roundtrip.size() == host_pos.size(), "to_host size mismatch");
+    for (size_t i = 0; i < host_pos.size(); ++i) {
+        check(roundtrip[i] == host_pos[i], "to_device/to_host roundtrip mismatch");
+    }
+
+    // Passing host positions to neighbor_list_device must raise InputError.
+    bool rejected_host = false;
+    try {
+        const BatchView<T> host_batch{host_pos, offsets, skew_cell, pbc3};
+        SearchOptions opt;
+        opt.cutoff = 1.0;
+        static_cast<void>(neighbor_list_device(host_batch, opt, CudaExecution{0, stream}));
+    } catch (const InputError&) {
+        rejected_host = true;
+    }
+    check(rejected_host, "neighbor_list_device accepted host positions");
+
+    for (const bool half : {false, true}) {
+        SearchOptions opt;
+        opt.cutoff = 1.0;
+        opt.half_list = half;
+        opt.include_self = half;
+        opt.vectors = true;
+        opt.distances = true;
+        opt.ordering = Ordering::lexicographic;
+
+        const BatchView<T> host_batch{host_pos, offsets, skew_cell, pbc3};
+        const auto host_ref = neighbor_list(host_batch, opt, CudaExecution{0, stream});
+
+        const BatchView<T> dev_batch{std::span<const T>(dev_pos.data(), dev_pos.size()), offsets,
+                                     skew_cell, pbc3};
+        const auto dev_res =
+            neighbor_list_device(dev_batch, opt, CudaExecution{0, stream, PositionMemory::device});
+        check(dev_res.edge_count == host_ref.edges.size(), "device-resident edge count mismatch");
+        check(dev_res.diagnostics.gpu_search_ns > 0, "device-resident gpu_search_ns not recorded");
+
+        const auto h_struct = to_host(dev_res.structure);
+        const auto h_src = to_host(dev_res.source);
+        const auto h_dst = to_host(dev_res.target);
+        const auto h_sh = to_host(dev_res.shifts);
+        const auto h_vec = to_host(dev_res.vectors);
+        const auto h_dist = to_host(dev_res.distances);
+        for (size_t i = 0; i < host_ref.edges.size(); ++i) {
+            const auto& e = host_ref.edges[i];
+            check(h_struct[i] == e.structure && h_src[i] == e.source && h_dst[i] == e.target &&
+                      h_sh[3 * i] == e.shift[0] && h_sh[3 * i + 1] == e.shift[1] &&
+                      h_sh[3 * i + 2] == e.shift[2],
+                  "device-resident edge key mismatch");
+            for (int c = 0; c < 3; ++c) {
+                check(std::abs(h_vec[3 * i + c] - host_ref.vectors[i][c]) <=
+                          T{16} * std::numeric_limits<T>::epsilon(),
+                      "device-resident vector mismatch");
+            }
+            check(std::abs(h_dist[i] - host_ref.distances[i]) <=
+                      T{16} * std::numeric_limits<T>::epsilon(),
+                  "device-resident distance mismatch");
+        }
+    }
+
+    // Multi-structure batch sorting completely on GPU.
+    const std::array<int64_t, 3> b_off{0, 2, 4};
+    const std::array<T, 18> b_cells{};
+    const std::array<uint8_t, 6> b_pbc{};
+    SearchOptions b_opt;
+    b_opt.cutoff = 0.6;
+    b_opt.vectors = true;
+    b_opt.ordering = Ordering::lexicographic;
+    const auto b_ref = neighbor_list(BatchView<T>{host_pos, b_off, b_cells, b_pbc}, b_opt,
+                                     CudaExecution{0, stream});
+    const auto b_dev = neighbor_list_device(
+        BatchView<T>{std::span<const T>(dev_pos.data(), dev_pos.size()), b_off, b_cells, b_pbc},
+        b_opt, CudaExecution{0, stream, PositionMemory::device});
+    check(b_dev.edge_count == b_ref.edges.size(), "device-resident batch edge count mismatch");
+    const auto bh_struct = to_host(b_dev.structure);
+    const auto bh_src = to_host(b_dev.source);
+    const auto bh_dst = to_host(b_dev.target);
+    for (size_t i = 0; i < b_ref.edges.size(); ++i) {
+        check(bh_struct[i] == b_ref.edges[i].structure && bh_src[i] == b_ref.edges[i].source &&
+                  bh_dst[i] == b_ref.edges[i].target,
+              "device-resident batch key mismatch");
+    }
+
+    // Unsupported host fallback (extreme exponent) must throw SearchError, never copy over PCIe.
+    const std::array<T, 6> extreme_host{0, 0, 0, std::numeric_limits<T>::max(), 0, 0};
+    auto extreme_dev = to_device<T>(extreme_host, 0, stream);
+    const std::array<int64_t, 2> e_off{0, 2};
+    const std::array<T, 9> zero_cell{};
+    const std::array<uint8_t, 3> zero_pbc{};
+    SearchOptions e_opt;
+    e_opt.cutoff = static_cast<double>(std::numeric_limits<T>::max());
+    bool rejected_fallback = false;
+    try {
+        static_cast<void>(neighbor_list_device(
+            BatchView<T>{std::span<const T>(extreme_dev.data(), extreme_dev.size()), e_off,
+                         zero_cell, zero_pbc},
+            e_opt, CudaExecution{0, stream, PositionMemory::device}));
+    } catch (const SearchError&) {
+        rejected_fallback = true;
+    }
+    check(rejected_fallback, "neighbor_list_device silently fell back to host staging");
+}
+
 void test_tiling(cudaStream_t stream) {
     constexpr size_t count = (1 << 18) + 3;
     const std::array<double, 3> source{};
@@ -170,6 +281,8 @@ int main() {
             test<float>(stream, algorithm);
             test<double>(stream, algorithm);
         }
+        test_device_resident<float>(stream);
+        test_device_resident<double>(stream);
         test_tiling(stream);
         check(cudaStreamDestroy(stream), "destroy caller stream");
     } catch (const std::exception& error) {

@@ -5,7 +5,6 @@
 #include "exact.cuh"
 #include "geometry.hpp"
 #include "pair_policy.hpp"
-#include "parallel.hpp"
 #include "pinned_pool.hpp"
 #include "tensor_core.cuh"
 #include "validation.hpp"
@@ -1839,6 +1838,8 @@ template <Coordinate T> void order_soa_result(SoaNeighborList<T>& result, Orderi
 
 } // namespace
 
+std::atomic<bool> g_cuda_shutting_down{false};
+
 void release_host_slab(void* ptr, std::size_t bytes, bool pinned) noexcept {
     PinnedHostPool::instance().release(PinnedHostPool::Slab{ptr, bytes, pinned});
 }
@@ -1849,9 +1850,112 @@ void clear_pinned_host_pool() noexcept {
 }
 
 void shutdown_pinned_host_pool() noexcept {
+    g_cuda_shutting_down.store(true, std::memory_order_relaxed);
     PinnedHostPool::instance().mark_shutdown();
     trim_default_device_pool();
 }
+
+void* allocate_device_bytes(std::size_t bytes, int device, cudaStream_t stream, bool& async_pool) {
+    if (bytes == 0) {
+        async_pool = false;
+        return nullptr;
+    }
+    const DeviceScope scope(device);
+    int stream_device = -1;
+    check(cudaStreamGetDevice(stream, &stream_device), "inspect CUDA allocation stream");
+    require_input(stream_device == device, "CUDA stream must belong to the execution device");
+    void* ptr = nullptr;
+    async_pool = device_supports_async_pool(device);
+    if (async_pool) {
+        check(cudaMallocAsync(&ptr, bytes, stream), "allocate CUDA device array");
+    } else {
+        check(cudaMalloc(&ptr, bytes), "allocate CUDA device array");
+    }
+    return ptr;
+}
+
+void free_device_bytes(void* ptr, int device, cudaStream_t stream, bool async_pool) noexcept {
+    if (ptr == nullptr || g_cuda_shutting_down.load(std::memory_order_relaxed)) {
+        return;
+    }
+    int previous = -1;
+    const bool have_prev = cudaGetDevice(&previous) == cudaSuccess;
+    if (!have_prev) {
+        cudaGetLastError();
+        return;
+    }
+    if (previous != device && cudaSetDevice(device) != cudaSuccess) {
+        cudaGetLastError();
+        return;
+    }
+    if (async_pool) {
+        cudaFreeAsync(ptr, stream);
+    } else {
+        cudaFree(ptr);
+    }
+    if (previous != device) {
+        cudaSetDevice(previous);
+    }
+    cudaGetLastError();
+}
+
+void copy_host_to_device_bytes(void* dst, const void* src, std::size_t bytes, int device,
+                               cudaStream_t stream) {
+    if (bytes == 0) {
+        return;
+    }
+    const DeviceScope scope(device);
+    int stream_device = -1;
+    check(cudaStreamGetDevice(stream, &stream_device), "inspect CUDA H2D stream");
+    require_input(stream_device == device, "CUDA stream must belong to the execution device");
+    cudaPointerAttributes attr{};
+    check(cudaPointerGetAttributes(&attr, src), "inspect host source pointer for H2D copy");
+    require_input(attr.type == cudaMemoryTypeHost || attr.type == cudaMemoryTypeUnregistered,
+                  "to_device source must reside in host memory");
+    const StreamOnError guard(stream);
+    check(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, stream),
+          "copy host array to CUDA device");
+    finish(stream);
+}
+
+void copy_device_to_host_bytes(void* dst, const void* src, std::size_t bytes, int device,
+                               cudaStream_t stream) {
+    if (bytes == 0) {
+        return;
+    }
+    const DeviceScope scope(device);
+    int stream_device = -1;
+    check(cudaStreamGetDevice(stream, &stream_device), "inspect CUDA D2H stream");
+    require_input(stream_device == device, "CUDA stream must belong to the execution device");
+    gpu_native::LocalCopyTeam team(bytes >= 32ULL * 1024ULL * 1024ULL ? 4 : 1);
+    const StreamOnError guard(stream);
+    gpu_native::download_fast_bytes(dst, false, src, bytes, stream, &team);
+    finish(stream);
+}
+
+template <class U> HostBuffer<U> copy_device_array_to_host_buffer(const DeviceArray<U>& src) {
+    HostBuffer<U> out;
+    if (src.empty()) {
+        return out;
+    }
+    const DeviceScope scope(src.device());
+    gpu_native::ensure_host_buffer_capacity(out, src.size());
+    const bool large_pageable = !out.is_pinned() && src.size_bytes() >= 16ULL * 1024ULL * 1024ULL;
+    gpu_native::LocalCopyTeam team(large_pageable ? 4 : 1);
+    const StreamOnError guard(src.stream());
+    gpu_native::download_fast_bytes(out.data(), out.is_pinned(), src.data(), src.size_bytes(),
+                                    src.stream(), &team);
+    out.set_size(src.size());
+    finish(src.stream());
+    return out;
+}
+
+template HostBuffer<float> copy_device_array_to_host_buffer(const DeviceArray<float>&);
+template HostBuffer<double> copy_device_array_to_host_buffer(const DeviceArray<double>&);
+template HostBuffer<std::int64_t>
+copy_device_array_to_host_buffer(const DeviceArray<std::int64_t>&);
+template HostBuffer<std::int32_t>
+copy_device_array_to_host_buffer(const DeviceArray<std::int32_t>&);
 
 template <Coordinate T>
 SoaNeighborList<T> neighbor_list_soa(BatchView<T> input, const SearchOptions& options,
@@ -2009,8 +2113,64 @@ NeighborList<T> search_explicit_images(ExplicitImages<T> input, const SearchOpti
     }
 }
 
+template <Coordinate T>
+DeviceNeighborList<T> neighbor_list_device(BatchView<T> input, const SearchOptions& options,
+                                           CudaExecution execution) {
+    try {
+        const FloatingEnvironment environment;
+        validate_options(options);
+        execution.positions = PositionMemory::device;
+        const DeviceScope device(execution.device);
+        validate_execution(execution);
+        require_host(input.offsets);
+        require_host(input.cells);
+        require_host(input.pbc);
+        const size_t count = validate_batch_view(input);
+        validate_positions_pointer(input.positions, execution);
+
+        DeviceNeighborList<T> result;
+        result.device = execution.device;
+        result.stream = execution.stream;
+        bool all_gpu_sorted = count == 1U;
+
+        for (size_t batch = 0; batch < count; ++batch) {
+            const size_t first = input.offsets[batch], last = input.offsets[batch + 1];
+            std::array<double, 9> cell{};
+            std::copy_n(input.cells.data() + 9 * batch, 9, cell.begin());
+            const auto raw_coords = input.positions.subspan(3 * first, 3 * (last - first));
+            gpu_native::DeviceSink<T> sink{result, static_cast<int64_t>(batch), execution.device,
+                                           execution.stream};
+            bool gpu_sorted = false;
+            if (!gpu_native::try_run_gpu_native<T>(
+                    raw_coords, cell, input.pbc.data() + 3 * batch, static_cast<int64_t>(first),
+                    options.budget.images - static_cast<int64_t>(result.diagnostics.images),
+                    options, execution, count == 1U, sink, gpu_sorted)) {
+                throw SearchError(
+                    "GPU-resident search does not support host fallback for this input");
+            }
+            all_gpu_sorted = all_gpu_sorted && gpu_sorted;
+        }
+        if (!all_gpu_sorted && options.ordering != Ordering::unspecified && result.edge_count > 1) {
+            GpuStep3Timer sort_timer;
+            sort_timer.begin(execution.stream);
+            gpu_native::sort_device_neighbor_list<T>(result, options.ordering, execution.device,
+                                                     execution.stream);
+            sort_timer.end_before_d2h(execution.stream);
+            finish(execution.stream);
+            sort_timer.commit(result.diagnostics.gpu_search_ns);
+        }
+        return result;
+    } catch (const std::bad_alloc&) {
+        throw SearchError("resource limit exceeded: CUDA host metadata allocation");
+    }
+}
+
 template NeighborList<float> neighbor_list(BatchView<float>, const SearchOptions&, CudaExecution);
 template NeighborList<double> neighbor_list(BatchView<double>, const SearchOptions&, CudaExecution);
+template DeviceNeighborList<float> neighbor_list_device(BatchView<float>, const SearchOptions&,
+                                                        CudaExecution);
+template DeviceNeighborList<double> neighbor_list_device(BatchView<double>, const SearchOptions&,
+                                                         CudaExecution);
 template NeighborList<float> search_explicit_images(ExplicitImages<float>, const SearchOptions&,
                                                     CudaExecution);
 template NeighborList<double> search_explicit_images(ExplicitImages<double>, const SearchOptions&,

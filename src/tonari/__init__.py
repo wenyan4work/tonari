@@ -1,26 +1,27 @@
-"""CPU and CUDA neighbor search for Cartesian coordinates."""
+"""Pure-CUDA exact neighbor search for Cartesian coordinates."""
 
 from __future__ import annotations
 
 import numbers
 import operator
 from dataclasses import dataclass
-from typing import Literal
+from typing import Any, Literal
 
 import numpy as np
 from numpy.typing import ArrayLike, NDArray
 
 from . import _native
-from ._native import Diagnostics, InputError, SearchBudget, SearchError, cuda_enabled
+from ._native import DeviceArray, Diagnostics, InputError, SearchBudget, SearchError
 
 __all__ = [
+    "DeviceArray",
     "Diagnostics",
     "InputError",
     "NeighborList",
     "SearchBudget",
     "SearchError",
-    "cuda_enabled",
     "neighbor_list",
+    "to_device",
 ]
 
 _ALGORITHMS = _native.Algorithm.__members__
@@ -30,18 +31,41 @@ _DEFAULT_BUDGET = SearchBudget()
 
 @dataclass(frozen=True, slots=True)
 class NeighborList:
-    """Aligned per-edge arrays in original structure, atom, and image identities."""
+    """Aligned per-edge arrays in original structure, atom, and image identities.
 
-    structure: NDArray[np.int64]
-    source: NDArray[np.int64]
-    target: NDArray[np.int64]
-    shifts: NDArray[np.int32]
-    vectors: NDArray[np.float32] | NDArray[np.float64] | None
-    distances: NDArray[np.float32] | NDArray[np.float64] | None
+    In non-resident (host I/O) mode, fields are NumPy arrays. In GPU-resident
+    mode, fields are CUDA ``DeviceArray`` objects on the execution device; call
+    ``to_host()`` to transfer them to host NumPy arrays.
+    """
+
+    structure: NDArray[np.int64] | Any
+    source: NDArray[np.int64] | Any
+    target: NDArray[np.int64] | Any
+    shifts: NDArray[np.int32] | Any
+    vectors: NDArray[np.float32] | NDArray[np.float64] | Any | None
+    distances: NDArray[np.float32] | NDArray[np.float64] | Any | None
     diagnostics: Diagnostics
 
     def __len__(self) -> int:
         return len(self.source)
+
+    @property
+    def is_device(self) -> bool:
+        return isinstance(self.source, DeviceArray)
+
+    def to_host(self) -> NeighborList:
+        """Return a host-resident NeighborList (copies from GPU if device-resident)."""
+        if not self.is_device:
+            return self
+        return NeighborList(
+            structure=self.structure.to_numpy(),
+            source=self.source.to_numpy(),
+            target=self.target.to_numpy(),
+            shifts=self.shifts.to_numpy(),
+            vectors=None if self.vectors is None else self.vectors.to_numpy(),
+            distances=None if self.distances is None else self.distances.to_numpy(),
+            diagnostics=self.diagnostics,
+        )
 
 
 def _host_array(array: np.ndarray, dtype: np.dtype | type) -> np.ndarray:
@@ -57,16 +81,55 @@ def _require_exact_integral(array: np.ndarray, target: np.dtype, name: str) -> N
         raise InputError(f"integral {name} values exceed exact {target} precision")
 
 
+def to_device(array: ArrayLike, *, device: int = 0) -> DeviceArray:
+    """Copy a host array (float32, float64, int64, or int32) onto a CUDA device."""
+    cuda_device = operator.index(device)
+    if cuda_device < 0 or cuda_device > np.iinfo(np.intc).max:
+        raise InputError("device must be a nonnegative CUDA device index")
+    host = np.asarray(array)
+    if host.dtype.type not in (np.float32, np.float64, np.int64, np.int32):
+        raise InputError("to_device supports float32, float64, int64, or int32 arrays")
+    native_dtype = np.dtype(host.dtype.type)
+    return _native.to_device(_host_array(host, native_dtype), cuda_device)
+
+
+def _parse_cuda_positions(positions: Any) -> tuple[int, int, np.dtype, int]:
+    """Validate a CUDA device position array via __cuda_array_interface__."""
+    iface = positions.__cuda_array_interface__
+    shape = tuple(int(dim) for dim in iface["shape"])
+    if len(shape) != 2 or shape[1] != 3:
+        raise InputError("positions must have shape (N, 3)")
+    raw_dtype = np.dtype(iface["typestr"])
+    if raw_dtype.type not in (np.float32, np.float64):
+        raise InputError("GPU-resident positions must have dtype float32 or float64")
+    if raw_dtype.byteorder not in ("=", "|", "<"):
+        raise InputError("GPU-resident positions must use native little-endian layout")
+    dtype = np.dtype(raw_dtype.type)
+    strides = iface.get("strides")
+    if strides is not None and shape[0] > 0:
+        item = dtype.itemsize
+        expected = (3 * item, item)
+        if tuple(int(s) for s in strides) != expected and not (
+            shape[0] == 1 and int(strides[1]) == item
+        ):
+            raise InputError("GPU-resident positions must be C-contiguous")
+    data = iface["data"]
+    ptr = int(data[0])
+    if shape[0] > 0 and ptr == 0:
+        raise InputError("GPU-resident positions have a null device pointer")
+    stream = iface.get("stream")
+    stream_ptr = 0 if stream is None or stream in (1, 2) else int(stream)
+    return ptr, shape[0], dtype, stream_ptr
+
+
 def neighbor_list(
-    positions: ArrayLike,
+    positions: ArrayLike | Any,
     cutoff: float,
     *,
     cell: ArrayLike | None = None,
     pbc: ArrayLike | None = None,
     batch_ptr: ArrayLike | None = None,
-    backend: Literal["cpu", "cuda"] = "cpu",
     device: int | None = None,
-    threads: int | None = None,
     algorithm: Literal[
         "auto", "brute_force", "cell_list", "experimental_tensor_core"
     ] = "auto",
@@ -77,22 +140,25 @@ def neighbor_list(
     distances: bool = False,
     budget: SearchBudget = _DEFAULT_BUDGET,
 ) -> NeighborList:
-    """Find every atom image strictly inside the binary64 cutoff.
+    """Find every atom image strictly inside the binary64 cutoff on CUDA.
 
     Supply an (N, 3) array of Cartesian positions. Float32 selects FP32 mode
     (FP32 inputs and FP32-accurate neighbor results) and float64 selects FP64
     mode (FP64 inputs and FP64-accurate neighbor results); internal arithmetic
     may use arbitrary precision or emulation while preserving exact ``<``
-    membership on the represented inputs. Integral positions promote to
+    membership on the represented inputs. Integral host positions promote to
     float64 when exactly representable. For one structure, cell and pbc have
     shapes (3, 3) and (3,). For a batch, pass B+1 atom offsets and metadata
     with a leading dimension B. Floating cell arrays must match the positions
     dtype; integral cells must be exactly representable in that dtype.
     Periodicity defaults to off.
 
-    Both backends take host inputs and return owned NumPy arrays. The CUDA
-    backend uses the default stream on the selected device, zero by default.
-    Keep inputs stable until the call returns. CPU uses one thread by default.
+    Memory residency modes (all search computation runs strictly on GPU):
+    - Non-resident (host I/O) mode: host ``positions`` return host NumPy arrays.
+    - GPU-resident mode: pass a ``DeviceArray`` (from ``to_device``) or any
+      object implementing ``__cuda_array_interface__``; inputs and returned
+      neighbor arrays stay in CUDA device memory with no H2D coordinate or D2H
+      result transfers.
 
     Shifts translate target atoms in the original basis. A half list keeps
     the lexicographically smaller directed key. Include_self controls only
@@ -103,20 +169,30 @@ def neighbor_list(
         raise InputError("cutoff must be a real scalar")
     cutoff_value = float(cutoff)
 
-    points = np.asarray(positions)
-    if points.ndim != 2 or points.shape[1] != 3:
-        raise InputError("positions must have shape (N, 3)")
-    if points.dtype.kind in "iu":
-        dtype = np.dtype(np.float64)
-        _require_exact_integral(points, dtype, "positions")
-    elif points.dtype.type in (np.float32, np.float64):
-        dtype = np.dtype(points.dtype.type)
+    is_cuda_input = isinstance(positions, DeviceArray) or hasattr(
+        positions, "__cuda_array_interface__"
+    )
+    if is_cuda_input:
+        pos_ptr, num_points, dtype, stream_ptr = _parse_cuda_positions(positions)
+        points = None
     else:
-        raise InputError("positions must be float32, float64, or integral")
+        points = np.asarray(positions)
+        if points.ndim != 2 or points.shape[1] != 3:
+            raise InputError("positions must have shape (N, 3)")
+        if points.dtype.kind in "iu":
+            dtype = np.dtype(np.float64)
+            _require_exact_integral(points, dtype, "positions")
+        elif points.dtype.type in (np.float32, np.float64):
+            dtype = np.dtype(points.dtype.type)
+        else:
+            raise InputError("positions must be float32, float64, or integral")
+        pos_ptr = 0
+        num_points = len(points)
+        stream_ptr = 0
 
     metadata_shape: tuple[int, ...] = ()
     if batch_ptr is None:
-        offsets = np.array([0, len(points)], dtype=np.int64)
+        offsets = np.array([0, num_points], dtype=np.int64)
     else:
         offsets = np.asarray(batch_ptr)
         if offsets.ndim != 1 or not offsets.size or offsets.dtype.kind not in "iu":
@@ -149,20 +225,20 @@ def neighbor_list(
         else:
             _require_exact_integral(cells, dtype, "cell")
 
-    if backend == "cpu":
-        if device is not None:
-            raise InputError("device is only supported by the CUDA backend")
-        cpu_threads = 1 if threads is None else operator.index(threads)
-        cuda_device = -1
-    elif backend == "cuda":
-        if threads is not None:
-            raise InputError("threads is only supported by the CPU backend")
-        cpu_threads = 1
-        cuda_device = 0 if device is None else operator.index(device)
-        if cuda_device < 0 or cuda_device > np.iinfo(np.intc).max:
-            raise InputError("device must be a nonnegative CUDA device index")
+    if isinstance(positions, DeviceArray):
+        if device is None:
+            cuda_device = positions.device
+        else:
+            cuda_device = operator.index(device)
+            if cuda_device != positions.device:
+                raise InputError(
+                    f"positions reside on CUDA device {positions.device}, "
+                    f"not requested device {cuda_device}"
+                )
     else:
-        raise InputError("backend must be 'cpu' or 'cuda'")
+        cuda_device = 0 if device is None else operator.index(device)
+    if cuda_device < 0 or cuda_device > np.iinfo(np.intc).max:
+        raise InputError("device must be a nonnegative CUDA device index")
 
     if algorithm not in _ALGORITHMS:
         raise InputError(
@@ -171,6 +247,30 @@ def neighbor_list(
         )
     if ordering not in _ORDERINGS:
         raise InputError("ordering must be 'unspecified', 'source', or 'lexicographic'")
+
+    if is_cuda_input:
+        return NeighborList(
+            *_native.search_device(
+                pos_ptr,
+                num_points,
+                _host_array(offsets, np.int64),
+                _host_array(cells, dtype),
+                flags,
+                cutoff_value,
+                _ALGORITHMS[algorithm],
+                half_list,
+                include_self,
+                vectors,
+                distances,
+                _ORDERINGS[ordering],
+                budget,
+                cuda_device,
+                stream_ptr,
+            )
+        )
+
+    if points is None:
+        raise InputError("positions must be provided")
     return NeighborList(
         *_native.search(
             _host_array(points, dtype),
@@ -185,7 +285,6 @@ def neighbor_list(
             distances,
             _ORDERINGS[ordering],
             budget,
-            cpu_threads,
             cuda_device,
         )
     )

@@ -9,6 +9,7 @@ import pytest
 
 from benchmarks import compare
 from tests.support.clouds import save_case
+from tonari import to_device
 
 
 @pytest.fixture
@@ -22,7 +23,7 @@ def skew_case(tmp_path):
 
 
 def _report(capsys, *args):
-    status = compare.main([*args, "--threads", "1", "--warmup", "0", "--repeats", "2"])
+    status = compare.main([*args, "--warmup", "0", "--repeats", "2"])
     return status, json.loads(capsys.readouterr().out)
 
 
@@ -42,6 +43,7 @@ def test_compare_replays_skew_periodic_fp32_with_both_references(skew_case, caps
     assert report["versions"]["pymatgen-core"]
     assert report["execution"]["half_list"] and report["execution"]["include_self"]
     assert report["execution"]["vectors"]
+    assert report["execution"]["residency"] == "device"
     (row,) = report["rows"]
     assert row["case"]["dtype"] == "float32"
     assert row["case"]["pbc"] == [True, True, False]
@@ -55,6 +57,7 @@ def test_compare_replays_skew_periodic_fp32_with_both_references(skew_case, caps
         assert method["iqr_seconds"] >= 0
         assert method["atoms_per_second"] > 0
         assert method["edges_per_second"] > 0
+    assert row["methods"]["tonari"]["step3_median_seconds"] > 0
     for checks in row["comparisons"].values():
         assert len(checks) == 2
         assert all(check["passed"] and check["actual_edges"] > 0 for check in checks)
@@ -74,9 +77,9 @@ def test_compare_checks_full_keys_in_every_repetition(
         if len(positions) == 3:
             calls += 1
             if calls == 1:
-                values = getattr(result, field).copy()
+                values = getattr(result, field).to_numpy().copy()
                 values.flat[0] = 99
-                return replace(result, **{field: values})
+                return replace(result, **{field: to_device(values, device=0)})
         return result
 
     monkeypatch.setattr(compare, "neighbor_list", wrong_first_key)
@@ -193,12 +196,14 @@ def test_cloud_generation_is_deterministic_and_scales_at_fixed_density():
         )
 
 
-def test_single_cloud_uses_both_default_cpu_thread_counts(capsys):
+def test_single_cloud_uses_cuda_resident_mode(capsys):
     status = compare.main(["--points", "8", "--warmup", "0", "--repeats", "1"])
     assert status == 0
     report = json.loads(capsys.readouterr().out)
-    assert [row["tonari_settings"]["threads"] for row in report["rows"]] == [1, 4]
-    assert all(row["case"]["points"] == 8 for row in report["rows"])
+    assert report["execution"]["residency"] == "device"
+    assert len(report["rows"]) == 1
+    assert report["rows"][0]["case"]["points"] == 8
+    assert report["rows"][0]["tonari_settings"]["device"] == 0
 
 
 def test_measurement_order_rotates_after_warmup(skew_case, monkeypatch, capsys):
@@ -219,8 +224,6 @@ def test_measurement_order_rotates_after_warmup(skew_case, monkeypatch, capsys):
             str(skew_case),
             "--reference",
             "both",
-            "--threads",
-            "1",
             "--repeats",
             "3",
         ]
@@ -250,9 +253,7 @@ def test_measurement_order_rotates_after_warmup(skew_case, monkeypatch, capsys):
         ["--points", "0"],
         ["--sizes", "0"],
         ["--reference", "both"],
-        ["--backend", "cuda", "--threads", "2"],
-        ["--algorithm", "experimental_tensor_core"],
-        ["--device", "0"],
+        ["--device", "-1"],
         ["--repeats", "0"],
         ["--input", "cloud.npz", "--cutoff", "1"],
         ["--input", "cloud.npz", "--seed", "42"],
@@ -274,8 +275,6 @@ def test_compare_default_sizes_and_oom_skip(capsys):
         [
             "--sizes",
             "65536",
-            "--threads",
-            "1",
             "--warmup",
             "0",
             "--repeats",

@@ -4,18 +4,15 @@ import numpy as np
 import pytest
 
 from tests.support.frozen_fixtures import read_archive
-from tonari import InputError, SearchBudget, SearchError, cuda_enabled, neighbor_list
+from tonari import (
+    DeviceArray,
+    InputError,
+    SearchBudget,
+    SearchError,
+    neighbor_list,
+    to_device,
+)
 
-BACKENDS = [
-    "cpu",
-    pytest.param(
-        "cuda",
-        marks=[
-            pytest.mark.cuda,
-            pytest.mark.skipif(not cuda_enabled, reason="built without CUDA"),
-        ],
-    ),
-]
 FROZEN = [
     case
     for case in read_archive()
@@ -23,16 +20,14 @@ FROZEN = [
 ]
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("algorithm", ["brute_force", "cell_list"])
 @pytest.mark.parametrize("case", FROZEN, ids=lambda case: case.id)
-def test_frozen_atom_image_keys(case, backend, algorithm):
+def test_frozen_atom_image_keys(case, algorithm):
     result = neighbor_list(
         case.positions,
         case.cutoff,
         cell=case.cell,
         pbc=case.pbc,
-        backend=backend,
         algorithm=algorithm,
         ordering="lexicographic",
     )
@@ -55,12 +50,15 @@ def test_frozen_atom_image_keys(case, backend, algorithm):
     assert result.diagnostics.candidates >= len(result)
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-def test_batch_empty_structure_and_output_geometry(backend, dtype):
+@pytest.mark.parametrize("resident", [False, True])
+def test_batch_empty_structure_and_output_geometry(dtype, resident):
     backing = np.array([0, 0.25, 5, 5.5], dtype=dtype)
     positions = np.zeros((4, 6), dtype=dtype)
     positions[:, 0] = backing
+    pos_input = (
+        to_device(positions[:, ::2], device=0) if resident else positions[:, ::2]
+    )
     cells = np.stack(
         [
             np.eye(3, dtype=dtype),
@@ -68,18 +66,19 @@ def test_batch_empty_structure_and_output_geometry(backend, dtype):
             np.eye(3, dtype=dtype),
         ]
     )
-    result = neighbor_list(
-        positions[:, ::2],
+    raw = neighbor_list(
+        pos_input,
         0.75,
         cell=cells,
         pbc=[[0, 0, 0], [1, 1, 1], [0, 0, 0]],
         batch_ptr=[0, 2, 2, 4],
-        backend=backend,
         half_list=True,
         vectors=True,
         distances=True,
         ordering="lexicographic",
     )
+    assert raw.is_device == resident
+    result = raw.to_host()
     np.testing.assert_array_equal(result.structure, [0, 2])
     np.testing.assert_array_equal(result.source, [0, 2])
     np.testing.assert_array_equal(result.target, [1, 3])
@@ -98,10 +97,13 @@ def test_inputs_are_normalized_for_native_alignment_and_byte_order(dtype):
     assert result.distances.dtype == np.dtype(dtype).newbyteorder("=")
 
 
-def test_empty_batch_and_requested_empty_outputs():
-    result = neighbor_list(
-        np.empty((0, 3)), 1.0, batch_ptr=[0], vectors=True, distances=True
-    )
+@pytest.mark.parametrize("resident", [False, True])
+def test_empty_batch_and_requested_empty_outputs(resident):
+    empty_pos = np.empty((0, 3), dtype=np.float64)
+    pos_input = to_device(empty_pos, device=0) if resident else empty_pos
+    raw = neighbor_list(pos_input, 1.0, batch_ptr=[0], vectors=True, distances=True)
+    assert raw.is_device == resident
+    result = raw.to_host()
     assert len(result) == 0
     assert result.shifts.shape == result.vectors.shape == (0, 3)
     assert result.distances.shape == (0,)
@@ -115,9 +117,8 @@ def test_empty_batch_and_requested_empty_outputs():
         ({"pbc": [True, False, False]}, "requires a cell"),
         ({"pbc": [256, 0, 0]}, "zero or one"),
         ({"algorithm": "bogus"}, "algorithm"),
-        ({"algorithm": "experimental_tensor_core"}, "CUDA backend"),
-        ({"device": 0}, "device"),
-        ({"threads": 0}, "positive"),
+        ({"ordering": "bogus"}, "ordering"),
+        ({"device": -1}, "nonnegative CUDA device"),
     ],
 )
 def test_invalid_arguments(kwargs, message):
@@ -153,14 +154,17 @@ def test_precision_mismatch_is_rejected():
     assert len(result) == 2
 
 
+def test_device_array_validation():
+    d_pos = to_device(np.zeros((2, 3), dtype=np.float32), device=0)
+    assert isinstance(d_pos, DeviceArray)
+    with pytest.raises(InputError, match="not requested device"):
+        neighbor_list(d_pos, 1.0, device=1)
+    with pytest.raises(InputError, match="float32, float64, int64, or int32"):
+        to_device(np.zeros((2, 3), dtype=np.float16), device=0)
+
+
 def test_resource_error_and_retry():
     points = [[0, 0, 0], [0, 0, 0]]
     with pytest.raises(SearchError, match="output edges"):
         neighbor_list(points, 0.5, budget=SearchBudget(edges=1))
     assert len(neighbor_list(points, 0.5)) == 2
-
-
-@pytest.mark.skipif(cuda_enabled, reason="built with CUDA")
-def test_cpu_install_reports_missing_cuda_backend():
-    with pytest.raises(SearchError, match="no CUDA backend"):
-        neighbor_list([[0, 0, 0]], 1.0, backend="cuda")

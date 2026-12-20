@@ -1,4 +1,4 @@
-"""Full-corpus and live-reference verification of Tonari Python backends."""
+"""Full-corpus and live-reference verification of Tonari pure-CUDA neighbor search."""
 
 from __future__ import annotations
 
@@ -13,19 +13,9 @@ from tests.support.ckdtree_reference import ckdtree_reference
 from tests.support.clouds import compare_keys, generate_cloud
 from tests.support.frozen_fixtures import FrozenCase, read_archive
 from tests.support.pymatgen_reference import pymatgen_neighbor_list
-from tonari import NeighborList, cuda_enabled, neighbor_list
+from tonari import DeviceArray, NeighborList, neighbor_list, to_device
 
 CASES = read_archive()
-BACKENDS = [
-    "cpu",
-    pytest.param(
-        "cuda",
-        marks=[
-            pytest.mark.cuda,
-            pytest.mark.skipif(not cuda_enabled, reason="built without CUDA"),
-        ],
-    ),
-]
 
 
 def _rows(result: NeighborList) -> list[tuple[int, ...]]:
@@ -71,19 +61,17 @@ def _check_geometry(case: FrozenCase, result: NeighborList) -> None:
         assert abs(float(result.distances[row]) - expected_dist) <= dist_tol
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
-@pytest.mark.parametrize("algorithm", ["brute_force", "cell_list", "auto"])
+@pytest.mark.parametrize(
+    "algorithm", ["brute_force", "cell_list", "auto", "experimental_tensor_core"]
+)
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
-def test_backend_matches_all_frozen_cases(
-    case: FrozenCase, backend: str, algorithm: str
-) -> None:
+def test_cuda_matches_all_frozen_cases(case: FrozenCase, algorithm: str) -> None:
     request_geometry = case.id.startswith(("PIMG-005", "PIMG-006", "filter-"))
     result = neighbor_list(
         case.positions,
         case.cutoff,
         cell=case.cell,
         pbc=case.pbc,
-        backend=backend,
         algorithm=algorithm,
         ordering="lexicographic",
         vectors=request_geometry,
@@ -92,11 +80,12 @@ def test_backend_matches_all_frozen_cases(
     observed = _rows(result)
     assert len(observed) == len(set(observed)), f"duplicate keys in {case.id}"
     assert observed == [(0, *key) for key in case.keys]
+    if algorithm == "experimental_tensor_core":
+        assert result.diagnostics.tensor_core_sources == len(case.positions)
     if request_geometry:
         _check_geometry(case, result)
 
 
-@pytest.mark.parametrize("backend", BACKENDS)
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 @pytest.mark.parametrize(
     "pbc",
@@ -110,8 +99,7 @@ def test_backend_matches_all_frozen_cases(
 @pytest.mark.parametrize(
     ("half_list", "include_self"), list(product((False, True), repeat=2))
 )
-def test_backend_matches_pymatgen_and_ckdtree_on_skew_clouds(
-    backend: str,
+def test_cuda_host_and_resident_match_pymatgen_and_ckdtree_on_skew_clouds(
     dtype: type[np.float32 | np.float64],
     pbc: tuple[bool, bool, bool],
     half_list: bool,
@@ -134,18 +122,78 @@ def test_backend_matches_pymatgen_and_ckdtree_on_skew_clouds(
         dtype=dtype_name,
     )
     cutoff = 2.6
-    result = neighbor_list(
+
+    host_res = neighbor_list(
         positions,
         cutoff,
         cell=cell,
         pbc=flags,
-        backend=backend,
         algorithm="auto",
         half_list=half_list,
         include_self=include_self,
+        vectors=True,
+        distances=True,
         ordering="lexicographic",
     )
-    actual = np.column_stack((result.source, result.target, result.shifts))
+    assert not host_res.is_device
+
+    d_pos = to_device(positions, device=0)
+    assert isinstance(d_pos, DeviceArray)
+    assert d_pos.shape == positions.shape
+    assert d_pos.dtype == positions.dtype
+    assert d_pos.device == 0
+
+    d_res = neighbor_list(
+        d_pos,
+        cutoff,
+        cell=cell,
+        pbc=flags,
+        device=0,
+        algorithm="auto",
+        half_list=half_list,
+        include_self=include_self,
+        vectors=True,
+        distances=True,
+        ordering="lexicographic",
+    )
+    assert d_res.is_device
+    assert isinstance(d_res.source, DeviceArray)
+    assert isinstance(d_res.target, DeviceArray)
+    assert isinstance(d_res.shifts, DeviceArray)
+    assert isinstance(d_res.vectors, DeviceArray)
+    assert isinstance(d_res.distances, DeviceArray)
+    assert d_res.diagnostics.gpu_search_ns > 0
+
+    # Verify third-party __cuda_array_interface__ view interop.
+    class _ExternalCudaView:
+        def __init__(self, inner):
+            self.__cuda_array_interface__ = inner.__cuda_array_interface__
+
+    d_res_ext = neighbor_list(
+        _ExternalCudaView(d_pos),
+        cutoff,
+        cell=cell,
+        pbc=flags,
+        half_list=half_list,
+        include_self=include_self,
+        vectors=True,
+        ordering="lexicographic",
+    )
+    assert d_res_ext.is_device
+
+    res_from_dev = d_res.to_host()
+    res_from_ext = d_res_ext.to_host()
+    assert not res_from_dev.is_device
+    assert _rows(host_res) == _rows(res_from_dev) == _rows(res_from_ext)
+    tol = 1e-4 if dtype is np.float32 else 1e-11
+    np.testing.assert_allclose(
+        res_from_dev.vectors, host_res.vectors, atol=tol, rtol=tol
+    )
+    np.testing.assert_allclose(
+        res_from_dev.distances, host_res.distances, atol=tol, rtol=tol
+    )
+
+    actual = np.column_stack((host_res.source, host_res.target, host_res.shifts))
     ck_keys, _ = ckdtree_reference(
         positions, cell, flags, cutoff, half_list=half_list, include_self=include_self
     )
@@ -157,27 +205,36 @@ def test_backend_matches_pymatgen_and_ckdtree_on_skew_clouds(
     assert compare_keys(actual, pmg_keys)["passed"]
 
 
-@pytest.mark.cuda
-@pytest.mark.skipif(not cuda_enabled, reason="built without CUDA")
-@pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
-def test_cuda_experimental_tensor_core_matches_all_frozen_cases(
-    case: FrozenCase,
-) -> None:
-    request_geometry = case.id.startswith(("PIMG-005", "PIMG-006", "filter-"))
-    result = neighbor_list(
-        case.positions,
-        case.cutoff,
-        cell=case.cell,
-        pbc=case.pbc,
-        backend="cuda",
-        algorithm="experimental_tensor_core",
-        ordering="lexicographic",
-        vectors=request_geometry,
-        distances=request_geometry,
+@pytest.mark.parametrize("algorithm", ["brute_force", "experimental_tensor_core"])
+@pytest.mark.parametrize("half_list", [False, True])
+def test_cuda_gpu_resident_quadratic_0p(algorithm: str, half_list: bool) -> None:
+    cell = np.eye(3, dtype=np.float32) * 4.0
+    flags = np.array([False, False, False], dtype=bool)
+    positions = generate_cloud(
+        128, cell, flags, distribution="uniform", seed=99, dtype="float32"
     )
-    observed = _rows(result)
-    assert len(observed) == len(set(observed)), f"duplicate keys in {case.id}"
-    assert observed == [(0, *key) for key in case.keys]
-    assert result.diagnostics.tensor_core_sources == len(case.positions)
-    if request_geometry:
-        _check_geometry(case, result)
+    d_pos = to_device(positions, device=0)
+    d_res = neighbor_list(
+        d_pos,
+        1.25,
+        cell=cell,
+        pbc=flags,
+        algorithm=algorithm,
+        half_list=half_list,
+        vectors=True,
+        ordering="lexicographic",
+    )
+    assert d_res.is_device
+    res_dev = d_res.to_host()
+    res_host = neighbor_list(
+        positions,
+        1.25,
+        cell=cell,
+        pbc=flags,
+        algorithm="cell_list",
+        half_list=half_list,
+        vectors=True,
+        ordering="lexicographic",
+    )
+    assert _rows(res_dev) == _rows(res_host)
+    np.testing.assert_allclose(res_dev.vectors, res_host.vectors, atol=1e-4, rtol=1e-4)

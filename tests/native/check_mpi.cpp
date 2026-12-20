@@ -538,59 +538,50 @@ int main(int argc, char** argv) {
     int rank = 0;
     MPI_Comm_rank(comm, &rank);
     try {
-        const bool cuda = argc > 1 && std::string_view(argv[1]) == "--cuda";
-        if (cuda) {
-#ifdef TONARI_MPI_WITH_CUDA
-            MPI_Comm same_node;
-            MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &same_node);
-            int local_rank = 0, local_count = 0, devices = 0;
-            MPI_Comm_rank(same_node, &local_rank);
-            MPI_Comm_size(same_node, &local_count);
-            bool require_distinct_gpus = false, require_multiple_nodes = false;
-            for (int i = 2; i < argc; ++i) {
-                const std::string_view option = argv[i];
-                if (option == "--require-distinct-gpus")
-                    require_distinct_gpus = true;
-                else if (option == "--require-multiple-nodes")
-                    require_multiple_nodes = true;
-                else
-                    expect(false, "unknown CUDA MPI qualification option");
-            }
-            const int node_leader = local_rank == 0;
-            int nodes = 0;
-            MPI_Allreduce(&node_leader, &nodes, 1, MPI_INT, MPI_SUM, comm);
-            expect(!require_multiple_nodes || nodes > 1,
-                   "multi-node run requires two or more nodes");
-            if (rank == 0)
-                std::printf("CUDA MPI nodes=%d ranks=%d\n", nodes, ranks);
-            expect(cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0,
-                   "CUDA device availability");
-            const int device = local_rank % devices;
-            if (require_distinct_gpus) {
-                cudaDeviceProp properties{};
-                expect(cudaGetDeviceProperties(&properties, device) == cudaSuccess,
-                       "CUDA device UUID");
-                std::vector<cudaUUID_t> uuids(local_count);
-                const int width = sizeof(properties.uuid.bytes);
-                MPI_Allgather(properties.uuid.bytes, width, MPI_BYTE, uuids.data(), width, MPI_BYTE,
-                              same_node);
-                for (int peer = 0; peer < local_rank; ++peer)
-                    expect(!std::ranges::equal(properties.uuid.bytes, uuids[peer].bytes),
-                           "one physical GPU per local rank is required for this qualification");
-            }
-            MPI_Comm_free(&same_node);
-            expect(cudaSetDevice(device) == cudaSuccess, "CUDA device selection");
-            cudaStream_t stream;
-            expect(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess,
-                   "CUDA caller stream creation");
-            verify_collectives(comm, rank, ranks, CudaExecution{device, stream}, "cuda-mpi");
-            expect(cudaStreamDestroy(stream) == cudaSuccess, "CUDA caller stream destruction");
-#else
-            expect(false, "CUDA MPI test was requested in a CPU-only build");
-#endif
-        } else {
-            verify_collectives(comm, rank, ranks, CpuExecution{2}, "cpu-mpi");
+        MPI_Comm same_node;
+        MPI_Comm_split_type(comm, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &same_node);
+        int local_rank = 0, local_count = 0, devices = 0;
+        MPI_Comm_rank(same_node, &local_rank);
+        MPI_Comm_size(same_node, &local_count);
+        bool require_distinct_gpus = false, require_multiple_nodes = false;
+        for (int i = 1; i < argc; ++i) {
+            const std::string_view option = argv[i];
+            if (option == "--cuda")
+                continue;
+            else if (option == "--require-distinct-gpus")
+                require_distinct_gpus = true;
+            else if (option == "--require-multiple-nodes")
+                require_multiple_nodes = true;
+            else
+                expect(false, "unknown CUDA MPI qualification option");
         }
+        const int node_leader = local_rank == 0;
+        int nodes = 0;
+        MPI_Allreduce(&node_leader, &nodes, 1, MPI_INT, MPI_SUM, comm);
+        expect(!require_multiple_nodes || nodes > 1, "multi-node run requires two or more nodes");
+        if (rank == 0)
+            std::printf("CUDA MPI nodes=%d ranks=%d\n", nodes, ranks);
+        expect(cudaGetDeviceCount(&devices) == cudaSuccess && devices > 0,
+               "CUDA device availability");
+        const int device = local_rank % devices;
+        if (require_distinct_gpus) {
+            cudaDeviceProp properties{};
+            expect(cudaGetDeviceProperties(&properties, device) == cudaSuccess, "CUDA device UUID");
+            std::vector<cudaUUID_t> uuids(local_count);
+            const int width = sizeof(properties.uuid.bytes);
+            MPI_Allgather(properties.uuid.bytes, width, MPI_BYTE, uuids.data(), width, MPI_BYTE,
+                          same_node);
+            for (int peer = 0; peer < local_rank; ++peer)
+                expect(!std::ranges::equal(properties.uuid.bytes, uuids[peer].bytes),
+                       "one physical GPU per local rank is required for this qualification");
+        }
+        MPI_Comm_free(&same_node);
+        expect(cudaSetDevice(device) == cudaSuccess, "CUDA device selection");
+        cudaStream_t stream;
+        expect(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking) == cudaSuccess,
+               "CUDA caller stream creation");
+        verify_collectives(comm, rank, ranks, CudaExecution{device, stream}, "cuda-mpi");
+        expect(cudaStreamDestroy(stream) == cudaSuccess, "CUDA caller stream destruction");
     } catch (const std::exception& e) {
         expect(false, e.what());
     }

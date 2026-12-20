@@ -84,4 +84,6 @@ template <Coordinate T>
 SoaNeighborList<T> neighbor_list_soa(BatchView<T> input, const SearchOptions& options,
                                      CudaExecution execution = {});
 
+template <class U> HostBuffer<U> copy_device_array_to_host_buffer(const DeviceArray<U>& src);
+
 } // namespace tonari::cuda_detail

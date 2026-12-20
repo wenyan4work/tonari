@@ -6,7 +6,6 @@
 #include <cmath>
 #include <optional>
 #include <tuple>
-#include <variant>
 
 namespace tonari::mpi {
 namespace {
@@ -22,13 +21,6 @@ using tonari::detail::FloatingEnvironment;
 using tonari::detail::Partition;
 using tonari::detail::validate_options;
 
-using Execution = std::variant<CpuExecution
-#ifdef TONARI_MPI_WITH_CUDA
-                               ,
-                               CudaExecution
-#endif
-                               >;
-
 enum class Operation : std::uint64_t { plan, distribute, build, gather, batch, gather_batch };
 
 template <Coordinate T> constexpr std::uint64_t real_tag = sizeof(T);
@@ -38,32 +30,20 @@ std::uint64_t option_bits(double value) {
 }
 
 template <Coordinate T>
-void agree_options(const Runtime& rt, const SearchOptions& options, const Execution& execution) {
-    rt.agree(std::array<std::uint64_t, 9>{
-        real_tag<T>, execution.index(), option_bits(options.cutoff),
-        std::uint64_t(options.algorithm), std::uint64_t(options.ordering),
+void agree_options(const Runtime& rt, const SearchOptions& options, const CudaExecution& cuda) {
+    rt.agree(std::array<std::uint64_t, 8>{
+        real_tag<T>, option_bits(options.cutoff), std::uint64_t(options.algorithm),
+        std::uint64_t(options.ordering),
         options.half_list | (std::uint64_t(options.include_self) << 1) |
             (std::uint64_t(options.vectors) << 2) | (std::uint64_t(options.distances) << 3),
         std::uint64_t(options.budget.images), std::uint64_t(options.budget.nodes),
         std::uint64_t(options.budget.edges)});
     rt.prepare([&] {
         validate_options(options);
-        if (const auto* cpu = std::get_if<CpuExecution>(&execution)) {
-            if (cpu->threads < 1) {
-                throw InputError("CPU thread count must be positive");
-            }
-            if (options.algorithm == Algorithm::experimental_tensor_core) {
-                throw InputError("experimental_tensor_core requires the CUDA backend");
-            }
-        }
-#ifdef TONARI_MPI_WITH_CUDA
-        if (const auto* cuda = std::get_if<CudaExecution>(&execution)) {
-            if (cuda->device < 0)
-                throw InputError("CUDA execution requires a nonnegative device index");
-            if (cuda->positions != PositionMemory::host)
-                throw InputError("the MPI adapter requires host-resident position spans");
-        }
-#endif
+        if (cuda.device < 0)
+            throw InputError("CUDA execution requires a nonnegative device index");
+        if (cuda.positions != PositionMemory::host)
+            throw InputError("the MPI adapter requires host-resident position spans");
     });
 }
 
@@ -222,16 +202,14 @@ std::vector<AtomWire<T>> migrate(const Runtime& rt, std::span<const T> positions
 
 template <Coordinate T>
 NeighborList<T> local_search(BatchView<T> view, const SearchOptions& options,
-                             const Execution& execution) {
-    return std::visit([&](const auto& exec) { return neighbor_list(view, options, exec); },
-                      execution);
+                             const CudaExecution& execution) {
+    return neighbor_list(view, options, execution);
 }
 
 template <Coordinate T>
 NeighborList<T> local_search(ExplicitImages<T> view, const SearchOptions& options,
-                             const Execution& execution) {
-    return std::visit([&](const auto& exec) { return search_explicit_images(view, options, exec); },
-                      execution);
+                             const CudaExecution& execution) {
+    return search_explicit_images(view, options, execution);
 }
 
 template <Coordinate T> Count result_bytes(Count n, bool vectors, bool distances) {
@@ -304,12 +282,12 @@ template <Coordinate T> struct Plan<T>::Impl {
     std::optional<Runtime> runtime;
     Geometry<T> geometry{};
     SearchOptions options{};
-    Execution execution{};
+    CudaExecution execution{};
     Mode mode{};
     std::uint64_t epoch{};
 
     static std::shared_ptr<Impl> make(MPI_Comm comm, Geometry<T> geometry,
-                                      const SearchOptions& options, Execution exec, Mode mode) {
+                                      const SearchOptions& options, CudaExecution exec, Mode mode) {
         Runtime rt(comm);
         rt.agree(std::array{std::uint64_t(Operation::plan)});
         std::optional<FloatingEnvironment> environment;
@@ -347,16 +325,9 @@ template <Coordinate T> struct Plan<T>::Impl {
 };
 
 template <Coordinate T>
-Plan<T>::Plan(MPI_Comm comm, Geometry<T> geo, const SearchOptions& options, CpuExecution execution,
-              Mode mode)
-    : impl_(Impl::make(comm, geo, options, execution, mode)) {}
-
-#ifdef TONARI_MPI_WITH_CUDA
-template <Coordinate T>
 Plan<T>::Plan(MPI_Comm comm, Geometry<T> geo, const SearchOptions& options, CudaExecution execution,
               Mode mode)
     : impl_(Impl::make(comm, geo, options, execution, mode)) {}
-#endif
 
 template <Coordinate T> Plan<T>::~Plan() = default;
 template <Coordinate T> Plan<T>::Plan(Plan&&) noexcept = default;
@@ -571,7 +542,7 @@ namespace {
 
 template <Coordinate T>
 BatchResult<T> batch_search(MPI_Comm comm, int root, BatchView<T> batch, std::span<const Count> ids,
-                            const SearchOptions& options, const Execution& execution) {
+                            const SearchOptions& options, const CudaExecution& execution) {
     Runtime rt(comm);
     rt.agree(std::array{std::uint64_t(Operation::batch)});
     rt.agree(std::array{std::uint64_t(root)});
@@ -671,18 +642,9 @@ BatchResult<T> batch_search(MPI_Comm comm, int root, BatchView<T> batch, std::sp
 template <Coordinate T>
 BatchResult<T> distribute_batch(MPI_Comm comm, int root, BatchView<T> view,
                                 std::span<const Count> ids, const SearchOptions& options,
-                                CpuExecution execution) {
-    return batch_search(comm, root, view, ids, options, execution);
-}
-
-#ifdef TONARI_MPI_WITH_CUDA
-template <Coordinate T>
-BatchResult<T> distribute_batch(MPI_Comm comm, int root, BatchView<T> view,
-                                std::span<const Count> ids, const SearchOptions& options,
                                 CudaExecution execution) {
     return batch_search(comm, root, view, ids, options, execution);
 }
-#endif
 
 template <Coordinate T>
 NeighborList<T> gather_batch(MPI_Comm comm, const BatchResult<T>& result, int root,
@@ -703,18 +665,10 @@ template class Plan<double>;
 
 template BatchResult<float> distribute_batch(MPI_Comm, int, BatchView<float>,
                                              std::span<const Count>, const SearchOptions&,
-                                             CpuExecution);
-template BatchResult<double> distribute_batch(MPI_Comm, int, BatchView<double>,
-                                              std::span<const Count>, const SearchOptions&,
-                                              CpuExecution);
-#ifdef TONARI_MPI_WITH_CUDA
-template BatchResult<float> distribute_batch(MPI_Comm, int, BatchView<float>,
-                                             std::span<const Count>, const SearchOptions&,
                                              CudaExecution);
 template BatchResult<double> distribute_batch(MPI_Comm, int, BatchView<double>,
                                               std::span<const Count>, const SearchOptions&,
                                               CudaExecution);
-#endif
 
 template NeighborList<float> gather_batch(MPI_Comm, const BatchResult<float>&, int, Count);
 template NeighborList<double> gather_batch(MPI_Comm, const BatchResult<double>&, int, Count);

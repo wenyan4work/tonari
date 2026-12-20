@@ -185,27 +185,6 @@ def estimate_cloud_host_bytes(points: int, dtype: str = "float64") -> int:
     return points * (48 + 3 * itemsize)
 
 
-def estimate_cpu_host_bytes(
-    points: int,
-    *,
-    estimated_nodes: int,
-    estimated_edges: int,
-    vectors: bool = False,
-    distances: bool = False,
-    dtype: str = "float64",
-) -> int:
-    """Estimate peak additional host RAM required for a CPU Tonari search."""
-    itemsize = 4 if dtype == "float32" else 8
-    extra_edge = (3 * itemsize if vectors else 0) + (itemsize if distances else 0)
-    hash_slots = max(16, _bit_ceil(2 * max(1, estimated_nodes)))
-    return (
-        220 * points
-        + 400 * estimated_nodes
-        + 32 * hash_slots
-        + (110 + 2 * extra_edge) * estimated_edges
-    )
-
-
 def estimate_cuda_memory_bytes(
     points: int,
     *,
@@ -214,16 +193,17 @@ def estimate_cuda_memory_bytes(
     vectors: bool = False,
     distances: bool = False,
     dtype: str = "float64",
+    resident: bool = True,
 ) -> tuple[int, int]:
     """Return estimated (host_bytes, gpu_bytes) for GPU-native CUDA search."""
     itemsize = 4 if dtype == "float32" else 8
     extra_edge = (3 * itemsize if vectors else 0) + (itemsize if distances else 0)
     periodic = estimated_nodes > points
 
-    # GPU-native path uploads raw positions directly and downloads SoA output
-    # straight into NumPy buffers (no host Atom/TargetImage staging).
+    # Host output buffers hold the downloaded SoA arrays (Step 5 D2H).
     host_bytes = (42 + extra_edge) * estimated_edges + 64 * 1024 * 1024
-    # Peak GPU VRAM occurs either during dense-grid build or batched SoA search.
+    # Peak GPU VRAM occurs either during dense-grid build or batched SoA search
+    # (plus GPU-resident output arrays when resident=True).
     pos_bytes = 3 * itemsize * points
     wrap_bytes = 48 * points if periodic else 0
     grid_cells = min(200_000_000, max(16, int(2.2 * estimated_nodes)))
@@ -235,12 +215,14 @@ def estimate_cuda_memory_bytes(
         + 64 * 1024 * 1024
     )
     batch_edges = min(1 << 24, max(1 << 19, min(estimated_edges, 4 * points)))
+    resident_out_gpu = (36 + extra_edge) * estimated_edges if resident else 0
     search_gpu = (
         pos_bytes
         + wrap_bytes
         + (32 if periodic else 16) * estimated_nodes
         + 4 * grid_cells
         + (28 + extra_edge) * batch_edges
+        + resident_out_gpu
         + 64 * 1024 * 1024
     )
     return host_bytes, max(build_gpu, search_gpu)

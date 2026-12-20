@@ -18,9 +18,9 @@ if ! command -v "$tidy" >/dev/null 2>&1; then
   exit 1
 fi
 
-build_dir=".artifacts/cpu"
+build_dir=".artifacts/cuda"
 if [[ ! -f "$build_dir/compile_commands.json" ]]; then
-  cmake --preset cpu -DCMAKE_EXPORT_COMPILE_COMMANDS=ON >/dev/null
+  cmake --preset cuda >/dev/null
 fi
 
 targets=()
@@ -35,7 +35,7 @@ else
       csrc/core/*.cpp)
         [[ -f "$path" ]] && targets+=("$path")
         ;;
-      include/tonari/*.hpp|csrc/core/*.h|csrc/core/*.hpp)
+      include/tonari/neighbor_list.hpp|csrc/core/*.h|csrc/core/*.hpp)
         has_header=1
         ;;
     esac
@@ -56,8 +56,7 @@ if [[ $gcc_analyzer -eq 1 ]]; then
   cmake -S . -B "$analyzer_dir" \
     -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_TESTING=OFF \
-    -DTONARI_BUILD_CUDA=OFF \
     -DTONARI_BUILD_MPI=OFF \
     -DTONARI_ENABLE_ANALYZER=ON
-  cmake --build "$analyzer_dir" --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
+  cmake --build "$analyzer_dir" --target tonari_core --parallel "${CMAKE_BUILD_PARALLEL_LEVEL:-4}"
 fi

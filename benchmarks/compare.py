@@ -1,4 +1,4 @@
-"""Measure and verify the local Python CPU and CUDA neighbor searches."""
+"""Measure and verify the pure-CUDA Python neighbor search in GPU-resident mode."""
 
 from __future__ import annotations
 
@@ -22,7 +22,6 @@ from benchmarks.memory import (
     check_memory,
     estimate_ckdtree_host_bytes,
     estimate_cloud_host_bytes,
-    estimate_cpu_host_bytes,
     estimate_cuda_memory_bytes,
     is_oom_error,
 )
@@ -35,10 +34,9 @@ from tests.support.clouds import (
     validate_case,
 )
 from tests.support.pymatgen_reference import pymatgen_neighbor_list
-from tonari import NeighborList, SearchBudget, cuda_enabled, neighbor_list
+from tonari import NeighborList, SearchBudget, neighbor_list, to_device
 
 DEFAULT_SIZES = DEFAULT_SCALE_SIZES
-DEFAULT_THREADS = (1, 4)
 WORKLOADS = {
     "nonperiodic": ((6, 0, 0), (0, 6, 0), (0, 0, 6)),
     "skew-periodic": ((6, 0, 0), (2, 6, 0), (1, 1, 6)),
@@ -92,11 +90,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument(
         "--reference", choices=("ckdtree", "pymatgen", "both"), default="ckdtree"
     )
-    parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
-    parser.add_argument(
-        "--threads", type=int, nargs="+", help="CPU thread counts (default: 1 4)"
-    )
-    parser.add_argument("--device", type=int, help="CUDA device index (default: 0)")
+    parser.add_argument("--device", type=int, default=0)
     parser.add_argument(
         "--algorithm",
         choices=("auto", "brute_force", "cell_list", "experimental_tensor_core"),
@@ -128,14 +122,8 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         args.cutoff is not None and (not math.isfinite(args.cutoff) or args.cutoff <= 0)
     ):
         parser.error("seed must be nonnegative and cutoff must be finite and positive")
-    if args.threads and min(args.threads) < 1:
-        parser.error("thread counts must be positive")
-    if args.backend == "cuda" and args.threads is not None:
-        parser.error("--threads requires --backend cpu")
-    if args.device is not None and (args.backend != "cuda" or args.device < 0):
-        parser.error("--device requires --backend cuda and a nonnegative device index")
-    if args.algorithm == "experimental_tensor_core" and args.backend != "cuda":
-        parser.error("--algorithm experimental_tensor_core requires --backend cuda")
+    if args.device < 0:
+        parser.error("--device must be a nonnegative CUDA device index")
     if args.input is not None and any(
         value is not None
         for value in (args.workload, args.dtype, args.seed, args.cutoff)
@@ -194,18 +182,28 @@ def _native_search(
         nodes=max(1 << 22, n * 8),
         edges=max(1 << 26, n * 64),
     )
-    return partial(
-        neighbor_list,
-        case.positions,
-        case.cutoff,
-        cell=case.cell,
-        pbc=case.pbc,
-        vectors=True,
-        distances=False,
-        budget=budget,
-        **settings,
-        **policy,
-    )
+    dev = settings["device"]
+
+    def _cuda_resident_call() -> NeighborList:
+        d_pos = to_device(case.positions, device=dev)
+        d_out = neighbor_list(
+            d_pos,
+            case.cutoff,
+            cell=case.cell,
+            pbc=case.pbc,
+            vectors=True,
+            distances=False,
+            budget=budget,
+            **settings,
+            **policy,
+        )
+        if not d_out.is_device:
+            raise RuntimeError("CUDA benchmark did not run in GPU-resident mode")
+        host_out = d_out.to_host()
+        del d_out, d_pos
+        return host_out
+
+    return _cuda_resident_call
 
 
 def _single_structure(keys: np.ndarray) -> np.ndarray:
@@ -380,28 +378,18 @@ def _estimate_compare_memory(
     *,
     periodic: bool,
     dtype: str,
-    settings: dict,
     reference: str,
 ) -> tuple[int, int]:
     est_nodes = math.ceil(points * (1.95 if periodic else 1.0))
     est_edges = math.ceil(points * 3.0)
-    if settings["backend"] == "cuda":
-        need_host, need_gpu = estimate_cuda_memory_bytes(
-            points,
-            estimated_nodes=est_nodes,
-            estimated_edges=est_edges,
-            vectors=True,
-            dtype=dtype,
-        )
-    else:
-        need_host = estimate_cpu_host_bytes(
-            points,
-            estimated_nodes=est_nodes,
-            estimated_edges=est_edges,
-            vectors=True,
-            dtype=dtype,
-        )
-        need_gpu = 0
+    need_host, need_gpu = estimate_cuda_memory_bytes(
+        points,
+        estimated_nodes=est_nodes,
+        estimated_edges=est_edges,
+        vectors=True,
+        dtype=dtype,
+        resident=True,
+    )
     if reference in ("ckdtree", "both"):
         need_host = max(
             need_host,
@@ -424,7 +412,6 @@ def _benchmark(
         len(case.positions),
         periodic=bool(case.pbc.any()),
         dtype=str(case.positions.dtype),
-        settings=settings,
         reference=args.reference,
     )
     remaining_host = (
@@ -478,15 +465,7 @@ def _version(package: str) -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    if args.backend == "cuda":
-        settings = [
-            {"backend": "cuda", "device": args.device or 0, "algorithm": args.algorithm}
-        ]
-    else:
-        settings = [
-            {"backend": "cpu", "threads": count, "algorithm": args.algorithm}
-            for count in dict.fromkeys(args.threads or DEFAULT_THREADS)
-        ]
+    settings = [{"device": args.device, "algorithm": args.algorithm}]
     policy = {"half_list": args.half_list, "include_self": args.include_self}
     host_limit = (
         int(args.host_memory_gib * (1024**3))
@@ -568,10 +547,10 @@ def main(argv: list[str] | None = None) -> int:
         },
         "execution": {
             "platform": platform.platform(),
-            "cuda_enabled": cuda_enabled,
             "reference": args.reference,
             "ckdtree_workers": 1,
             "vectors": True,
+            "residency": "device",
             "warmups": args.warmup,
             "repeats": args.repeats,
             **policy,

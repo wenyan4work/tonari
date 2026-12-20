@@ -1,7 +1,4 @@
-#include <tonari/neighbor_list.hpp>
-#ifdef TONARI_TEST_CUDA
 #include <tonari/cuda.hpp>
-#endif
 
 #include <algorithm>
 #include <array>
@@ -26,7 +23,6 @@ void require(bool condition, std::string_view message) {
 }
 
 class Execution {
-#ifdef TONARI_TEST_CUDA
     int device_{};
     cudaStream_t stream_{};
 
@@ -35,9 +31,8 @@ class Execution {
             throw std::runtime_error(cudaGetErrorString(error));
         }
     }
-#endif
+
 public:
-#ifdef TONARI_TEST_CUDA
     static constexpr std::string_view backend = "cuda";
 
     Execution() {
@@ -47,21 +42,14 @@ public:
     ~Execution() { cudaStreamDestroy(stream_); }
     Execution(const Execution&) = delete;
     Execution& operator=(const Execution&) = delete;
-#else
-    static constexpr std::string_view backend = "cpu";
-#endif
 
     template <tonari::Coordinate T>
     tonari::NeighborList<T> search(tonari::BatchView<T> batch,
                                    const tonari::SearchOptions& options) const {
-#ifdef TONARI_TEST_CUDA
         auto result =
             tonari::neighbor_list(batch, options, tonari::CudaExecution{device_, stream_});
         check(cudaStreamQuery(stream_));
         return result;
-#else
-        return tonari::neighbor_list(batch, options, tonari::CpuExecution{2});
-#endif
     }
 };
 
@@ -321,14 +309,12 @@ void run_case(const Fixture& fixture, tonari::Algorithm algorithm, const Executi
                 require(diagnostics.tensor_core_sources == source_count,
                         "expected experimental tensor core path did not run");
             }
-#ifdef TONARI_TEST_CUDA
             if (fixture.name.starts_with("filter-") &&
                 !(algorithm == tonari::Algorithm::experimental_tensor_core &&
                   fixture.name.starts_with("filter-cancellation-inside-"))) {
                 require(diagnostics.exact_resolutions > 0,
                         "ambiguous cutoff did not exercise GPU refinement");
             }
-#endif
             if (!half && check_pair_modes) {
                 full = result.edges;
             }
