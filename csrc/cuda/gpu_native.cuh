@@ -15,10 +15,11 @@ struct alignas(16) SortedFmid {
     int32_t atom;
 };
 
-struct SortedPosD {
+struct alignas(32) SortedPosD {
     double x;
     double y;
     double z;
+    double pad;
 };
 
 struct alignas(16) SortedPubImg {
@@ -59,6 +60,7 @@ struct WrapSummary {
     unsigned long long max_mag_ord;
     int max_abs_wrap;
     int boundary_count;
+    int pre_grid_miss;
     int bad_input;
     int fallback;
 };
@@ -138,6 +140,7 @@ struct MinMaxBoxF {
     float max_mag;
     int max_abs_wrap;
     int boundary_count;
+    int pre_grid_miss;
     int bad;
     int fallback;
 };
@@ -157,11 +160,31 @@ struct MinMaxBoxFOp {
         out.max_mag = fmaxf(a.max_mag, b.max_mag);
         out.max_abs_wrap = max(a.max_abs_wrap, b.max_abs_wrap);
         out.boundary_count = a.boundary_count + b.boundary_count;
+        out.pre_grid_miss = a.pre_grid_miss | b.pre_grid_miss;
         out.bad = a.bad | b.bad;
         out.fallback = a.fallback | b.fallback;
         return out;
     }
 };
+
+__device__ __forceinline__ bool fp32_cell_id(const float f[3], const GridGeom& g, int32_t& cid) {
+    const float sx = __fmul_rn(f[0], g.inv_bin_f);
+    const float sy = __fmul_rn(f[1], g.inv_bin_f);
+    const float sz = __fmul_rn(f[2], g.inv_bin_f);
+    if (!isfinite(sx) || !isfinite(sy) || !isfinite(sz) || fabsf(sx) >= 0x1p22f ||
+        fabsf(sy) >= 0x1p22f || fabsf(sz) >= 0x1p22f) {
+        return false;
+    }
+    const int32_t bx = __float2int_rd(sx) - g.grid_lo[0];
+    const int32_t by = __float2int_rd(sy) - g.grid_lo[1];
+    const int32_t bz = __float2int_rd(sz) - g.grid_lo[2];
+    if (bx < 0 || bx >= g.grid_dim[0] || by < 0 || by >= g.grid_dim[1] || bz < 0 ||
+        bz >= g.grid_dim[2]) {
+        return false;
+    }
+    cid = (bx * g.grid_dim[1] + by) * g.grid_dim[2] + bz;
+    return true;
+}
 
 // Pure-FP32 nonperiodic bounds kernel for float inputs (zero FP64 ops!).
 __global__ void bounds_0p_f32_kernel(const float* __restrict__ positions, int64_t count,
@@ -178,6 +201,7 @@ __global__ void bounds_0p_f32_kernel(const float* __restrict__ positions, int64_
     acc.max_mag = 0.0f;
     acc.max_abs_wrap = 0;
     acc.boundary_count = 0;
+    acc.pre_grid_miss = 0;
     acc.bad = 0;
     acc.fallback = 0;
 
@@ -278,13 +302,16 @@ __global__ void bounds_0p_f64_kernel(const double* __restrict__ positions, int64
     }
 }
 
-// Periodic wrap & bounds kernel: pure-FP32 reduction & error bounds (minimal FP64
-// ops even in FP64 mode), keeping wrap=0 whenever frac is already inside [0, 1].
+// Periodic wrap & bounds kernel: pure-FP32 reduction & tight proven error bounds,
+// keeping wrap=0 whenever frac is already inside [0, 1]. Optionally fuses 3P core
+// cell-counting + boundary-atom compaction in the same single pass when pre_counts != nullptr.
 template <class T>
-__global__ void wrap_periodic_kernel(const T* __restrict__ positions, int64_t count,
-                                     WrapParams params, float4* __restrict__ w_f4_out,
-                                     int4* __restrict__ wraps4_out,
-                                     WrapSummary* __restrict__ summary) {
+__global__ void
+wrap_periodic_kernel(const T* __restrict__ positions, int64_t count, WrapParams params,
+                     float4* __restrict__ w_f4_out, int4* __restrict__ wraps4_out,
+                     WrapSummary* __restrict__ summary, GridGeom pre_g,
+                     int32_t* __restrict__ pre_counts, int32_t* __restrict__ pre_boundary_atoms,
+                     int32_t* __restrict__ pre_boundary_cursor) {
     MinMaxBoxF acc;
 #pragma unroll
     for (int c = 0; c < 3; ++c) {
@@ -297,6 +324,7 @@ __global__ void wrap_periodic_kernel(const T* __restrict__ positions, int64_t co
     acc.max_mag = 0.0f;
     acc.max_abs_wrap = 0;
     acc.boundary_count = 0;
+    acc.pre_grid_miss = 0;
     acc.bad = 0;
     acc.fallback = 0;
 
@@ -393,8 +421,9 @@ __global__ void wrap_periodic_kernel(const T* __restrict__ positions, int64_t co
             if (zero_wrap) {
 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
-                    const float rel = pf[c] - params.approx_origin_f[c];
-                    const float err = 0x1p-23f * fabsf(rel) + 0x1p-120f;
+                    const float orig_c = params.approx_origin_f[c];
+                    const float rel = pf[c] - orig_c;
+                    const float err = (orig_c == 0.0f) ? 0.0f : (0x1p-24f * fabsf(rel) + 0x1p-140f);
                     if (!isfinite(rel) || fabsf(rel) > 0x1p21f || err > max_we_limit) {
                         fp32_ok = false;
                         break;
@@ -463,11 +492,11 @@ __global__ void wrap_periodic_kernel(const T* __restrict__ positions, int64_t co
             const double pd[3] = {r0, r1, r2};
             if (zero_wrap) {
                 // Only 3 FP64 subtractions; IEEE-754 float cast error is bounded
-                // strictly by 2^-24 * |fv| + 2^-150, certified in pure FP32!
+                // strictly by 2^-24 * |fv| + 2^-149.
 #pragma unroll
                 for (int c = 0; c < 3; ++c) {
                     const float fv = static_cast<float>(pd[c] - params.approx_origin[c]);
-                    const float err_f = 0x1p-23f * fabsf(fv) + 0x1p-120f;
+                    const float err_f = 0x1p-24f * fabsf(fv) + 0x1p-140f;
                     if (!isfinite(fv) || fabsf(fv) > 0x1p21f || err_f > max_we_limit) {
                         ok = false;
                         break;
@@ -546,9 +575,21 @@ __global__ void wrap_periodic_kernel(const T* __restrict__ positions, int64_t co
         }
 
         const float max_we = fmaxf(we[0], fmaxf(we[1], we[2]));
-        const float pad_f = __fmul_ru(2.0f, max_we);
+        const float pad_f = __fmul_ru(1.01f, max_we);
         w_f4_out[i] = make_float4(wf[0], wf[1], wf[2], pad_f);
         wraps4_out[i] = make_int4(wrap[0], wrap[1], wrap[2], static_cast<int32_t>(bmask));
+        if (pre_counts != nullptr) {
+            int32_t cid = 0;
+            if (fp32_cell_id(wf, pre_g, cid)) {
+                atomicAdd(&pre_counts[cid], 1);
+            } else {
+                acc.pre_grid_miss = 1;
+            }
+            if (bmask != 0U) {
+                const int32_t bpos = warp_atomic_add_i32(pre_boundary_cursor);
+                pre_boundary_atoms[bpos] = static_cast<int32_t>(i);
+            }
+        }
 
         if (!zero_wrap) {
             acc.max_abs_wrap =
@@ -588,6 +629,9 @@ __global__ void wrap_periodic_kernel(const T* __restrict__ positions, int64_t co
         }
         if (reduced.boundary_count > 0) {
             atomicAdd(&summary->boundary_count, reduced.boundary_count);
+        }
+        if (reduced.pre_grid_miss) {
+            atomicExch(&summary->pre_grid_miss, 1);
         }
         if (isfinite(reduced.max_err)) {
             atomicMax(&summary->max_err_ord,
@@ -631,25 +675,6 @@ struct ErrMagOp {
         return {fmaxf(a.max_err, b.max_err), fmaxf(a.max_mag, b.max_mag), a.fallback | b.fallback};
     }
 };
-
-__device__ __forceinline__ bool fp32_cell_id(const float f[3], const GridGeom& g, int32_t& cid) {
-    const float sx = __fmul_rn(f[0], g.inv_bin_f);
-    const float sy = __fmul_rn(f[1], g.inv_bin_f);
-    const float sz = __fmul_rn(f[2], g.inv_bin_f);
-    if (!isfinite(sx) || !isfinite(sy) || !isfinite(sz) || fabsf(sx) >= 0x1p22f ||
-        fabsf(sy) >= 0x1p22f || fabsf(sz) >= 0x1p22f) {
-        return false;
-    }
-    const int32_t bx = __float2int_rd(sx) - g.grid_lo[0];
-    const int32_t by = __float2int_rd(sy) - g.grid_lo[1];
-    const int32_t bz = __float2int_rd(sz) - g.grid_lo[2];
-    if (bx < 0 || bx >= g.grid_dim[0] || by < 0 || by >= g.grid_dim[1] || bz < 0 ||
-        bz >= g.grid_dim[2]) {
-        return false;
-    }
-    cid = (bx * g.grid_dim[1] + by) * g.grid_dim[2] + bz;
-    return true;
-}
 
 template <class T>
 __global__ void count_cells_0p_kernel(const T* __restrict__ positions, int64_t count, GridGeom g,
@@ -699,7 +724,7 @@ __global__ void scatter_0p_kernel(const T* __restrict__ positions, int64_t count
             sorted_fmid[pos] = SortedFmid{f[0], f[1], f[2], static_cast<int32_t>(i)};
             if constexpr (std::is_same_v<T, double>) {
                 if (sorted_pos_d != nullptr) {
-                    sorted_pos_d[pos] = SortedPosD{p0, p1, p2};
+                    sorted_pos_d[pos] = SortedPosD{p0, p1, p2, 0.0};
                 }
             }
         }
@@ -741,8 +766,8 @@ scatter_core_kernel(const T* __restrict__ positions, const float4* __restrict__ 
             sorted_fmid[pos] = SortedFmid{wf.x, wf.y, wf.z, static_cast<int32_t>(i)};
             if constexpr (std::is_same_v<T, double>) {
                 if (sorted_pos_d != nullptr) {
-                    sorted_pos_d[pos] =
-                        SortedPosD{positions[3 * i], positions[3 * i + 1], positions[3 * i + 2]};
+                    sorted_pos_d[pos] = SortedPosD{positions[3 * i], positions[3 * i + 1],
+                                                   positions[3 * i + 2], 0.0};
                 }
             }
         }
@@ -2295,6 +2320,7 @@ inline bool build_grid_geom(const double src_min[3], const double src_max[3], do
 inline bool build_fp32_screen_params(double max_err, double max_mag, double cutoff, float& r_pad_f,
                                      bool& fast_fp32, float& fast_reject_r2,
                                      float& fast_accept_r2) {
+    (void)max_mag;
     if (!std::isfinite(max_err) || max_err >= 0.25 * cutoff) {
         return false;
     }
@@ -2307,12 +2333,19 @@ inline bool build_fp32_screen_params(double max_err, double max_mag, double cuto
     fast_fp32 = false;
     fast_reject_r2 = 0.0f;
     fast_accept_r2 = -1.0f;
-    const double err = 4.0 * max_err + 64.0 * 0x1p-23 * (max_mag + cutoff) + 0x1p-110;
+    // Proven IEEE-754 bound on fl(tm - sm) and d2 = fl(dx^2 + dy^2 + dz^2):
+    // - |tm.c - sm.c - true_diff_c| <= 2 * max_err
+    // - subtraction rounding |fl(tm.c - sm.c) - (tm.c - sm.c)| <= 2^-24 * |tm.c - sm.c| + 2^-149
+    //   (depends ONLY on |tm.c - sm.c| <= cutoff + 2*max_err, NOT on max_mag!).
+    // - 3D norm error <= sqrt(3) * (2*max_err + 2^-24 * (cutoff + 2*max_err) + 2^-149)
+    //                 <= 3.6 * max_err + 4 * 2^-24 * cutoff + 2^-120.
+    // - squared-norm evaluation error <= 4 * 2^-24 * d2 (bounded with 4x safety by 2^-20).
+    const double err = 3.6 * max_err + 4.0 * 0x1p-24 * cutoff + 0x1p-120;
     if (std::isfinite(err) && err < 0.25 * cutoff) {
         const double r_hi = cutoff + err;
         const double r_lo = cutoff - err;
-        const double rej = r_hi * r_hi * (1.0 + 0x1p-18) + 0x1p-110;
-        const double acc = std::max(0.0, r_lo * r_lo * (1.0 - 0x1p-18) - 0x1p-110);
+        const double rej = r_hi * r_hi * (1.0 + 0x1p-20) + 0x1p-110;
+        const double acc = std::max(0.0, r_lo * r_lo * (1.0 - 0x1p-20) - 0x1p-110);
         if (std::isfinite(rej) && std::isfinite(acc) && rej <= 1e35) {
             const float f_rej =
                 std::nextafter(static_cast<float>(rej), std::numeric_limits<float>::infinity());
@@ -2506,6 +2539,50 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     DeviceBuffer<int4> d_wraps4(storage, periodic ? count : 0);
     DeviceBuffer<WrapSummary> d_wrap_summary(storage, 1);
 
+    // For 3P periodic cell-list search, precompute the unit-cell GridGeom on
+    // host and fuse core cell-counting + boundary-atom compaction directly into
+    // wrap_periodic_kernel (saving an entire pass over w_f4/wraps4).
+    GridGeom pre_g{};
+    uint64_t pre_total_cells = 0;
+    bool use_fused_3p_count = false;
+    if (active_mask == 7U && !quadratic_algo && !options.tensor_core && count >= 1024U) {
+        double u_min[3] = {std::numeric_limits<double>::infinity(),
+                           std::numeric_limits<double>::infinity(),
+                           std::numeric_limits<double>::infinity()};
+        double u_max[3] = {-std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity(),
+                           -std::numeric_limits<double>::infinity()};
+        for (int mask = 0; mask < 8; ++mask) {
+            for (int c = 0; c < 3; ++c) {
+                double v = -approx_origin[c];
+                for (int a = 0; a < 3; ++a) {
+                    if ((mask & (1 << a)) != 0) {
+                        v += cell[3 * a + c];
+                    }
+                }
+                u_min[c] = std::min(u_min[c], v);
+                u_max[c] = std::max(u_max[c], v);
+            }
+        }
+        const double slack = 0.02 * options.cutoff;
+        for (int c = 0; c < 3; ++c) {
+            u_min[c] -= slack;
+            u_max[c] += slack;
+        }
+        use_fused_3p_count = build_grid_geom(u_min, u_max, options.cutoff, true, count,
+                                             approx_origin.data(), pre_g, pre_total_cells);
+    }
+    DeviceBuffer<int32_t> d_pre_counts(storage, use_fused_3p_count ? pre_total_cells + 1 : 0);
+    DeviceBuffer<int32_t> d_pre_boundary(storage, use_fused_3p_count ? count : 0);
+    DeviceBuffer<int32_t> d_pre_bcursor(storage, use_fused_3p_count ? 1 : 0);
+    if (use_fused_3p_count) {
+        check(cudaMemsetAsync(d_pre_counts.data(), 0, (pre_total_cells + 1) * sizeof(int32_t),
+                              stream),
+              "clear CUDA fused 3P cell counts");
+        check(cudaMemsetAsync(d_pre_bcursor.data(), 0, sizeof(int32_t), stream),
+              "clear CUDA fused 3P boundary cursor");
+    }
+
     WrapSummary init_wrap{};
     const uint64_t pos_inf_ord = double_to_ordered(std::numeric_limits<double>::infinity());
     const uint64_t neg_inf_ord = double_to_ordered(-std::numeric_limits<double>::infinity());
@@ -2522,7 +2599,9 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     if (periodic) {
         wrap_periodic_kernel<T><<<atom_blocks, kBlock, 0, stream>>>(
             d_pos_ptr, static_cast<int64_t>(count), wrap_params, d_w_f4.data(), d_wraps4.data(),
-            d_wrap_summary.data());
+            d_wrap_summary.data(), pre_g, use_fused_3p_count ? d_pre_counts.data() : nullptr,
+            use_fused_3p_count ? d_pre_boundary.data() : nullptr,
+            use_fused_3p_count ? d_pre_bcursor.data() : nullptr);
     } else if constexpr (std::is_same_v<T, float>) {
         bounds_0p_f32_kernel<<<atom_blocks, kBlock, 0, stream>>>(
             d_pos_ptr, static_cast<int64_t>(count), d_wrap_summary.data());
@@ -2615,7 +2694,10 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         if (!std::isfinite(max_mag_0p) || max_mag_0p > 0x1p21) {
             return false;
         }
-        const double max_err_0p = 0x1p-22 * max_mag_0p + 0x1p-115;
+        const bool exact_0p_f32 =
+            std::is_same_v<T, float> &&
+            (g.origin_f[0] == 0.0f && g.origin_f[1] == 0.0f && g.origin_f[2] == 0.0f);
+        const double max_err_0p = exact_0p_f32 ? 0.0 : (0x1p-24 * max_mag_0p + 0x1p-140);
         float r_pad_f = 0.0f;
         bool fast_fp32 = false;
         float fast_reject_r2 = 0.0f;
@@ -2628,8 +2710,12 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             return false;
         }
 
+        // Only allocate 32-byte SortedPosD for FP64 when positions exceed L2
+        // capacity (~48 MiB on RTX 5070 Ti -> count >= 2M); below 2M direct L2
+        // hits avoid extra scatter bandwidth.
         const bool use_sorted_pos_d = std::is_same_v<T, double> && !options.tensor_core &&
-                                      (options.vectors || options.distances);
+                                      (options.vectors || options.distances) &&
+                                      count >= (2ULL << 20);
         DeviceBuffer<int32_t> d_cell_start(storage, total_cells + 1);
         DeviceBuffer<SortedFmid> d_sorted_fmid(storage, count);
         DeviceBuffer<SortedPosD> d_sorted_pos_d(storage, use_sorted_pos_d ? count : 0);
@@ -2992,12 +3078,21 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     // FAST PATH 2: SPLIT CORE-HALO PERIODIC
     // =========================================================================
     if (use_split_core_halo) {
-        const bool use_sorted_pos_d =
-            std::is_same_v<T, double> && (options.vectors || options.distances);
+        const bool fused_ready = use_fused_3p_count && wrap_summary.pre_grid_miss == 0;
+        if (fused_ready) {
+            g = pre_g;
+            total_cells = pre_total_cells;
+        }
+        const bool use_sorted_pos_d = std::is_same_v<T, double> &&
+                                      (options.vectors || options.distances) &&
+                                      count >= (2ULL << 20);
         DeviceBuffer<int32_t> d_core_start(storage, total_cells + 1);
         DeviceBuffer<SortedFmid> d_core_fmid(storage, count);
         DeviceBuffer<SortedPosD> d_core_pos_d(storage, use_sorted_pos_d ? count : 0);
-        DeviceBuffer<int32_t> d_boundary_atoms(storage, boundary_count);
+        DeviceBuffer<int32_t> d_boundary_atoms(storage, fused_ready ? 0 : boundary_count);
+        if (fused_ready) {
+            d_boundary_atoms.swap(d_pre_boundary);
+        }
         DeviceBuffer<int32_t> d_halo_start(
             storage, boundary_count > 0 && !halo_images.empty() ? total_cells + 1 : 0);
         DeviceBuffer<SortedFmid> d_halo_fmid(storage, 0);
@@ -3006,22 +3101,26 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         int64_t halo_node_count = 0;
         CountSummary halo_csum{double_to_ordered(0.0), double_to_ordered(0.0), 0};
         {
-            DeviceBuffer<int32_t> d_cell_counts(storage, total_cells + 1);
-            DeviceBuffer<int32_t> d_cell_cursor(storage, total_cells + 1);
-            DeviceBuffer<int32_t> d_bcursor(storage, boundary_count > 0 ? 1 : 0);
-
-            check(cudaMemsetAsync(d_cell_counts.data(), 0, (total_cells + 1) * sizeof(int32_t),
-                                  stream),
-                  "clear CUDA core cell counts");
-            if (boundary_count > 0) {
-                check(cudaMemsetAsync(d_bcursor.data(), 0, sizeof(int32_t), stream),
-                      "clear CUDA boundary cursor");
+            DeviceBuffer<int32_t> d_cell_counts(storage, fused_ready ? 0 : total_cells + 1);
+            if (fused_ready) {
+                d_cell_counts.swap(d_pre_counts);
             }
-            count_core_and_boundary_kernel<<<atom_blocks, kBlock, 0, stream>>>(
-                d_w_f4.data(), d_wraps4.data(), static_cast<int64_t>(count), g,
-                d_cell_counts.data(), boundary_count > 0 ? d_boundary_atoms.data() : nullptr,
-                boundary_count > 0 ? d_bcursor.data() : nullptr);
-            check(cudaGetLastError(), "launch CUDA core count and boundary collect");
+            DeviceBuffer<int32_t> d_cell_cursor(storage, total_cells + 1);
+            if (!fused_ready) {
+                DeviceBuffer<int32_t> d_bcursor(storage, boundary_count > 0 ? 1 : 0);
+                check(cudaMemsetAsync(d_cell_counts.data(), 0, (total_cells + 1) * sizeof(int32_t),
+                                      stream),
+                      "clear CUDA core cell counts");
+                if (boundary_count > 0) {
+                    check(cudaMemsetAsync(d_bcursor.data(), 0, sizeof(int32_t), stream),
+                          "clear CUDA boundary cursor");
+                }
+                count_core_and_boundary_kernel<<<atom_blocks, kBlock, 0, stream>>>(
+                    d_w_f4.data(), d_wraps4.data(), static_cast<int64_t>(count), g,
+                    d_cell_counts.data(), boundary_count > 0 ? d_boundary_atoms.data() : nullptr,
+                    boundary_count > 0 ? d_bcursor.data() : nullptr);
+                check(cudaGetLastError(), "launch CUDA core count and boundary collect");
+            }
 
             size_t scan_bytes = 0;
             check(cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_cell_counts.data(),

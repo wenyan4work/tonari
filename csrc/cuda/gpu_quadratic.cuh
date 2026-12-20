@@ -5,7 +5,9 @@
 // directed FP64 filter + exact GPU integer refinement).
 // Included inside namespace gpu_native in csrc/cuda/gpu_native.cuh.
 
-constexpr int kBfTile = 256;
+constexpr int kBfThreads = 128;
+constexpr int kBfSPerThread = 4;
+constexpr int kBfTile = kBfThreads * kBfSPerThread; // 512 atoms per tile
 constexpr int kBfTGroup = 4;
 constexpr int kTcS = 64;
 constexpr int kTcTGroup = 16;
@@ -70,8 +72,9 @@ emit_self_0p_kernel(const T* __restrict__ positions, int64_t count, DenseSearchP
     }
 }
 
-// 2D upper-triangle shared-memory tiled brute-force kernel (visits every pair
-// 0 <= s < t < count exactly once, stack-free with 0 B local stack).
+// 2D upper-triangle register-tiled shared-memory brute-force kernel
+// (4 sources per thread -> 4x SMEM reuse, visits every pair 0 <= s < t < count
+// exactly once, stack-free with 0 B local stack).
 template <class T, bool HalfList>
 __global__ void brute_force_0p_tiled_kernel(
     const T* __restrict__ positions, const float4* __restrict__ fmid, int64_t count,
@@ -87,23 +90,26 @@ __global__ void brute_force_0p_tiled_kernel(
     const int32_t t_tile_start = max(static_cast<int32_t>(blockIdx.x) * kBfTGroup, s_tile);
 
     const int tx = static_cast<int>(threadIdx.x);
-    const int32_t s = s_tile * kBfTile + tx;
-    const bool s_valid = s < count;
-    const bool need_geom = params.need_vectors || params.need_distances;
-    float sx = 0.0f;
-    float sy = 0.0f;
-    float sz = 0.0f;
-    T sp_local[3] = {T{0}, T{0}, T{0}};
-    if (s_valid) {
-        const float4 sf = fmid[s];
-        sx = sf.x;
-        sy = sf.y;
-        sz = sf.z;
-        if (need_geom) {
-            const int64_t s64 = static_cast<int64_t>(s);
-            sp_local[0] = positions[3 * s64];
-            sp_local[1] = positions[3 * s64 + 1];
-            sp_local[2] = positions[3 * s64 + 2];
+    const int32_t s_base = s_tile * kBfTile;
+    int32_t s_idx[kBfSPerThread];
+    float sx[kBfSPerThread];
+    float sy[kBfSPerThread];
+    float sz[kBfSPerThread];
+    bool any_valid = false;
+#pragma unroll
+    for (int u = 0; u < kBfSPerThread; ++u) {
+        const int32_t s = s_base + u * kBfThreads + tx;
+        s_idx[u] = s;
+        if (s < count) {
+            const float4 sf = fmid[s];
+            sx[u] = sf.x;
+            sy[u] = sf.y;
+            sz[u] = sf.z;
+            any_valid = true;
+        } else {
+            sx[u] = 0.0f;
+            sy[u] = 0.0f;
+            sz[u] = 0.0f;
         }
     }
 
@@ -113,73 +119,122 @@ __global__ void brute_force_0p_tiled_kernel(
 
     const float rej_r2 = params.fast_reject_r2;
     const float acc_r2 = params.fast_accept_r2;
+    const bool need_geom = params.need_vectors || params.need_distances;
     const int64_t zshift[3] = {0, 0, 0};
+
+    auto handle_hit = [&](int32_t s, int32_t t, float d2) -> bool {
+        bool defer_ambig = !(d2 < acc_r2);
+        T d_out[3] = {T{0}, T{0}, T{0}};
+        T dist_out = T{0};
+        if (!defer_ambig && need_geom) {
+            const int64_t s64 = static_cast<int64_t>(s);
+            const int64_t t64 = static_cast<int64_t>(t);
+            const T sp_l[3] = {positions[3 * s64], positions[3 * s64 + 1], positions[3 * s64 + 2]};
+            const T tp_l[3] = {positions[3 * t64], positions[3 * t64 + 1], positions[3 * t64 + 2]};
+            if (!try_compute_fast_geometry<T>(sp_l, tp_l, params, zshift, true, d_out, dist_out,
+                                              params.need_distances)) {
+                defer_ambig = true;
+            }
+        }
+        if (!defer_ambig) {
+            if constexpr (HalfList) {
+                const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
+                if (pos < static_cast<unsigned long long>(out_cap)) {
+                    write_soa_edge_vals<T>(params, s, t, zshift, d_out, dist_out, pos, out_source,
+                                           out_target, nullptr, out_vectors, out_distances,
+                                           bad_shift);
+                } else {
+                    atomicExch(&status[3], 1ULL);
+                    return false;
+                }
+            } else {
+                const unsigned long long pos = warp_atomic_add(&status[2], 2ULL);
+                if (pos + 1ULL < static_cast<unsigned long long>(out_cap)) {
+                    write_soa_pair_vals<T>(params, s, t, zshift, d_out, dist_out, pos, out_source,
+                                           out_target, nullptr, out_vectors, out_distances,
+                                           bad_shift);
+                } else {
+                    atomicExch(&status[3], 1ULL);
+                    return false;
+                }
+            }
+        } else {
+            const unsigned long long pos = warp_atomic_add(&status[1], 1ULL);
+            if (pos < static_cast<unsigned long long>(ambig_cap)) {
+                ambig_out[pos] = AmbiguousPair{s, t, {0, 0, 0}, HalfList ? 0U : 1U};
+            } else {
+                atomicExch(&status[3], 1ULL);
+                return false;
+            }
+        }
+        return true;
+    };
 
     for (int32_t t_tile = t_tile_start; t_tile < t_tile_end; ++t_tile) {
         const int32_t t_base = t_tile * kBfTile;
         const int32_t t_len = static_cast<int32_t>(
             min(static_cast<int64_t>(kBfTile), count - static_cast<int64_t>(t_base)));
-        if (tx < t_len) {
-            const float4 tf = fmid[t_base + tx];
-            tx_sh[tx] = tf.x;
-            ty_sh[tx] = tf.y;
-            tz_sh[tx] = tf.z;
+#pragma unroll
+        for (int u = 0; u < kBfSPerThread; ++u) {
+            const int j = u * kBfThreads + tx;
+            if (j < t_len) {
+                const float4 tf = fmid[t_base + j];
+                tx_sh[j] = tf.x;
+                ty_sh[j] = tf.y;
+                tz_sh[j] = tf.z;
+            }
         }
         __syncthreads();
 
-        if (s_valid) {
-            const int j_start = (t_tile == s_tile) ? (tx + 1) : 0;
+        if (any_valid) {
+            const bool diag = (t_tile == s_tile);
+            const bool full4 = (s_idx[kBfSPerThread - 1] < count);
+            if (!diag && full4) {
 #pragma unroll 4
-            for (int j = j_start; j < t_len; ++j) {
-                const float dx = tx_sh[j] - sx;
-                const float dy = ty_sh[j] - sy;
-                const float dz = tz_sh[j] - sz;
-                const float d2 = dx * dx + dy * dy + dz * dz;
-                if (d2 > rej_r2) {
-                    continue;
-                }
-                const int32_t t = t_base + j;
-                bool defer_ambig = !(d2 < acc_r2);
-                T d_out[3] = {T{0}, T{0}, T{0}};
-                T dist_out = T{0};
-                if (!defer_ambig && need_geom) {
-                    const int64_t t64 = static_cast<int64_t>(t);
-                    const T tp_local[3] = {positions[3 * t64], positions[3 * t64 + 1],
-                                           positions[3 * t64 + 2]};
-                    if (!try_compute_fast_geometry<T>(sp_local, tp_local, params, zshift, true,
-                                                      d_out, dist_out, params.need_distances)) {
-                        defer_ambig = true;
+                for (int j = 0; j < t_len; ++j) {
+                    const float txv = tx_sh[j];
+                    const float tyv = ty_sh[j];
+                    const float tzv = tz_sh[j];
+                    const float dx0 = txv - sx[0], dy0 = tyv - sy[0], dz0 = tzv - sz[0];
+                    const float d0 = dx0 * dx0 + dy0 * dy0 + dz0 * dz0;
+                    const float dx1 = txv - sx[1], dy1 = tyv - sy[1], dz1 = tzv - sz[1];
+                    const float d1 = dx1 * dx1 + dy1 * dy1 + dz1 * dz1;
+                    const float dx2 = txv - sx[2], dy2 = tyv - sy[2], dz2 = tzv - sz[2];
+                    const float d2 = dx2 * dx2 + dy2 * dy2 + dz2 * dz2;
+                    const float dx3 = txv - sx[3], dy3 = tyv - sy[3], dz3 = tzv - sz[3];
+                    const float d3 = dx3 * dx3 + dy3 * dy3 + dz3 * dz3;
+                    if (fminf(fminf(d0, d1), fminf(d2, d3)) > rej_r2) {
+                        continue;
                     }
-                }
-                if (!defer_ambig) {
-                    if constexpr (HalfList) {
-                        const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
-                        if (pos < static_cast<unsigned long long>(out_cap)) {
-                            write_soa_edge_vals<T>(params, s, t, zshift, d_out, dist_out, pos,
-                                                   out_source, out_target, nullptr, out_vectors,
-                                                   out_distances, bad_shift);
-                        } else {
-                            atomicExch(&status[3], 1ULL);
-                            break;
-                        }
-                    } else {
-                        const unsigned long long pos = warp_atomic_add(&status[2], 2ULL);
-                        if (pos + 1ULL < static_cast<unsigned long long>(out_cap)) {
-                            write_soa_pair_vals<T>(params, s, t, zshift, d_out, dist_out, pos,
-                                                   out_source, out_target, nullptr, out_vectors,
-                                                   out_distances, bad_shift);
-                        } else {
-                            atomicExch(&status[3], 1ULL);
-                            break;
-                        }
-                    }
-                } else {
-                    const unsigned long long pos = warp_atomic_add(&status[1], 1ULL);
-                    if (pos < static_cast<unsigned long long>(ambig_cap)) {
-                        ambig_out[pos] = AmbiguousPair{s, t, {0, 0, 0}, HalfList ? 0U : 1U};
-                    } else {
-                        atomicExch(&status[3], 1ULL);
+                    const int32_t t = t_base + j;
+                    if (d0 <= rej_r2 && !handle_hit(s_idx[0], t, d0)) {
                         break;
+                    }
+                    if (d1 <= rej_r2 && !handle_hit(s_idx[1], t, d1)) {
+                        break;
+                    }
+                    if (d2 <= rej_r2 && !handle_hit(s_idx[2], t, d2)) {
+                        break;
+                    }
+                    if (d3 <= rej_r2 && !handle_hit(s_idx[3], t, d3)) {
+                        break;
+                    }
+                }
+            } else {
+                for (int u = 0; u < kBfSPerThread; ++u) {
+                    const int32_t s = s_idx[u];
+                    if (s >= count) {
+                        continue;
+                    }
+                    const int j_start = diag ? (u * kBfThreads + tx + 1) : 0;
+                    for (int j = j_start; j < t_len; ++j) {
+                        const float dx = tx_sh[j] - sx[u];
+                        const float dy = ty_sh[j] - sy[u];
+                        const float dz = tz_sh[j] - sz[u];
+                        const float d2 = dx * dx + dy * dy + dz * dz;
+                        if (d2 <= rej_r2 && !handle_hit(s, t_base + j, d2)) {
+                            break;
+                        }
                     }
                 }
             }
@@ -520,7 +575,7 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
     float tc_acc_r2 = -1.0f;
 
     if (!use_tc) {
-        const double max_err = 0x1p-22 * max_abs + 0x1p-115;
+        const double max_err = 0x1p-24 * max_abs + 0x1p-140;
         float r_pad_f = 0.0f;
         if (!build_fp32_screen_params(max_err, max_abs, options.cutoff, r_pad_f, sp.fast_fp32,
                                       sp.fast_reject_r2, sp.fast_accept_r2) ||
@@ -609,13 +664,13 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
         const int32_t num_t_groups = (num_tiles + kBfTGroup - 1) / kBfTGroup;
         const dim3 grid(static_cast<unsigned>(num_t_groups), static_cast<unsigned>(num_tiles));
         if (options.half_list) {
-            brute_force_0p_tiled_kernel<T, true><<<grid, kBfTile, 0, stream>>>(
+            brute_force_0p_tiled_kernel<T, true><<<grid, kBfThreads, 0, stream>>>(
                 d_pos_ptr, d_fmid.data(), static_cast<int64_t>(count), num_tiles, sp,
                 d_out_source.data(), d_out_target.data(), d_out_vectors.data(),
                 d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
                 d_bad_shift.data());
         } else {
-            brute_force_0p_tiled_kernel<T, false><<<grid, kBfTile, 0, stream>>>(
+            brute_force_0p_tiled_kernel<T, false><<<grid, kBfThreads, 0, stream>>>(
                 d_pos_ptr, d_fmid.data(), static_cast<int64_t>(count), num_tiles, sp,
                 d_out_source.data(), d_out_target.data(), d_out_vectors.data(),
                 d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
