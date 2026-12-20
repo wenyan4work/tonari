@@ -87,6 +87,11 @@ Switch back to CPU-only with `uv sync --locked --reinstall-package tonari`.
 
 ## Verification, linting, and benchmarks
 
+The test suite is organized into two sets:
+
+1. **Verification suite** (`tests/verification/`, `tests/native/`): fast, complete correctness checks covering exact `<` cutoff semantics on FP32/FP64 inputs, triclinic/skew/non-reduced cells, 0P/1P/2P/3P periodicity, full `(structure, source, target, shift)` keys, zero duplicates, budgets, and independent `exact_reference`, `pymatgen`, and SciPy `cKDTree` oracles.
+2. **Performance benchmark suite** (`benchmarks/suite.py`, `benchmarks/compare.py`, `tests/benchmarks/`): scaling and sensitivity benchmarks across power-of-two point counts from `65536` to `65536*1024`, distributions, unit cell shapes, partial periodicity, search parameters, and algorithms, with full-key verification against `cKDTree` and automatic host/GPU OOM detection and skipping.
+
 ```sh
 uv lock --check
 uv run --locked --no-sync pre-commit run --all-files
@@ -95,9 +100,11 @@ uv run --locked --no-sync pytest -q -m "not cuda"
 bash scripts/check_native.sh cpu
 ```
 
-Run the example and timing comparison against SciPy `cKDTree` and `pymatgen`:
+Run the example, benchmark suite, or single-case comparison:
 
 ```sh
 uv run --locked --no-sync python -m examples.point_cloud
+uv run --locked --no-sync python -m benchmarks.suite --profile standard --threads 1 4 8
+uv run --locked --no-sync pytest -q -m "benchmark and not cuda"
 uv run --locked --no-sync python -m benchmarks.compare --points 32 --threads 1 --reference both
 ```

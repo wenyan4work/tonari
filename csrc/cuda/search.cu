@@ -9,12 +9,15 @@
 
 #include <cub/block/block_reduce.cuh>
 #include <cub/device/device_radix_sort.cuh>
+#include <cub/device/device_run_length_encode.cuh>
+#include <cub/device/device_scan.cuh>
 #include <cub/device/device_select.cuh>
 #include <cuda/iterator>
 #include <cuda/std/tuple>
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <exception>
 #include <limits>
@@ -50,6 +53,20 @@ void check(cudaError_t status, const char* operation) {
     }
 }
 
+Interval fast_add_interval(Interval a, Interval b) noexcept {
+    constexpr long double kSafe = 0x1p400L;
+    if (std::isfinite(a.lo) && std::isfinite(a.hi) && std::isfinite(b.lo) && std::isfinite(b.hi) &&
+        std::abs(a.lo) <= kSafe && std::abs(a.hi) <= kSafe && std::abs(b.lo) <= kSafe &&
+        std::abs(b.hi) <= kSafe) {
+        const long double lo = a.lo + b.lo;
+        const long double hi = a.hi + b.hi;
+        constexpr long double kEps = 0x1p-51L;
+        constexpr long double kSub = 0x1p-1000L;
+        return {lo - (kEps * std::abs(lo) + kSub), hi + (kEps * std::abs(hi) + kSub)};
+    }
+    return a + b;
+}
+
 class DeviceScope {
     int previous_{};
     bool restore_ = false;
@@ -65,14 +82,17 @@ public:
     }
     DeviceScope(const DeviceScope&) = delete;
     ~DeviceScope() {
-        if (restore_)
+        if (restore_) {
             cudaSetDevice(previous_);
+        }
     }
 };
 
 struct DeviceStorage {
     uint64_t active = 0;
     uint64_t& peak;
+    cudaStream_t stream = nullptr;
+    bool use_async_pool = false;
 };
 
 template <class T> class DeviceBuffer {
@@ -82,21 +102,31 @@ template <class T> class DeviceBuffer {
 
 public:
     DeviceBuffer(DeviceStorage& storage, size_t count) : storage_(storage) {
-        if (count == 0)
+        if (count == 0) {
             return;
+        }
         require_search(count <= std::numeric_limits<size_t>::max() / sizeof(T),
                        "CUDA allocation byte count exceeds checked range");
         bytes_ = count * sizeof(T);
         require_search(bytes_ <= std::numeric_limits<uint64_t>::max() - storage_.active,
                        "CUDA aggregate allocation exceeds checked range");
-        check(cudaMalloc(&data_, bytes_), "allocate CUDA search buffer");
+        if (storage_.use_async_pool) {
+            check(cudaMallocAsync(&data_, bytes_, storage_.stream), "allocate CUDA search buffer");
+        } else {
+            check(cudaMalloc(&data_, bytes_), "allocate CUDA search buffer");
+        }
         storage_.active += bytes_;
         storage_.peak = std::max(storage_.peak, storage_.active);
     }
     DeviceBuffer(const DeviceBuffer&) = delete;
     ~DeviceBuffer() {
-        if (data_ != nullptr)
-            cudaFree(data_);
+        if (data_ != nullptr) {
+            if (storage_.use_async_pool) {
+                cudaFreeAsync(data_, storage_.stream);
+            } else {
+                cudaFree(data_);
+            }
+        }
         storage_.active -= bytes_;
     }
     T* data() const { return data_; }
@@ -104,17 +134,19 @@ public:
 };
 
 template <class T> void upload(T* destination, std::span<const T> source, cudaStream_t stream) {
-    if (!source.empty())
+    if (!source.empty()) {
         check(cudaMemcpyAsync(destination, source.data(), source.size_bytes(),
                               cudaMemcpyHostToDevice, stream),
               "stage CUDA search inputs");
+    }
 }
 
 template <class T> void download(std::span<T> destination, const T* source, cudaStream_t stream) {
-    if (!destination.empty())
+    if (!destination.empty()) {
         check(cudaMemcpyAsync(destination.data(), source, destination.size_bytes(),
                               cudaMemcpyDeviceToHost, stream),
               "read CUDA search output");
+    }
 }
 
 void finish(cudaStream_t stream) {
@@ -130,14 +162,16 @@ public:
     explicit StreamOnError(cudaStream_t stream) : stream_(stream) {}
     StreamOnError(const StreamOnError&) = delete;
     ~StreamOnError() {
-        if (std::uncaught_exceptions() > exception_count_)
+        if (std::uncaught_exceptions() > exception_count_) {
             cudaStreamSynchronize(stream_);
+        }
     }
 };
 
 template <class T> void require_host(std::span<const T> input) {
-    if (input.empty())
+    if (input.empty()) {
         return;
+    }
     cudaPointerAttributes attributes{};
     check(cudaPointerGetAttributes(&attributes, input.data()), "inspect CUDA host input");
     require_input(attributes.type == cudaMemoryTypeHost ||
@@ -158,8 +192,9 @@ void validate_execution(CudaExecution execution) {
 template <class T>
 std::span<const T> stage_positions(std::span<const T> input, std::vector<T>& host,
                                    CudaExecution execution) {
-    if (input.empty())
+    if (input.empty()) {
         return input;
+    }
     switch (execution.positions) {
     case PositionMemory::host:
         require_host(input);
@@ -191,8 +226,15 @@ struct TargetImage {
     int64_t image[3];
 };
 
+struct Float3 {
+    float x, y, z;
+};
+
 struct Bin {
     int64_t cell[3];
+    __host__ __device__ bool operator==(const Bin& other) const {
+        return cell[0] == other.cell[0] && cell[1] == other.cell[1] && cell[2] == other.cell[2];
+    }
 };
 
 struct BinDecomposer {
@@ -218,19 +260,60 @@ struct SearchView {
     const Atom* sources;
     const Atom* targets;
     const TargetImage* nodes;
+    const Float3* source_fmid;
+    const Float3* node_fmid;
     const Bin* sorted_bins;
     const int64_t* sorted_nodes;
+    const Bin* unique_bins;
+    const int* run_offsets;
+    const int* run_lengths;
+    const int* hash_table;
+    uint32_t hash_mask;
     const Query* queries;
     int64_t node_count;
     double cell[9];
     double cutoff;
+    float fast_reject_r2;
+    float fast_accept_r2;
+    bool fast_fp32;
     bool half, self;
 };
 
+__device__ __forceinline__ uint32_t hash_bin_u32(int64_t x, int64_t y, int64_t z) {
+    uint64_t h = static_cast<uint64_t>(x) * 0x9e3779b97f4a7c15ULL;
+    h ^= static_cast<uint64_t>(y) * 0xbf58476d1ce4e5b9ULL;
+    h ^= static_cast<uint64_t>(z) * 0x94d049bb133111ebULL;
+    h ^= h >> 30U;
+    h *= 0xbf58476d1ce4e5b9ULL;
+    h ^= h >> 27U;
+    return static_cast<uint32_t>(h);
+}
+
+__global__ void iota_nodes(int64_t* out, int64_t count) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        out[i] = i;
+    }
+}
+
+__global__ void insert_hash_table(const Bin* unique_bins, const int* num_runs_ptr, int* table,
+                                  uint32_t mask) {
+    const int num_runs = *num_runs_ptr;
+    for (int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); idx < num_runs;
+         idx += static_cast<int>(blockDim.x * gridDim.x)) {
+        const Bin b = unique_bins[idx];
+        uint32_t slot = hash_bin_u32(b.cell[0], b.cell[1], b.cell[2]) & mask;
+        while (atomicCAS(&table[slot], -1, idx) != -1) {
+            slot = (slot + 1U) & mask;
+        }
+    }
+}
+
 __device__ bool less(Bin a, Bin b) {
     for (int axis = 0; axis < 3; ++axis) {
-        if (a.cell[axis] != b.cell[axis])
+        if (a.cell[axis] != b.cell[axis]) {
             return a.cell[axis] < b.cell[axis];
+        }
     }
     return false;
 }
@@ -240,18 +323,21 @@ __device__ int64_t lower_bound(SearchView search, Bin key) {
     int64_t high = search.node_count;
     while (low < high) {
         const int64_t middle = low + (high - low) / 2;
-        if (less(search.sorted_bins[middle], key))
+        if (less(search.sorted_bins[middle], key)) {
             low = middle + 1;
-        else
+        } else {
             high = middle;
+        }
     }
     return low;
 }
 
 __device__ bool contains(Query query, Bin key) {
-    for (int axis = 0; axis < 3; ++axis)
-        if (key.cell[axis] < query.lo.cell[axis] || key.cell[axis] > query.hi.cell[axis])
+    for (int axis = 0; axis < 3; ++axis) {
+        if (key.cell[axis] < query.lo.cell[axis] || key.cell[axis] > query.hi.cell[axis]) {
             return false;
+        }
+    }
     return true;
 }
 
@@ -263,8 +349,9 @@ __device__ void visit_ranges(SearchView search, int64_t source, Visit visit) {
     }
     const Query query = search.queries[source];
     double volume = 1;
-    for (int axis = 0; axis < 3; ++axis)
+    for (int axis = 0; axis < 3; ++axis) {
         volume *= static_cast<double>(query.hi.cell[axis] - query.lo.cell[axis] + 1);
+    }
     if (volume > 128 || volume > search.node_count) {
         // A wide uncertainty range can cover many empty bins. Search the
         // occupied x slab, then prune y and z per node in the classifier.
@@ -274,14 +361,26 @@ __device__ void visit_ranges(SearchView search, int64_t source, Visit visit) {
         visit(begin, end, true);
         return;
     }
-    for (int64_t x = query.lo.cell[0]; x <= query.hi.cell[0]; ++x)
-        for (int64_t y = query.lo.cell[1]; y <= query.hi.cell[1]; ++y)
+    for (int64_t x = query.lo.cell[0]; x <= query.hi.cell[0]; ++x) {
+        for (int64_t y = query.lo.cell[1]; y <= query.hi.cell[1]; ++y) {
             for (int64_t z = query.lo.cell[2]; z <= query.hi.cell[2]; ++z) {
-                const int64_t begin = lower_bound(search, {{x, y, z}});
-                const int64_t end = lower_bound(search, {{x, y, z + 1}});
-                if (begin != end)
-                    visit(begin, end, false);
+                uint32_t slot = hash_bin_u32(x, y, z) & search.hash_mask;
+                while (true) {
+                    const int run = search.hash_table[slot];
+                    if (run < 0) {
+                        break;
+                    }
+                    const Bin b = search.unique_bins[run];
+                    if (b.cell[0] == x && b.cell[1] == y && b.cell[2] == z) {
+                        const int64_t begin = search.run_offsets[run];
+                        visit(begin, begin + search.run_lengths[run], false);
+                        break;
+                    }
+                    slot = (slot + 1U) & search.hash_mask;
+                }
             }
+        }
+    }
 }
 
 __global__ void count_slots(SearchView search, int64_t first, int64_t rows, int64_t* counts) {
@@ -296,8 +395,9 @@ __global__ void count_slots(SearchView search, int64_t first, int64_t rows, int6
 
 __device__ void public_shift(const Atom& source, const Atom& target, const TargetImage& image,
                              int64_t (&shift)[3]) {
-    for (int axis = 0; axis < 3; ++axis)
+    for (int axis = 0; axis < 3; ++axis) {
         shift[axis] = image.image[axis] + source.wrap[axis] - target.wrap[axis];
+    }
 }
 
 __global__ void classify(SearchView search, int64_t first_source, const int* offsets,
@@ -305,6 +405,8 @@ __global__ void classify(SearchView search, int64_t first_source, const int* off
                          int* candidate_count) {
     const int64_t source_index = first_source + blockIdx.x;
     const Atom& source = search.sources[source_index];
+    const Float3 sm =
+        search.fast_fp32 ? search.source_fmid[source_index] : Float3{0.0f, 0.0f, 0.0f};
     const int output_start = offsets[blockIdx.x];
     const int output_end = offsets[blockIdx.x + 1];
     int64_t ordinal = 0;
@@ -316,8 +418,9 @@ __global__ void classify(SearchView search, int64_t first_source, const int* off
             const int slot = output_start + static_cast<int>(ordinal + index - row_slice);
             decisions[slot] = Decision::reject;
             if (check_bin &&
-                !contains(search.queries[source_index], search.sorted_bins[begin + index]))
+                !contains(search.queries[source_index], search.sorted_bins[begin + index])) {
                 continue;
+            }
             const int64_t node_index =
                 search.sorted_nodes == nullptr ? begin + index : search.sorted_nodes[begin + index];
             const TargetImage& node = search.nodes[node_index];
@@ -326,13 +429,28 @@ __global__ void classify(SearchView search, int64_t first_source, const int* off
             public_shift(source, target, node, shift);
             using namespace tonari::detail;
             if (is_zero_shift_self_pair(source.id, target.id, shift)) {
-                if (!search.self)
+                if (!search.self) {
                     continue;
+                }
             } else if (search.half && !is_canonical_half_pair(source.id, target.id, shift)) {
                 continue;
             }
             ++visited;
             slots[slot] = {source_index, node_index};
+            if (search.fast_fp32) {
+                const Float3 tm = search.node_fmid[node_index];
+                const float dx = tm.x - sm.x;
+                const float dy = tm.y - sm.y;
+                const float dz = tm.z - sm.z;
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 > search.fast_reject_r2) {
+                    continue;
+                }
+                if (d2 < search.fast_accept_r2) {
+                    decisions[slot] = Decision::accept;
+                    continue;
+                }
+            }
             decisions[slot] =
                 filter(source.position, target.position, search.cell, shift, search.cutoff);
         }
@@ -341,8 +459,9 @@ __global__ void classify(SearchView search, int64_t first_source, const int* off
     using BlockReduce = cub::BlockReduce<int, threads>;
     __shared__ BlockReduce::TempStorage workspace;
     const int total = BlockReduce(workspace).Sum(visited);
-    if (threadIdx.x == 0)
+    if (threadIdx.x == 0) {
         atomicAdd(candidate_count, total);
+    }
 }
 
 struct Match {
@@ -369,37 +488,217 @@ __global__ void refine(SearchView search, const Candidate* slots, Decision* deci
     }
 }
 
+__device__ __forceinline__ double fast_or_exact_displacement(const double* source,
+                                                             const double* target,
+                                                             const double* cell,
+                                                             const int64_t (&shift)[3], int axis) {
+    double lo = __dsub_rd(target[axis], source[axis]);
+    double hi = __dsub_ru(target[axis], source[axis]);
+    for (int row = 0; row < 3; ++row) {
+        if (shift[row] != 0) {
+            const double factor = static_cast<double>(shift[row]);
+            lo = __fma_rd(factor, cell[3 * row + axis], lo);
+            hi = __fma_ru(factor, cell[3 * row + axis], hi);
+        }
+    }
+    if (isfinite(lo) && isfinite(hi)) {
+        const double mag = fmax(fabs(lo), fabs(hi));
+        if (lo == hi || fabs(hi - lo) <= 0x1p-46 * mag) {
+            return 0.5 * (lo + hi);
+        }
+    }
+    return as_double(displacement(source, target, cell, shift, axis));
+}
+
+__device__ __forceinline__ void emit_edge_output(SearchView search, Candidate work, int index,
+                                                 PackedEdge* output, double* vectors,
+                                                 double* distances, int* bad_shift) {
+    const TargetImage& image = search.nodes[work.target];
+    const Atom& source = search.sources[work.source];
+    const Atom& target = search.targets[image.atom];
+    int64_t shift[3];
+    public_shift(source, target, image, shift);
+    PackedEdge edge{source.id, target.id, {}};
+    bool valid = true;
+    for (int axis = 0; axis < 3; ++axis) {
+        if (shift[axis] < INT32_MIN || shift[axis] > INT32_MAX) {
+            valid = false;
+        } else {
+            edge.shift[axis] = static_cast<int32_t>(shift[axis]);
+        }
+    }
+    if (!valid) {
+        atomicExch(bad_shift, 1);
+    }
+    output[index] = edge;
+    if (vectors != nullptr || distances != nullptr) {
+        double d[3];
+        for (int axis = 0; axis < 3; ++axis) {
+            d[axis] = fast_or_exact_displacement(source.position, target.position, search.cell,
+                                                 shift, axis);
+            if (vectors != nullptr) {
+                vectors[3 * index + axis] = d[axis];
+            }
+        }
+        if (distances != nullptr) {
+            const double max_abs = fmax(fabs(d[0]), fmax(fabs(d[1]), fabs(d[2])));
+            if (max_abs == 0.0) {
+                distances[index] = 0.0;
+            } else if (max_abs >= 0x1p-400 && max_abs <= 0x1p400) {
+                distances[index] = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
+            } else {
+                distances[index] = hypot(hypot(d[0], d[1]), d[2]);
+            }
+        }
+    }
+}
+
 __global__ void fill(SearchView search, const Candidate* slots, const int* accepted, int count,
                      PackedEdge* output, double* vectors, double* distances, int* bad_shift) {
     for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
          index += blockDim.x * gridDim.x) {
-        const Candidate work = slots[accepted[index]];
+        emit_edge_output(search, slots[accepted[index]], index, output, vectors, distances,
+                         bad_shift);
+    }
+}
+
+__global__ void fill_direct(SearchView search, const Candidate* accepted, int count,
+                            PackedEdge* output, double* vectors, double* distances,
+                            int* bad_shift) {
+    for (int index = blockIdx.x * blockDim.x + threadIdx.x; index < count;
+         index += blockDim.x * gridDim.x) {
+        emit_edge_output(search, accepted[index], index, output, vectors, distances, bad_shift);
+    }
+}
+
+// One thread per source atom probes its exact 3x3x3 bin neighborhood via the
+// GPU hash table, evaluates fast FP32 + directed FP64 screens in registers,
+// and directly appends accepted/ambiguous pairs without materializing rejected
+// candidates. Overflow sets status[3] so the caller retries via the tiled path.
+__global__ void classify_cell_direct(SearchView search, int64_t first_source, int64_t batch_sources,
+                                     Candidate* accepted_out, int accepted_cap,
+                                     Candidate* ambiguous_out, int ambiguous_cap,
+                                     unsigned long long* status) {
+    int visited = 0;
+    const int64_t local_idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (local_idx < batch_sources) {
+        const int64_t source_index = first_source + local_idx;
+        const Query query = search.queries[source_index];
+        double volume = 1.0;
+        for (int axis = 0; axis < 3; ++axis) {
+            volume *= static_cast<double>(query.hi.cell[axis] - query.lo.cell[axis] + 1);
+        }
+        if (volume > 128.0 || volume > static_cast<double>(search.node_count)) {
+            atomicExch(&status[3], 1ULL);
+        } else {
+            const Atom source = search.sources[source_index];
+            const Float3 sm =
+                search.fast_fp32 ? search.source_fmid[source_index] : Float3{0.0f, 0.0f, 0.0f};
+            bool aborted = false;
+            for (int64_t x = query.lo.cell[0]; x <= query.hi.cell[0] && !aborted; ++x) {
+                for (int64_t y = query.lo.cell[1]; y <= query.hi.cell[1] && !aborted; ++y) {
+                    for (int64_t z = query.lo.cell[2]; z <= query.hi.cell[2] && !aborted; ++z) {
+                        uint32_t slot = hash_bin_u32(x, y, z) & search.hash_mask;
+                        while (true) {
+                            const int run = search.hash_table[slot];
+                            if (run < 0) {
+                                break;
+                            }
+                            const Bin b = search.unique_bins[run];
+                            if (b.cell[0] == x && b.cell[1] == y && b.cell[2] == z) {
+                                const int64_t begin = search.run_offsets[run];
+                                const int64_t end = begin + search.run_lengths[run];
+                                for (int64_t idx = begin; idx < end; ++idx) {
+                                    const int64_t node_index = search.sorted_nodes[idx];
+                                    const TargetImage node = search.nodes[node_index];
+                                    const Atom target = search.targets[node.atom];
+                                    int64_t shift[3];
+                                    public_shift(source, target, node, shift);
+                                    using namespace tonari::detail;
+                                    if (is_zero_shift_self_pair(source.id, target.id, shift)) {
+                                        if (!search.self) {
+                                            continue;
+                                        }
+                                    } else if (search.half && !is_canonical_half_pair(
+                                                                  source.id, target.id, shift)) {
+                                        continue;
+                                    }
+                                    ++visited;
+                                    Decision dec = Decision::reject;
+                                    if (search.fast_fp32) {
+                                        const Float3 tm = search.node_fmid[node_index];
+                                        const float dx = tm.x - sm.x;
+                                        const float dy = tm.y - sm.y;
+                                        const float dz = tm.z - sm.z;
+                                        const float d2 = dx * dx + dy * dy + dz * dz;
+                                        if (d2 > search.fast_reject_r2) {
+                                            continue;
+                                        }
+                                        if (d2 < search.fast_accept_r2) {
+                                            dec = Decision::accept;
+                                        } else {
+                                            dec = filter(source.position, target.position,
+                                                         search.cell, shift, search.cutoff);
+                                        }
+                                    } else {
+                                        dec = filter(source.position, target.position, search.cell,
+                                                     shift, search.cutoff);
+                                    }
+                                    if (dec == Decision::accept) {
+                                        const unsigned long long pos = atomicAdd(&status[2], 1ULL);
+                                        if (pos < static_cast<unsigned long long>(accepted_cap)) {
+                                            accepted_out[pos] = {source_index, node_index};
+                                        } else {
+                                            atomicExch(&status[3], 1ULL);
+                                            aborted = true;
+                                            break;
+                                        }
+                                    } else if (dec == Decision::ambiguous) {
+                                        const unsigned long long pos = atomicAdd(&status[1], 1ULL);
+                                        if (pos < static_cast<unsigned long long>(ambiguous_cap)) {
+                                            ambiguous_out[pos] = {source_index, node_index};
+                                        } else {
+                                            atomicExch(&status[3], 1ULL);
+                                            aborted = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                break;
+                            }
+                            slot = (slot + 1U) & search.hash_mask;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    using BlockReduce = cub::BlockReduce<int, threads>;
+    __shared__ BlockReduce::TempStorage workspace;
+    const int total = BlockReduce(workspace).Sum(visited);
+    if (threadIdx.x == 0 && total > 0) {
+        atomicAdd(&status[0], static_cast<unsigned long long>(total));
+    }
+}
+
+__global__ void refine_direct(SearchView search, const Candidate* ambiguous, int count,
+                              Candidate* accepted_out, int accepted_cap,
+                              unsigned long long* status) {
+    for (int idx = blockIdx.x * blockDim.x + threadIdx.x; idx < count;
+         idx += blockDim.x * gridDim.x) {
+        const Candidate work = ambiguous[idx];
         const TargetImage& image = search.nodes[work.target];
         const Atom& source = search.sources[work.source];
         const Atom& target = search.targets[image.atom];
         int64_t shift[3];
         public_shift(source, target, image, shift);
-        PackedEdge edge{source.id, target.id, {}};
-        bool valid = true;
-        for (int axis = 0; axis < 3; ++axis) {
-            if (shift[axis] < INT32_MIN || shift[axis] > INT32_MAX)
-                valid = false;
-            else
-                edge.shift[axis] = static_cast<int32_t>(shift[axis]);
-        }
-        if (!valid)
-            atomicExch(bad_shift, 1);
-        output[index] = edge;
-        if (vectors != nullptr || distances != nullptr) {
-            double d[3];
-            for (int axis = 0; axis < 3; ++axis) {
-                d[axis] = as_double(
-                    displacement(source.position, target.position, search.cell, shift, axis));
-                if (vectors != nullptr)
-                    vectors[3 * index + axis] = d[axis];
+        if (exact_inside(source.position, target.position, search.cell, shift, search.cutoff)) {
+            const unsigned long long pos = atomicAdd(&status[2], 1ULL);
+            if (pos < static_cast<unsigned long long>(accepted_cap)) {
+                accepted_out[pos] = work;
+            } else {
+                atomicExch(&status[3], 1ULL);
             }
-            if (distances != nullptr)
-                distances[index] = hypot(hypot(d[0], d[1]), d[2]);
         }
     }
 }
@@ -408,67 +707,21 @@ struct PreparedSearch {
     std::vector<Atom> sources;
     std::vector<Atom> separate_targets;
     std::vector<TargetImage> images;
+    std::vector<Float3> source_fmid;
+    std::vector<Float3> node_fmid;
     std::vector<Bin> bins;
     std::vector<Query> queries;
     std::array<double, 9> cell{};
+    float fast_reject_r2 = 0.0f;
+    float fast_accept_r2 = -1.0f;
+    bool fast_fp32 = false;
     bool shared_atoms = false;
-};
-
-class CellIndex {
-    PreparedSearch& prepared_;
-    std::vector<PositionBounds> wrapped_sources_;
-    std::array<long double, 3> uncertainty_{};
-    double cutoff_;
-
-public:
-    CellIndex(PreparedSearch& prepared, double cutoff, bool enabled)
-        : prepared_(prepared), cutoff_(cutoff) {
-        if (enabled) {
-            prepared_.bins.reserve(prepared_.images.capacity());
-            wrapped_sources_.reserve(prepared_.sources.capacity());
-        }
-    }
-
-    void add_source(const PositionBounds& bounds) { wrapped_sources_.push_back(bounds); }
-
-    void add_target(PositionBounds bounds, const int64_t* image) {
-        Bin bin{};
-        for (int axis = 0; axis < 3; ++axis) {
-            for (int row = 0; row < 3; ++row) {
-                if (image[row] != 0) {
-                    bounds[axis] = bounds[axis] + Interval(static_cast<long double>(image[row])) *
-                                                      Interval(prepared_.cell[3 * row + axis]);
-                }
-            }
-            const Interval position = bounds[axis];
-            uncertainty_[axis] =
-                std::max(uncertainty_[axis], detail::up(position.hi - position.lo));
-            bin.cell[axis] = clamped_bin_floor(position.lo, cutoff_);
-        }
-        prepared_.bins.push_back(bin);
-    }
-
-    void finish() {
-        prepared_.queries.reserve(wrapped_sources_.size());
-        for (const PositionBounds& bounds : wrapped_sources_) {
-            Query query{};
-            for (int axis = 0; axis < 3; ++axis) {
-                // A target with |D_axis| < cutoff has a lower bound within
-                // the source interval expanded by cutoff and its uncertainty.
-                const Interval reach =
-                    bounds[axis] + Interval(-cutoff_, cutoff_) + Interval(-uncertainty_[axis], 0);
-                query.lo.cell[axis] = clamped_bin_floor(reach.lo, cutoff_) - 1;
-                query.hi.cell[axis] = clamped_bin_floor(reach.hi, cutoff_) + 1;
-            }
-            prepared_.queries.push_back(query);
-        }
-    }
 };
 
 bool choose_cells(const SearchOptions& options, size_t sources, size_t nodes) {
     switch (options.algorithm) {
     case Algorithm::automatic:
-        return sources != 0 && nodes > 16384 / sources;
+        return sources != 0 && nodes > 131072 / sources;
     case Algorithm::brute_force:
     case Algorithm::experimental_tensor_core:
         return false;
@@ -476,6 +729,119 @@ bool choose_cells(const SearchOptions& options, size_t sources, size_t nodes) {
         return true;
     }
     throw InputError("invalid search algorithm");
+}
+
+void build_fast_fp32(PreparedSearch& prepared, const std::vector<PositionBounds>& src_bounds,
+                     const std::vector<PositionBounds>& node_bounds, double cutoff) {
+    if (src_bounds.empty() || node_bounds.empty()) {
+        return;
+    }
+    constexpr long double kSafe = 0x1p38L;
+    if (!std::isfinite(cutoff) || cutoff < 0x1p-38 || cutoff > 0x1p38) {
+        return;
+    }
+    std::array<double, 3> origin{};
+    for (int c = 0; c < 3; ++c) {
+        const Interval iv = src_bounds[0][c];
+        if (!detail::finite(iv) || std::abs(iv.lo) > kSafe || std::abs(iv.hi) > kSafe) {
+            return;
+        }
+        origin[c] = static_cast<double>(0.5L * (iv.lo + iv.hi));
+    }
+    prepared.source_fmid.resize(src_bounds.size());
+    prepared.node_fmid.resize(node_bounds.size());
+    double max_err = 0.0;
+    double max_mag = cutoff;
+    auto encode = [&](const std::vector<PositionBounds>& bounds, std::vector<Float3>& out) -> bool {
+        for (size_t i = 0; i < bounds.size(); ++i) {
+            float coords[3];
+            for (int c = 0; c < 3; ++c) {
+                const Interval iv = bounds[i][c];
+                if (!detail::finite(iv)) {
+                    return false;
+                }
+                const Interval shifted = fast_add_interval(iv, Interval(-origin[c]));
+                if (!detail::finite(shifted) || std::abs(shifted.lo) > kSafe ||
+                    std::abs(shifted.hi) > kSafe) {
+                    return false;
+                }
+                const float f = static_cast<float>(0.5L * (shifted.lo + shifted.hi));
+                if (!std::isfinite(f)) {
+                    return false;
+                }
+                coords[c] = f;
+                const auto fd = static_cast<long double>(f);
+                const double span = static_cast<double>(
+                    std::max(std::abs(shifted.hi - fd), std::abs(fd - shifted.lo)));
+                const double scale = std::abs(static_cast<double>(shifted.lo)) +
+                                     std::abs(static_cast<double>(shifted.hi));
+                const double err = span * (1.0 + 0x1p-48) + 0x1p-48 * scale + 0x1p-120;
+                max_err = std::max(max_err, err);
+                max_mag = std::max(max_mag, std::abs(static_cast<double>(f)));
+            }
+            out[i] = Float3{coords[0], coords[1], coords[2]};
+        }
+        return true;
+    };
+    if (!encode(src_bounds, prepared.source_fmid) || !encode(node_bounds, prepared.node_fmid)) {
+        prepared.source_fmid.clear();
+        prepared.node_fmid.clear();
+        return;
+    }
+    const double err = 4.0 * max_err + 64.0 * 0x1p-23 * (max_mag + cutoff) + 0x1p-110;
+    if (!std::isfinite(err) || err >= 0.25 * cutoff) {
+        prepared.source_fmid.clear();
+        prepared.node_fmid.clear();
+        return;
+    }
+    const double r_hi = cutoff + err;
+    const double r_lo = cutoff - err;
+    const double rej = r_hi * r_hi * (1.0 + 0x1p-18) + 0x1p-110;
+    const double acc = std::max(0.0, r_lo * r_lo * (1.0 - 0x1p-18) - 0x1p-110);
+    if (!std::isfinite(rej) || !std::isfinite(acc) || rej > 1e35) {
+        prepared.source_fmid.clear();
+        prepared.node_fmid.clear();
+        return;
+    }
+    const float f_rej =
+        std::nextafter(static_cast<float>(rej), std::numeric_limits<float>::infinity());
+    const float f_acc =
+        std::nextafter(static_cast<float>(acc), -std::numeric_limits<float>::infinity());
+    if (!std::isfinite(f_rej) || !std::isfinite(f_acc)) {
+        prepared.source_fmid.clear();
+        prepared.node_fmid.clear();
+        return;
+    }
+    prepared.fast_reject_r2 = f_rej;
+    prepared.fast_accept_r2 = f_acc;
+    prepared.fast_fp32 = true;
+}
+
+void build_cell_index(PreparedSearch& prepared, const std::vector<PositionBounds>& src_bounds,
+                      const std::vector<PositionBounds>& node_bounds, double cutoff) {
+    std::array<long double, 3> uncertainty{};
+    prepared.bins.resize(node_bounds.size());
+    for (size_t i = 0; i < node_bounds.size(); ++i) {
+        Bin bin{};
+        for (int axis = 0; axis < 3; ++axis) {
+            const Interval pos = node_bounds[i][axis];
+            uncertainty[axis] = std::max(uncertainty[axis], detail::up(pos.hi - pos.lo));
+            bin.cell[axis] = clamped_bin_floor(pos.lo, cutoff);
+        }
+        prepared.bins[i] = bin;
+    }
+    prepared.queries.resize(src_bounds.size());
+    for (size_t i = 0; i < src_bounds.size(); ++i) {
+        Query query{};
+        for (int axis = 0; axis < 3; ++axis) {
+            const Interval reach =
+                fast_add_interval(fast_add_interval(src_bounds[i][axis], Interval(-cutoff, cutoff)),
+                                  Interval(-uncertainty[axis], 0));
+            query.lo.cell[axis] = clamped_bin_floor(reach.lo, cutoff);
+            query.hi.cell[axis] = clamped_bin_floor(reach.hi, cutoff);
+        }
+        prepared.queries[i] = query;
+    }
 }
 
 template <class T>
@@ -518,12 +884,18 @@ PreparedSearch prepare_explicit(ExplicitImages<T> input, const SearchOptions& op
     prepared.separate_targets.reserve(input.target_ids.size());
     prepared.images.reserve(input.target_ids.size());
     const bool use_cells = choose_cells(options, input.source_ids.size(), input.target_ids.size());
-    CellIndex index(prepared, options.cutoff, use_cells);
+    const bool need_bounds = use_cells || options.algorithm != Algorithm::experimental_tensor_core;
+    std::vector<PositionBounds> src_bounds;
+    std::vector<PositionBounds> node_bounds;
+    if (need_bounds) {
+        src_bounds.reserve(input.source_ids.size());
+        node_bounds.reserve(input.target_ids.size());
+    }
     for (size_t row = 0; row < input.source_ids.size(); ++row) {
         const int64_t id = input.source_ids[row];
         const Atom atom = make_atom(input.sources, row, id, input.source_wraps.data() + 3 * row);
-        if (use_cells) {
-            index.add_source(wrap_atom(atom, prepared.cell));
+        if (need_bounds) {
+            src_bounds.push_back(wrap_atom(atom, prepared.cell));
         }
         prepared.sources.push_back(atom);
     }
@@ -542,15 +914,28 @@ PreparedSearch prepare_explicit(ExplicitImages<T> input, const SearchOptions& op
         }
         target_keys.emplace_back(id, node.image[0] - atom.wrap[0], node.image[1] - atom.wrap[1],
                                  node.image[2] - atom.wrap[2]);
-        if (use_cells) {
-            index.add_target(wrap_atom(atom, prepared.cell), node.image);
+        if (need_bounds) {
+            PositionBounds bounds = wrap_atom(atom, prepared.cell);
+            for (int axis = 0; axis < 3; ++axis) {
+                for (int r = 0; r < 3; ++r) {
+                    if (node.image[r] != 0) {
+                        bounds[axis] =
+                            bounds[axis] + Interval(static_cast<long double>(node.image[r])) *
+                                               Interval(prepared.cell[3 * r + axis]);
+                    }
+                }
+            }
+            node_bounds.push_back(bounds);
         }
         prepared.separate_targets.push_back(atom);
         prepared.images.push_back(node);
     }
     require_unique_target_keys(target_keys);
     if (use_cells) {
-        index.finish();
+        build_cell_index(prepared, src_bounds, node_bounds, options.cutoff);
+    }
+    if (need_bounds && options.algorithm != Algorithm::experimental_tensor_core) {
+        build_fast_fp32(prepared, src_bounds, node_bounds, options.cutoff);
     }
     return prepared;
 }
@@ -563,77 +948,278 @@ PreparedSearch prepare_local(std::span<const double> positions, const double* ce
     prepared.cell = geometry.cell;
     prepared.shared_atoms = true;
     const size_t count = positions.size() / 3;
-    if (count == 0)
+    if (count == 0) {
         return prepared;
-    require_search(count <= static_cast<uint64_t>(options.budget.nodes / geometry.image_count),
-                   "resource limit exceeded: target-image nodes");
+    }
     diagnostics.images += geometry.image_count;
-    const size_t nodes = count * geometry.image_count;
     prepared.sources.reserve(count);
-    prepared.images.reserve(nodes);
-    const bool use_cells = choose_cells(options, count, nodes);
-    CellIndex index(prepared, options.cutoff, use_cells);
+
+    // Compute certified global source bounding box expanded by cutoff so
+    // periodic images provably outside every source's cutoff sphere are pruned.
+    std::array<long double, 3> src_min{};
+    std::array<long double, 3> src_max{};
+    src_min.fill(std::numeric_limits<long double>::infinity());
+    src_max.fill(-std::numeric_limits<long double>::infinity());
+    bool box_valid = true;
     for (size_t row = 0; row < count; ++row) {
         prepared.sources.push_back(make_atom(positions, row, offset + static_cast<int64_t>(row),
                                              geometry.wraps[row].data()));
-        if (use_cells)
-            index.add_source(geometry.wrapped[row]);
+        for (int c = 0; c < 3; ++c) {
+            const Interval iv = geometry.wrapped[row][c];
+            if (!detail::finite(iv)) {
+                box_valid = false;
+            } else {
+                src_min[c] = std::min(src_min[c], iv.lo);
+                src_max[c] = std::max(src_max[c], iv.hi);
+            }
+        }
     }
-    for (int64_t x = geometry.lower[0]; x <= geometry.upper[0]; ++x)
-        for (int64_t y = geometry.lower[1]; y <= geometry.upper[1]; ++y)
-            for (int64_t z = geometry.lower[2]; z <= geometry.upper[2]; ++z)
-                for (size_t row = 0; row < count; ++row) {
-                    TargetImage node{static_cast<int64_t>(row), {x, y, z}};
-                    if (use_cells)
-                        index.add_target(geometry.wrapped[row], node.image);
-                    prepared.images.push_back(node);
+    std::array<long double, 3> box_lo{};
+    std::array<long double, 3> box_hi{};
+    if (box_valid) {
+        for (int c = 0; c < 3; ++c) {
+            box_lo[c] = (Interval(src_min[c]) - Interval(options.cutoff)).lo;
+            box_hi[c] = (Interval(src_max[c]) + Interval(options.cutoff)).hi;
+            if (!std::isfinite(box_lo[c]) || !std::isfinite(box_hi[c])) {
+                box_valid = false;
+            }
+        }
+    }
+    constexpr long double kSafeBox = 0x1p400L;
+    bool fast_box = box_valid;
+    std::array<double, 3> d_box_lo{};
+    std::array<double, 3> d_box_hi{};
+    if (fast_box) {
+        for (int c = 0; c < 3; ++c) {
+            if (std::abs(box_lo[c]) > kSafeBox || std::abs(box_hi[c]) > kSafeBox ||
+                std::abs(src_min[c]) > kSafeBox || std::abs(src_max[c]) > kSafeBox) {
+                fast_box = false;
+            } else {
+                const auto lo_d = static_cast<double>(box_lo[c]);
+                const auto hi_d = static_cast<double>(box_hi[c]);
+                d_box_lo[c] = lo_d - (0x1p-48 * std::abs(lo_d) + 0x1p-900);
+                d_box_hi[c] = hi_d + (0x1p-48 * std::abs(hi_d) + 0x1p-900);
+            }
+        }
+    }
+    std::vector<std::array<double, 6>> atom_dbox;
+    if (fast_box) {
+        atom_dbox.resize(count);
+        for (size_t row = 0; row < count; ++row) {
+            for (int c = 0; c < 3; ++c) {
+                const auto lo_d = static_cast<double>(geometry.wrapped[row][c].lo);
+                const auto hi_d = static_cast<double>(geometry.wrapped[row][c].hi);
+                atom_dbox[row][2 * c] = lo_d - (0x1p-50 * std::abs(lo_d) + 0x1p-950);
+                atom_dbox[row][2 * c + 1] = hi_d + (0x1p-50 * std::abs(hi_d) + 0x1p-950);
+            }
+        }
+    }
+
+    const size_t reserve_hint = static_cast<size_t>(std::min<int64_t>(
+        options.budget.nodes, std::min<int64_t>(static_cast<int64_t>(count) * geometry.image_count,
+                                                static_cast<int64_t>(count) * 2 + 64)));
+    prepared.images.reserve(reserve_hint);
+    std::vector<PositionBounds> node_bounds;
+    node_bounds.reserve(reserve_hint);
+
+    for (int64_t x = geometry.lower[0]; x <= geometry.upper[0]; ++x) {
+        for (int64_t y = geometry.lower[1]; y <= geometry.upper[1]; ++y) {
+            for (int64_t z = geometry.lower[2]; z <= geometry.upper[2]; ++z) {
+                const int64_t img[3] = {x, y, z};
+                PositionBounds shift_pos{};
+                for (int c = 0; c < 3; ++c) {
+                    for (int a = 0; a < 3; ++a) {
+                        if (geometry.active[a] && img[a] != 0) {
+                            shift_pos[c] =
+                                shift_pos[c] + Interval(static_cast<long double>(img[a])) *
+                                                   Interval(geometry.cell[3 * a + c]);
+                        }
+                    }
                 }
-    if (use_cells)
-        index.finish();
+                if (box_valid) {
+                    bool image_possible = true;
+                    for (int c = 0; c < 3; ++c) {
+                        if (!detail::finite(shift_pos[c])) {
+                            continue;
+                        }
+                        const Interval img_range =
+                            fast_add_interval(Interval(src_min[c], src_max[c]), shift_pos[c]);
+                        if (detail::finite(img_range) &&
+                            (img_range.hi < box_lo[c] || img_range.lo > box_hi[c])) {
+                            image_possible = false;
+                            break;
+                        }
+                    }
+                    if (!image_possible) {
+                        continue;
+                    }
+                }
+
+                const bool is_zero_img = x == 0 && y == 0 && z == 0;
+                bool use_fast_shift = fast_box && !is_zero_img;
+                std::array<double, 3> sh_lo{};
+                std::array<double, 3> sh_hi{};
+                if (use_fast_shift) {
+                    for (int c = 0; c < 3; ++c) {
+                        if (!detail::finite(shift_pos[c]) || std::abs(shift_pos[c].lo) > kSafeBox ||
+                            std::abs(shift_pos[c].hi) > kSafeBox) {
+                            use_fast_shift = false;
+                            break;
+                        }
+                        const auto lo_d = static_cast<double>(shift_pos[c].lo);
+                        const auto hi_d = static_cast<double>(shift_pos[c].hi);
+                        sh_lo[c] = lo_d - (0x1p-50 * std::abs(lo_d) + 0x1p-950);
+                        sh_hi[c] = hi_d + (0x1p-50 * std::abs(hi_d) + 0x1p-950);
+                    }
+                }
+
+                if (use_fast_shift) {
+                    const auto widen_lo = [](double a, double b) {
+                        const double diff = a - b;
+                        return diff - (0x1p-48 * (std::abs(a) + std::abs(b)) + 0x1p-900);
+                    };
+                    const auto widen_hi = [](double a, double b) {
+                        const double diff = a - b;
+                        return diff + (0x1p-48 * (std::abs(a) + std::abs(b)) + 0x1p-900);
+                    };
+                    const double cut_lo0 = widen_lo(d_box_lo[0], sh_hi[0]);
+                    const double cut_hi0 = widen_hi(d_box_hi[0], sh_lo[0]);
+                    const double cut_lo1 = widen_lo(d_box_lo[1], sh_hi[1]);
+                    const double cut_hi1 = widen_hi(d_box_hi[1], sh_lo[1]);
+                    const double cut_lo2 = widen_lo(d_box_lo[2], sh_hi[2]);
+                    const double cut_hi2 = widen_hi(d_box_hi[2], sh_lo[2]);
+                    for (size_t row = 0; row < count; ++row) {
+                        const auto& ab = atom_dbox[row];
+                        if (ab[1] < cut_lo0 || ab[0] > cut_hi0 || ab[3] < cut_lo1 ||
+                            ab[2] > cut_hi1 || ab[5] < cut_lo2 || ab[4] > cut_hi2) {
+                            continue;
+                        }
+                        require_search(prepared.images.size() <
+                                           static_cast<uint64_t>(options.budget.nodes),
+                                       "resource limit exceeded: target-image nodes");
+                        PositionBounds pos{};
+                        for (int c = 0; c < 3; ++c) {
+                            pos[c] = fast_add_interval(geometry.wrapped[row][c], shift_pos[c]);
+                        }
+                        prepared.images.push_back(
+                            TargetImage{static_cast<int64_t>(row), {x, y, z}});
+                        node_bounds.push_back(pos);
+                    }
+                    continue;
+                }
+
+                for (size_t row = 0; row < count; ++row) {
+                    PositionBounds pos{};
+                    bool inside_box = true;
+                    for (int c = 0; c < 3; ++c) {
+                        pos[c] = is_zero_img
+                                     ? geometry.wrapped[row][c]
+                                     : fast_add_interval(geometry.wrapped[row][c], shift_pos[c]);
+                        if (box_valid && !is_zero_img && detail::finite(pos[c]) &&
+                            (pos[c].hi < box_lo[c] || pos[c].lo > box_hi[c])) {
+                            inside_box = false;
+                            break;
+                        }
+                    }
+                    if (!inside_box) {
+                        continue;
+                    }
+                    require_search(prepared.images.size() <
+                                       static_cast<uint64_t>(options.budget.nodes),
+                                   "resource limit exceeded: target-image nodes");
+                    prepared.images.push_back(TargetImage{static_cast<int64_t>(row), {x, y, z}});
+                    node_bounds.push_back(pos);
+                }
+            }
+        }
+    }
+
+    const bool use_cells = choose_cells(options, count, prepared.images.size());
+    if (use_cells) {
+        build_cell_index(prepared, geometry.wrapped, node_bounds, options.cutoff);
+    }
+    if (options.algorithm != Algorithm::experimental_tensor_core) {
+        build_fast_fp32(prepared, geometry.wrapped, node_bounds, options.cutoff);
+    }
     return prepared;
 }
 
-void sort_nodes(const PreparedSearch& prepared, Bin* sorted_bins, int64_t* sorted_nodes,
-                cudaStream_t stream, DeviceStorage& storage) {
+void build_device_spatial_index(const PreparedSearch& prepared, Bin* sorted_bins,
+                                int64_t* sorted_nodes, Bin* unique_bins, int* run_offsets,
+                                int* run_lengths, int* hash_table, uint32_t hash_mask,
+                                cudaStream_t stream, DeviceStorage& storage) {
     const size_t count = prepared.images.size();
     DeviceBuffer<Bin> input_bins(storage, count);
     DeviceBuffer<int64_t> input_nodes(storage, count);
-    std::vector<int64_t> order(count);
-    std::iota(order.begin(), order.end(), int64_t{0});
+    DeviceBuffer<int> num_runs(storage, 1);
     const StreamOnError guard(stream);
     upload(input_bins.data(), std::span<const Bin>(prepared.bins), stream);
-    upload(input_nodes.data(), std::span<const int64_t>(order), stream);
-    size_t bytes = 0;
+    iota_nodes<<<static_cast<unsigned>((count + threads - 1) / threads), threads, 0, stream>>>(
+        input_nodes.data(), static_cast<int64_t>(count));
+    check(cudaGetLastError(), "initialize CUDA target indices");
+
+    size_t sort_bytes = 0;
     auto sort_pairs = [&](void* workspace) {
         return cub::DeviceRadixSort::SortPairs(
-            workspace, bytes, input_bins.data(), sorted_bins, input_nodes.data(), sorted_nodes,
+            workspace, sort_bytes, input_bins.data(), sorted_bins, input_nodes.data(), sorted_nodes,
             static_cast<int64_t>(count), BinDecomposer{}, stream);
     };
     check(sort_pairs(nullptr), "size CUDA radix-sort workspace");
-    DeviceBuffer<std::byte> workspace(storage, bytes);
+    size_t rle_bytes = 0;
+    auto rle_encode = [&](void* workspace) {
+        return cub::DeviceRunLengthEncode::Encode(workspace, rle_bytes, sorted_bins, unique_bins,
+                                                  run_lengths, num_runs.data(),
+                                                  static_cast<int64_t>(count), stream);
+    };
+    check(rle_encode(nullptr), "size CUDA bin run-length encode workspace");
+    size_t scan_bytes = 0;
+    auto scan_offsets = [&](void* workspace) {
+        return cub::DeviceScan::ExclusiveSum(workspace, scan_bytes, run_lengths, run_offsets,
+                                             static_cast<int64_t>(count), stream);
+    };
+    check(scan_offsets(nullptr), "size CUDA bin offset scan workspace");
+
+    DeviceBuffer<std::byte> workspace(storage, std::max({sort_bytes, rle_bytes, scan_bytes}));
     check(sort_pairs(workspace.data()), "sort CUDA target bins");
-    finish(stream);
+    check(rle_encode(workspace.data()), "encode CUDA unique bins");
+    check(scan_offsets(workspace.data()), "scan CUDA bin offsets");
+    check(cudaMemsetAsync(hash_table, 0xff, (static_cast<size_t>(hash_mask) + 1U) * sizeof(int),
+                          stream),
+          "clear CUDA spatial hash table");
+    insert_hash_table<<<static_cast<unsigned>((count + threads - 1) / threads), threads, 0,
+                        stream>>>(unique_bins, num_runs.data(), hash_table, hash_mask);
+    check(cudaGetLastError(), "build CUDA spatial hash table");
 }
 
 template <Coordinate T>
 void append(NeighborList<T>& result, int64_t structure, std::span<const PackedEdge> edges,
             std::span<const double> vectors, std::span<const double> distances) {
+    result.edges.reserve(result.edges.size() + edges.size());
+    if (!vectors.empty()) {
+        result.vectors.reserve(result.vectors.size() + edges.size());
+    }
+    if (!distances.empty()) {
+        result.distances.reserve(result.distances.size() + edges.size());
+    }
     for (size_t i = 0; i < edges.size(); ++i) {
         const auto& edge = edges[i];
         result.edges.push_back(
             {structure, edge.source, edge.target, {edge.shift[0], edge.shift[1], edge.shift[2]}});
-        if (!vectors.empty())
+        if (!vectors.empty()) {
             result.vectors.push_back({static_cast<T>(vectors[3 * i]),
                                       static_cast<T>(vectors[3 * i + 1]),
                                       static_cast<T>(vectors[3 * i + 2])});
-        if (!distances.empty())
+        }
+        if (!distances.empty()) {
             result.distances.push_back(static_cast<T>(distances[i]));
+        }
     }
 }
 
 template <Coordinate T> void order_result(NeighborList<T>& result, Ordering ordering) {
-    if (ordering == Ordering::unspecified)
+    if (ordering == Ordering::unspecified) {
         return;
+    }
     if (result.vectors.empty() && result.distances.empty() && ordering == Ordering::lexicographic) {
         std::sort(result.edges.begin(), result.edges.end());
         return;
@@ -643,8 +1229,9 @@ template <Coordinate T> void order_result(NeighborList<T>& result, Ordering orde
     std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
         const auto& lhs = result.edges[a];
         const auto& rhs = result.edges[b];
-        if (ordering == Ordering::lexicographic)
+        if (ordering == Ordering::lexicographic) {
             return lhs < rhs;
+        }
         return std::tie(lhs.structure, lhs.source) < std::tie(rhs.structure, rhs.source);
     });
     NeighborList<T> ordered;
@@ -654,10 +1241,12 @@ template <Coordinate T> void order_result(NeighborList<T>& result, Ordering orde
     ordered.distances.reserve(result.distances.size());
     for (size_t i : indices) {
         ordered.edges.push_back(result.edges[i]);
-        if (!result.vectors.empty())
+        if (!result.vectors.empty()) {
             ordered.vectors.push_back(result.vectors[i]);
-        if (!result.distances.empty())
+        }
+        if (!result.distances.empty()) {
             ordered.distances.push_back(result.distances[i]);
+        }
     }
     result = std::move(ordered);
 }
@@ -678,41 +1267,183 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
     } else {
         result.diagnostics.brute_force_sources += source_count;
     }
-    if (node_count == 0 || source_count == 0)
+    if (node_count == 0 || source_count == 0) {
         return;
+    }
     const size_t sorted_count = cell_list ? node_count : 0;
-    DeviceStorage storage{0, result.diagnostics.device_storage_bytes};
+    const size_t hash_size = cell_list ? std::max<size_t>(16U, std::bit_ceil(2U * node_count)) : 0;
+    const uint32_t hash_mask = cell_list ? static_cast<uint32_t>(hash_size - 1U) : 0U;
+
+    int mem_pools = 0;
+    int current_device = 0;
+    check(cudaGetDevice(&current_device), "get active CUDA device");
+    check(cudaDeviceGetAttribute(&mem_pools, cudaDevAttrMemoryPoolsSupported, current_device),
+          "query CUDA stream-ordered memory pool support");
+
+    DeviceStorage storage{0, result.diagnostics.device_storage_bytes, stream, mem_pools != 0};
     DeviceBuffer<Atom> sources(storage, source_count);
     result.diagnostics.device_source_bytes =
         std::max<uint64_t>(result.diagnostics.device_source_bytes, sources.size_bytes());
     DeviceBuffer<Atom> other_targets(storage, prepared.separate_targets.size());
     DeviceBuffer<TargetImage> nodes(storage, node_count);
+    DeviceBuffer<Float3> source_fmid(storage, prepared.source_fmid.size());
+    DeviceBuffer<Float3> node_fmid(storage, prepared.node_fmid.size());
     DeviceBuffer<Bin> sorted_bins(storage, sorted_count);
     DeviceBuffer<int64_t> sorted_nodes(storage, sorted_count);
+    DeviceBuffer<Bin> unique_bins(storage, sorted_count);
+    DeviceBuffer<int> run_offsets(storage, sorted_count);
+    DeviceBuffer<int> run_lengths(storage, sorted_count);
+    DeviceBuffer<int> hash_table(storage, hash_size);
     DeviceBuffer<Query> queries(storage, prepared.queries.size());
+    const StreamOnError guard(stream);
     upload(sources.data(), std::span<const Atom>(prepared.sources), stream);
     upload(other_targets.data(), std::span<const Atom>(prepared.separate_targets), stream);
     upload(nodes.data(), std::span<const TargetImage>(prepared.images), stream);
+    upload(source_fmid.data(), std::span<const Float3>(prepared.source_fmid), stream);
+    upload(node_fmid.data(), std::span<const Float3>(prepared.node_fmid), stream);
     upload(queries.data(), std::span<const Query>(prepared.queries), stream);
-    if (cell_list)
-        sort_nodes(prepared, sorted_bins.data(), sorted_nodes.data(), stream, storage);
+    if (cell_list) {
+        build_device_spatial_index(prepared, sorted_bins.data(), sorted_nodes.data(),
+                                   unique_bins.data(), run_offsets.data(), run_lengths.data(),
+                                   hash_table.data(), hash_mask, stream, storage);
+    }
+    if (source_count >= 131072U) {
+        // Release large host staging buffers once uploads have finished so host
+        // memory is available for output edges on multi-million-atom inputs.
+        finish(stream);
+        prepared.sources.clear();
+        prepared.sources.shrink_to_fit();
+        prepared.separate_targets.clear();
+        prepared.separate_targets.shrink_to_fit();
+        prepared.images.clear();
+        prepared.images.shrink_to_fit();
+        prepared.source_fmid.clear();
+        prepared.source_fmid.shrink_to_fit();
+        prepared.node_fmid.clear();
+        prepared.node_fmid.shrink_to_fit();
+        prepared.bins.clear();
+        prepared.bins.shrink_to_fit();
+        prepared.queries.clear();
+        prepared.queries.shrink_to_fit();
+    }
 
     SearchView search{sources.data(),
                       prepared.shared_atoms ? sources.data() : other_targets.data(),
                       nodes.data(),
+                      source_fmid.data(),
+                      node_fmid.data(),
                       sorted_bins.data(),
                       sorted_nodes.data(),
+                      unique_bins.data(),
+                      run_offsets.data(),
+                      run_lengths.data(),
+                      hash_table.data(),
+                      hash_mask,
                       queries.data(),
                       static_cast<int64_t>(node_count),
                       {},
                       options.cutoff,
+                      prepared.fast_reject_r2,
+                      prepared.fast_accept_r2,
+                      prepared.fast_fp32,
                       options.half_list,
                       options.include_self};
     std::copy(prepared.cell.begin(), prepared.cell.end(), search.cell);
 
+    // Direct 1-thread-per-source cell-list pass processes sources in bounded
+    // batches, avoiding rejected-candidate writes and DeviceSelect compaction.
+    // Any batch that overflows falls through to the exact bounded tiled path.
+    size_t first_unprocessed = 0;
+    if (cell_list && !tensor_core) {
+        constexpr size_t kDirectSourceBatch = 262144U;
+        const uint64_t initial_remaining =
+            static_cast<uint64_t>(options.budget.edges) - result.edges.size();
+        const int direct_cap = static_cast<int>(std::min<uint64_t>(
+            std::max<uint64_t>(initial_remaining, 1ULL),
+            std::max<uint64_t>(uint64_t{1} << 19,
+                               std::min(source_count, kDirectSourceBatch) * 16ULL)));
+        const int capped_direct = std::min(direct_cap, 1 << 21);
+        const int ambig_cap = std::min(capped_direct, 1 << 16);
+        DeviceBuffer<Candidate> accepted_buf(storage, capped_direct);
+        DeviceBuffer<Candidate> ambiguous_buf(storage, ambig_cap);
+        DeviceBuffer<unsigned long long> status_dev(storage, 4);
+        DeviceBuffer<int> bad_shift(storage, 1);
+        std::vector<PackedEdge> batch_edges;
+        std::vector<double> batch_vectors, batch_distances;
+
+        for (; first_unprocessed < source_count;) {
+            const size_t batch_n = std::min(kDirectSourceBatch, source_count - first_unprocessed);
+            const uint64_t remaining_budget =
+                static_cast<uint64_t>(options.budget.edges) - result.edges.size();
+            check(cudaMemsetAsync(status_dev.data(), 0, 4 * sizeof(unsigned long long), stream),
+                  "initialize CUDA direct-search status");
+            const unsigned blocks = static_cast<unsigned>((batch_n + threads - 1) / threads);
+            classify_cell_direct<<<blocks, threads, 0, stream>>>(
+                search, static_cast<int64_t>(first_unprocessed), static_cast<int64_t>(batch_n),
+                accepted_buf.data(), capped_direct, ambiguous_buf.data(), ambig_cap,
+                status_dev.data());
+            check(cudaGetLastError(), "launch CUDA direct cell-list search");
+            unsigned long long status_host[4]{};
+            download(std::span<unsigned long long>(status_host, 4), status_dev.data(), stream);
+            finish(stream);
+            if (status_host[3] != 0ULL) {
+                break;
+            }
+            if (status_host[1] > 0ULL) {
+                const int ambig_n = static_cast<int>(status_host[1]);
+                refine_direct<<<static_cast<unsigned>((ambig_n + threads - 1) / threads), threads,
+                                0, stream>>>(search, ambiguous_buf.data(), ambig_n,
+                                             accepted_buf.data(), capped_direct, status_dev.data());
+                check(cudaGetLastError(), "launch CUDA direct exact refinement");
+                download(std::span<unsigned long long>(status_host, 4), status_dev.data(), stream);
+                finish(stream);
+                if (status_host[3] != 0ULL) {
+                    break;
+                }
+            }
+            result.diagnostics.candidates += status_host[0];
+            result.diagnostics.exact_resolutions += status_host[1];
+            const uint64_t count = status_host[2];
+            require_search(count <= remaining_budget, "resource limit exceeded: output edges");
+            if (count > 0) {
+                const int count_i = static_cast<int>(count);
+                DeviceBuffer<PackedEdge> out_edges(storage, count);
+                DeviceBuffer<double> out_vec(storage, options.vectors ? 3 * count : 0);
+                DeviceBuffer<double> out_dist(storage, options.distances ? count : 0);
+                check(cudaMemsetAsync(bad_shift.data(), 0, sizeof(int), stream),
+                      "initialize CUDA shift status");
+                fill_direct<<<static_cast<unsigned>((count_i + threads - 1) / threads), threads, 0,
+                              stream>>>(search, accepted_buf.data(), count_i, out_edges.data(),
+                                        out_vec.data(), out_dist.data(), bad_shift.data());
+                check(cudaGetLastError(), "launch CUDA direct neighbor output");
+                batch_edges.resize(count);
+                if (options.vectors) {
+                    batch_vectors.resize(3 * count);
+                }
+                if (options.distances) {
+                    batch_distances.resize(count);
+                }
+                int shift_error = 0;
+                download(std::span<PackedEdge>(batch_edges), out_edges.data(), stream);
+                download(std::span<double>(batch_vectors), out_vec.data(), stream);
+                download(std::span<double>(batch_distances), out_dist.data(), stream);
+                download(std::span<int>(&shift_error, 1), bad_shift.data(), stream);
+                finish(stream);
+                require_search(shift_error == 0,
+                               "a cell shift required by the neighbor list exceeds the int32 "
+                               "output range");
+                append(result, structure, batch_edges, batch_vectors, batch_distances);
+            }
+            first_unprocessed += batch_n;
+        }
+        if (first_unprocessed == source_count) {
+            return;
+        }
+    }
+
     // Device work arrays are bounded even if one source interacts with many
     // target images. Counts schedule disjoint tiles of source/node work.
-    constexpr int row_batch = 4096;
+    constexpr int row_batch = 32768;
     const int capacity = static_cast<int>(std::min<uint64_t>(
         tile_capacity,
         source_count > tile_capacity / node_count ? tile_capacity : source_count * node_count));
@@ -721,7 +1452,6 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
     offsets.reserve(counts.size() + 1);
     std::vector<PackedEdge> edges;
     std::vector<double> vectors, distances;
-    const StreamOnError guard(stream);
     DeviceBuffer<int64_t> device_counts(storage, counts.size());
     DeviceBuffer<int> device_offsets(storage, counts.size() + 1);
     DeviceBuffer<Candidate> slots(storage, capacity);
@@ -831,7 +1561,7 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
         finish_tile(n);
     };
 
-    for (size_t first = 0; first < source_count; first += row_batch) {
+    for (size_t first = first_unprocessed; first < source_count; first += row_batch) {
         const int rows = static_cast<int>(std::min<size_t>(row_batch, source_count - first));
         if (cell_list) {
             count_slots<<<(rows + threads - 1) / threads, threads, 0, stream>>>(

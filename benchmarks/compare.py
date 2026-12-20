@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import json
 import math
 import platform
@@ -16,6 +17,15 @@ from time import perf_counter_ns
 
 import numpy as np
 
+from benchmarks.memory import (
+    DEFAULT_SCALE_SIZES,
+    check_memory,
+    estimate_ckdtree_host_bytes,
+    estimate_cloud_host_bytes,
+    estimate_cpu_host_bytes,
+    estimate_cuda_memory_bytes,
+    is_oom_error,
+)
 from tests.support.ckdtree_reference import ckdtree_reference
 from tests.support.clouds import (
     canonical_keys,
@@ -25,9 +35,9 @@ from tests.support.clouds import (
     validate_case,
 )
 from tests.support.pymatgen_reference import pymatgen_neighbor_list
-from tonari import NeighborList, cuda_enabled, neighbor_list
+from tonari import NeighborList, SearchBudget, cuda_enabled, neighbor_list
 
-DEFAULT_SIZES = (128, 512, 2048, 8192)
+DEFAULT_SIZES = DEFAULT_SCALE_SIZES
 DEFAULT_THREADS = (1, 4)
 WORKLOADS = {
     "nonperiodic": ((6, 0, 0), (0, 6, 0), (0, 0, 6)),
@@ -95,6 +105,16 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--include-self", action="store_true")
     parser.add_argument("--warmup", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=7)
+    parser.add_argument(
+        "--host-memory-gib",
+        type=float,
+        help="override detected host memory limit in GiB (for OOM testing)",
+    )
+    parser.add_argument(
+        "--gpu-memory-gib",
+        type=float,
+        help="override detected GPU memory limit in GiB (for OOM testing)",
+    )
     args = parser.parse_args(argv)
 
     if args.warmup < 0 or args.repeats < 1:
@@ -167,6 +187,12 @@ def _load_cloud(spec: dict) -> Case:
 def _native_search(
     case: Case, settings: dict, policy: dict
 ) -> Callable[[], NeighborList]:
+    n = len(case.positions)
+    budget = SearchBudget(
+        images=max(1 << 24, 1024),
+        nodes=max(1 << 22, n * 8),
+        edges=max(1 << 26, n * 64),
+    )
     return partial(
         neighbor_list,
         case.positions,
@@ -175,6 +201,7 @@ def _native_search(
         pbc=case.pbc,
         vectors=False,
         distances=False,
+        budget=budget,
         **settings,
         **policy,
     )
@@ -327,17 +354,84 @@ def _measure(
     return reports, comparisons, status
 
 
+def _estimate_compare_memory(
+    points: int,
+    *,
+    periodic: bool,
+    dtype: str,
+    settings: dict,
+    reference: str,
+) -> tuple[int, int]:
+    est_nodes = math.ceil(points * (1.95 if periodic else 1.0))
+    est_edges = math.ceil(points * 3.0)
+    if settings["backend"] == "cuda":
+        need_host, need_gpu = estimate_cuda_memory_bytes(
+            points,
+            estimated_nodes=est_nodes,
+            estimated_edges=est_edges,
+            dtype=dtype,
+        )
+    else:
+        need_host = estimate_cpu_host_bytes(
+            points,
+            estimated_nodes=est_nodes,
+            estimated_edges=est_edges,
+            dtype=dtype,
+        )
+        need_gpu = 0
+    if reference in ("ckdtree", "both"):
+        need_host = max(
+            need_host,
+            estimate_ckdtree_host_bytes(points, estimated_edges=est_edges),
+        )
+    return need_host, need_gpu
+
+
 def _benchmark(
     case: Case,
     spec: dict,
     settings: dict,
     policy: dict,
     args: argparse.Namespace,
+    *,
+    host_limit: int | None = None,
+    gpu_limit: int | None = None,
 ) -> dict:
+    need_host, need_gpu = _estimate_compare_memory(
+        len(case.positions),
+        periodic=bool(case.pbc.any()),
+        dtype=str(case.positions.dtype),
+        settings=settings,
+        reference=args.reference,
+    )
+    remaining_host = (
+        max(0, host_limit - case.positions.nbytes) if host_limit is not None else None
+    )
+    oom = check_memory(
+        need_host,
+        need_gpu=need_gpu,
+        device=settings.get("device", 0),
+        host_available_bytes=remaining_host,
+        gpu_available_bytes=gpu_limit,
+    )
+    if oom is not None:
+        kind, reason = oom
+        return {
+            "case": {**spec, **case.inputs()},
+            "tonari_settings": settings,
+            "status": "oom",
+            "oom_kind": kind,
+            "oom_reason": reason,
+        }
     inputs = (case.positions, case.cell, case.pbc, case.cutoff)
     calls = {"tonari": _native_search(case, settings, policy)}
     if args.reference in ("ckdtree", "both"):
-        calls["ckdtree"] = partial(ckdtree_reference, *inputs, **policy)
+        calls["ckdtree"] = partial(
+            ckdtree_reference,
+            *inputs,
+            max_candidates=max(5_000_000, len(case.positions) * 512),
+            **policy,
+        )
     if args.reference in ("pymatgen", "both"):
         calls["pymatgen"] = partial(pymatgen_neighbor_list, *inputs, **policy)
     methods, comparisons, status = _measure(
@@ -371,26 +465,76 @@ def main(argv: list[str] | None = None) -> int:
             for count in dict.fromkeys(args.threads or DEFAULT_THREADS)
         ]
     policy = {"half_list": args.half_list, "include_self": args.include_self}
+    host_limit = (
+        int(args.host_memory_gib * (1024**3))
+        if args.host_memory_gib is not None
+        else None
+    )
+    gpu_limit = (
+        int(args.gpu_memory_gib * (1024**3))
+        if args.gpu_memory_gib is not None
+        else None
+    )
     rows = []
     for spec in _case_specs(args):
+        gc.collect()
+        if "points" in spec:
+            cloud_bytes = estimate_cloud_host_bytes(spec["points"], spec["dtype"])
+            oom = check_memory(cloud_bytes, host_available_bytes=host_limit)
+            if oom is not None:
+                kind, reason = oom
+                rows.extend(
+                    {
+                        "case": spec,
+                        "tonari_settings": config,
+                        "status": "oom",
+                        "oom_kind": kind,
+                        "oom_reason": reason,
+                    }
+                    for config in settings
+                )
+                continue
         try:
             case = _load_cloud(spec)
         except Exception as exc:
-            rows.extend(
-                {
-                    "case": spec,
-                    "tonari_settings": config,
-                    "status": "incomplete",
-                    "error": _error(exc, phase="input"),
-                }
-                for config in settings
-            )
+            if is_oom_error(exc):
+                rows.extend(
+                    {
+                        "case": spec,
+                        "tonari_settings": config,
+                        "status": "oom",
+                        "oom_kind": "host",
+                        "oom_reason": str(exc) or "host memory exhausted",
+                    }
+                    for config in settings
+                )
+            else:
+                rows.extend(
+                    {
+                        "case": spec,
+                        "tonari_settings": config,
+                        "status": "incomplete",
+                        "error": _error(exc, phase="input"),
+                    }
+                    for config in settings
+                )
         else:
             rows.extend(
-                _benchmark(case, spec, config, policy, args) for config in settings
+                _benchmark(
+                    case,
+                    spec,
+                    config,
+                    policy,
+                    args,
+                    host_limit=host_limit,
+                    gpu_limit=gpu_limit,
+                )
+                for config in settings
             )
+            del case
+            gc.collect()
 
-    passed = all(row["status"] == "passed" for row in rows)
+    passed = all(row["status"] in ("passed", "oom") for row in rows)
     report = {
         "versions": {
             "python": platform.python_version(),

@@ -46,7 +46,10 @@ default = true
 testpaths = ["tests"]
 addopts = ["--strict-config", "--strict-markers"]
 cache_dir = ".artifacts/pytest-cache"
-markers = ["cuda: uses the CUDA Python backend on a GPU"]
+markers = [
+  "cuda: uses the CUDA Python backend on a GPU",
+  "benchmark: runs the full performance and scaling benchmark suite",
+]
 
 [tool.ruff]
 target-version = "py312"

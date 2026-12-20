@@ -263,3 +263,31 @@ def test_cli_rejects_incompatible_options(args):
     with pytest.raises(SystemExit) as exc_info:
         compare.main(args)
     assert exc_info.value.code == 2
+
+
+def test_compare_default_sizes_and_oom_skip(capsys):
+    assert compare.DEFAULT_SIZES[0] == 65_536
+    assert compare.DEFAULT_SIZES[-1] == 65_536 * 1024
+    assert all(n > 0 and (n & (n - 1)) == 0 for n in compare.DEFAULT_SIZES)
+
+    status = compare.main(
+        [
+            "--sizes",
+            "65536",
+            "--threads",
+            "1",
+            "--warmup",
+            "0",
+            "--repeats",
+            "1",
+            "--host-memory-gib",
+            "0.0001",
+        ]
+    )
+    assert status == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["passed"]
+    assert len(report["rows"]) == 2
+    assert all(
+        row["status"] == "oom" and row["oom_kind"] == "host" for row in report["rows"]
+    )

@@ -1,0 +1,278 @@
+"""Host and GPU memory probing and conservative OOM guards for benchmarks."""
+
+from __future__ import annotations
+
+import ctypes
+import ctypes.util
+import os
+import subprocess
+from pathlib import Path
+
+MIN_SCALE_POINTS = 65_536
+MAX_SCALE_POINTS = 65_536 * 1024
+ALL_SCALE_SIZES = tuple(MIN_SCALE_POINTS << shift for shift in range(11))
+DEFAULT_SCALE_SIZES = (65_536, 262_144, 1_048_576, 4_194_304, 16_777_216, 67_108_864)
+
+_OOM_MARKERS = (
+    "out of memory",
+    "bad_alloc",
+    "host allocation",
+    "host staging allocation",
+    "memory allocation",
+    "unable to allocate",
+)
+
+
+def _bit_ceil(value: int) -> int:
+    if value <= 1:
+        return 1
+    return 1 << (value - 1).bit_length()
+
+
+def format_bytes(num_bytes: int) -> str:
+    """Format a byte count as GiB or MiB for OOM diagnostics."""
+    gib = 1024**3
+    mib = 1024**2
+    if num_bytes >= gib:
+        return f"{num_bytes / gib:.2f} GiB"
+    return f"{num_bytes / mib:.1f} MiB"
+
+
+def _cgroup_memory_available_bytes() -> int | None:
+    """Return remaining cgroup memory headroom when running under a memory limit."""
+    # cgroup v2
+    max_path = Path("/sys/fs/cgroup/memory.max")
+    cur_path = Path("/sys/fs/cgroup/memory.current")
+    if max_path.is_file() and cur_path.is_file():
+        try:
+            raw_max = max_path.read_text(encoding="utf-8").strip()
+            if raw_max != "max":
+                limit = int(raw_max)
+                current = int(cur_path.read_text(encoding="utf-8").strip())
+                return max(0, limit - current)
+        except (OSError, ValueError):
+            pass
+
+    # cgroup v1
+    v1_max = Path("/sys/fs/cgroup/memory/memory.limit_in_bytes")
+    v1_cur = Path("/sys/fs/cgroup/memory/memory.usage_in_bytes")
+    if v1_max.is_file() and v1_cur.is_file():
+        try:
+            limit = int(v1_max.read_text(encoding="utf-8").strip())
+            if limit < (1 << 60):
+                current = int(v1_cur.read_text(encoding="utf-8").strip())
+                return max(0, limit - current)
+        except (OSError, ValueError):
+            pass
+    return None
+
+
+def available_host_memory_bytes() -> int | None:
+    """Return currently available host RAM in bytes, respecting cgroup limits."""
+    host_avail: int | None = None
+    meminfo = Path("/proc/meminfo")
+    if meminfo.is_file():
+        try:
+            for line in meminfo.read_text(encoding="utf-8").splitlines():
+                if line.startswith("MemAvailable:"):
+                    parts = line.split()
+                    if len(parts) >= 2:
+                        host_avail = int(parts[1]) * 1024
+                        break
+        except (OSError, ValueError):
+            host_avail = None
+
+    if host_avail is None:
+        try:
+            pages = os.sysconf("SC_AVPHYS_PAGES")
+            page_size = os.sysconf("SC_PAGE_SIZE")
+            if pages > 0 and page_size > 0:
+                host_avail = int(pages) * int(page_size)
+        except (AttributeError, OSError, ValueError):
+            host_avail = None
+
+    cgroup_avail = _cgroup_memory_available_bytes()
+    if host_avail is not None and cgroup_avail is not None:
+        return min(host_avail, cgroup_avail)
+    return cgroup_avail if host_avail is None else host_avail
+
+
+def _load_cudart() -> ctypes.CDLL | None:
+    candidates = [
+        "libcudart.so",
+        "libcudart.so.13",
+        "libcudart.so.12",
+        ctypes.util.find_library("cudart"),
+    ]
+    for name in candidates:
+        if not name:
+            continue
+        try:
+            return ctypes.CDLL(name)
+        except OSError:
+            continue
+    return None
+
+
+def available_gpu_memory_bytes(device: int = 0) -> int | None:
+    """Return free GPU device memory in bytes for the selected CUDA device."""
+    cudart = _load_cudart()
+    if cudart is not None:
+        try:
+            if cudart.cudaSetDevice(ctypes.c_int(device)) == 0:
+                # Trim the default stream-ordered pool so previously cached
+                # buffers from earlier benchmark rows count as free memory.
+                if hasattr(cudart, "cudaDeviceGetDefaultMemPool") and hasattr(
+                    cudart, "cudaMemPoolTrimTo"
+                ):
+                    pool = ctypes.c_void_p()
+                    if (
+                        cudart.cudaDeviceGetDefaultMemPool(
+                            ctypes.byref(pool), ctypes.c_int(device)
+                        )
+                        == 0
+                        and pool.value
+                    ):
+                        cudart.cudaMemPoolTrimTo(pool, ctypes.c_size_t(0))
+                free_bytes = ctypes.c_size_t(0)
+                total_bytes = ctypes.c_size_t(0)
+                if (
+                    cudart.cudaMemGetInfo(
+                        ctypes.byref(free_bytes), ctypes.byref(total_bytes)
+                    )
+                    == 0
+                ):
+                    return int(free_bytes.value)
+        except (AttributeError, OSError):
+            pass
+
+    try:
+        out = subprocess.check_output(
+            [
+                "nvidia-smi",
+                f"--id={device}",
+                "--query-gpu=memory.free",
+                "--format=csv,noheader,nounits",
+            ],
+            text=True,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        ).strip()
+        if out:
+            return int(out.splitlines()[0].strip()) * 1024 * 1024
+    except (OSError, ValueError, subprocess.SubprocessError):
+        pass
+    return None
+
+
+def is_oom_error(exc: BaseException) -> bool:
+    """Return True when an exception indicates host or GPU memory exhaustion."""
+    if isinstance(exc, MemoryError):
+        return True
+    message = str(exc).lower()
+    return any(marker in message for marker in _OOM_MARKERS)
+
+
+def estimate_cloud_host_bytes(points: int, dtype: str = "float64") -> int:
+    """Estimate peak host bytes to generate and hold an (N, 3) point cloud."""
+    itemsize = 4 if dtype == "float32" else 8
+    # generate_cloud builds float64 fractional (24*N), RNG temporaries (~24*N),
+    # and output positions (3*itemsize*N).
+    return points * (48 + 3 * itemsize)
+
+
+def estimate_cpu_host_bytes(
+    points: int,
+    *,
+    estimated_nodes: int,
+    estimated_edges: int,
+    vectors: bool = False,
+    distances: bool = False,
+    dtype: str = "float64",
+) -> int:
+    """Estimate peak additional host RAM required for a CPU Tonari search."""
+    itemsize = 4 if dtype == "float32" else 8
+    extra_edge = (3 * itemsize if vectors else 0) + (itemsize if distances else 0)
+    hash_slots = max(16, _bit_ceil(2 * max(1, estimated_nodes)))
+    return (
+        220 * points
+        + 400 * estimated_nodes
+        + 32 * hash_slots
+        + (110 + 2 * extra_edge) * estimated_edges
+    )
+
+
+def estimate_cuda_memory_bytes(
+    points: int,
+    *,
+    estimated_nodes: int,
+    estimated_edges: int,
+    vectors: bool = False,
+    distances: bool = False,
+    dtype: str = "float64",
+) -> tuple[int, int]:
+    """Return estimated (host_bytes, gpu_bytes) required for a CUDA Tonari search."""
+    itemsize = 4 if dtype == "float32" else 8
+    extra_edge = (3 * itemsize if vectors else 0) + (itemsize if distances else 0)
+    hash_slots = max(16, _bit_ceil(2 * max(1, estimated_nodes)))
+
+    # Host staging peaks during prepare_local, then releases before edge download
+    # for large clouds (N >= 131072).
+    host_prepare = 320 * points + 180 * estimated_nodes + 64 * 1024 * 1024
+    host_output = (
+        24 * points + (90 + 2 * extra_edge) * estimated_edges + 64 * 1024 * 1024
+    )
+    host_bytes = (
+        max(host_prepare, host_output)
+        if points >= 131_072
+        else host_prepare + host_output
+    )
+    gpu_bytes = (
+        120 * points
+        + 185 * estimated_nodes
+        + 4 * hash_slots
+        + 64 * 1024 * 1024
+        + (32 * 1024 * 1024 if (vectors or distances) else 0)
+    )
+    return host_bytes, gpu_bytes
+
+
+def estimate_ckdtree_host_bytes(points: int, *, estimated_edges: int) -> int:
+    """Estimate peak additional host RAM for cKDTree reference and key comparison."""
+    return 140 * points + 160 * estimated_edges
+
+
+def check_memory(
+    need_host: int,
+    *,
+    need_gpu: int = 0,
+    device: int = 0,
+    safety_fraction: float = 0.80,
+    host_available_bytes: int | None = None,
+    gpu_available_bytes: int | None = None,
+) -> tuple[str, str] | None:
+    """Return ('host'|'gpu', reason) when estimated memory exceeds available headroom."""
+    host_avail = (
+        available_host_memory_bytes()
+        if host_available_bytes is None
+        else host_available_bytes
+    )
+    if host_avail is not None and need_host > int(host_avail * safety_fraction):
+        return (
+            "host",
+            f"estimated {format_bytes(need_host)} exceeds "
+            f"{int(safety_fraction * 100)}% of {format_bytes(host_avail)} available host RAM",
+        )
+    if need_gpu > 0:
+        gpu_avail = (
+            available_gpu_memory_bytes(device)
+            if gpu_available_bytes is None
+            else gpu_available_bytes
+        )
+        if gpu_avail is not None and need_gpu > int(gpu_avail * safety_fraction):
+            return (
+                "gpu",
+                f"estimated {format_bytes(need_gpu)} exceeds "
+                f"{int(safety_fraction * 100)}% of {format_bytes(gpu_avail)} available GPU memory",
+            )
+    return None

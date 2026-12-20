@@ -14,8 +14,9 @@ using Bin = std::array<std::int64_t, 3>;
 
 inline bool bin_coordinate(long double position, double cutoff, std::int64_t& index) {
     const long double scaled = position / static_cast<long double>(cutoff);
-    // Below 2^50 a correctly-rounded binary64 (or wider) division can move
-    // floor by at most one. Queries include an extra bin on both sides.
+    // Correctly-rounded IEEE division by cutoff > 0 and floor are monotonically
+    // non-decreasing, so certified reach.lo <= t_lo <= reach.hi implies
+    // bin_coordinate(reach.lo) <= bin_coordinate(t_lo) <= bin_coordinate(reach.hi).
     if (!std::isfinite(scaled) || std::abs(scaled) >= static_cast<long double>(kCoordinateLimit)) {
         return false;
     }
@@ -24,8 +25,7 @@ inline bool bin_coordinate(long double position, double cutoff, std::int64_t& in
 }
 
 // Clamping bin coordinates is monotone, so it may collapse distant bins but
-// cannot exclude an image inside a query's coordinate range. Widen by one to
-// cover division rounding: the nonsaturated quotients have |q| < 2^50.
+// cannot exclude an image inside a query's certified coordinate range.
 inline std::int64_t clamped_bin_floor(long double coordinate, double cutoff) {
     const long double scaled = coordinate / static_cast<long double>(cutoff);
     require_search(!std::isnan(scaled), "cell_list bin bounds are indeterminate");
