@@ -24,6 +24,7 @@ def test_suite_scenarios_cover_all_dimensions_and_scale_range() -> None:
             assert MIN_SCALE_POINTS <= scenario.points <= MAX_SCALE_POINTS, (
                 scenario.name
             )
+            assert scenario.vectors, scenario.name
 
     standard = build_scenarios("standard", include_tensor_core=True)
     standard_scaling = {s.points for s in standard if s.group == "scaling"}
@@ -134,5 +135,12 @@ def test_benchmark_suite_cuda() -> None:
         verify=True,
     )
     assert report["passed"]
+    for row in report["rows"]:
+        cuda_res = row["results"]["cuda"]
+        assert cuda_res["status"] == "passed"
+        assert cuda_res["step3_median_ms"] > 0
+        assert cuda_res["diagnostics"]["gpu_search_ns"] > 0
     table = format_markdown_table(report)
     assert "experimental-tc" in table
+    assert "cuda (e2e)" in table
+    assert "cuda (step3)" in table

@@ -2,41 +2,81 @@
 
 #include <tonari/cuda.hpp>
 
+#include <cstddef>
 #include <cstdint>
-#include <memory>
-#include <new>
-#include <type_traits>
-#include <vector>
+#include <utility>
 
 namespace tonari::cuda_detail {
 
-// Allocator whose default construction leaves trivial elements uninitialized so
-// GPU D2H transfers do not pay for a redundant CPU zero-fill pass first.
-template <class T> struct DefaultInitAllocator : std::allocator<T> {
-    using std::allocator<T>::allocator;
+// Type-erased deleter function so cuda_soa.hpp has zero CUDA header dependency
+// when included by pure-C++ translation units like csrc/python/bindings.cpp.
+void release_host_slab(void* ptr, std::size_t bytes, bool pinned) noexcept;
+void clear_pinned_host_pool() noexcept;
+void shutdown_pinned_host_pool() noexcept;
 
-    template <class U> struct rebind {
-        using other = DefaultInitAllocator<U>;
-    };
+template <class T> class HostBuffer {
+public:
+    HostBuffer() = default;
+    HostBuffer(T* data, std::size_t count, std::size_t cap_bytes, bool pinned) noexcept
+        : data_(data), size_(count), cap_bytes_(cap_bytes), pinned_(pinned) {}
 
-    template <class U> void construct(U* ptr) noexcept(std::is_nothrow_default_constructible_v<U>) {
-        ::new (static_cast<void*>(ptr)) U;
+    HostBuffer(const HostBuffer&) = delete;
+    HostBuffer& operator=(const HostBuffer&) = delete;
+
+    HostBuffer(HostBuffer&& other) noexcept
+        : data_(std::exchange(other.data_, nullptr)), size_(std::exchange(other.size_, 0)),
+          cap_bytes_(std::exchange(other.cap_bytes_, 0)),
+          pinned_(std::exchange(other.pinned_, false)) {}
+
+    HostBuffer& operator=(HostBuffer&& other) noexcept {
+        if (this != &other) {
+            reset();
+            data_ = std::exchange(other.data_, nullptr);
+            size_ = std::exchange(other.size_, 0);
+            cap_bytes_ = std::exchange(other.cap_bytes_, 0);
+            pinned_ = std::exchange(other.pinned_, false);
+        }
+        return *this;
     }
 
-    template <class U, class... Args> void construct(U* ptr, Args&&... args) {
-        ::new (static_cast<void*>(ptr)) U(std::forward<Args>(args)...);
+    ~HostBuffer() { reset(); }
+
+    void reset() noexcept {
+        if (data_ != nullptr) {
+            release_host_slab(data_, cap_bytes_, pinned_);
+            data_ = nullptr;
+            size_ = 0;
+            cap_bytes_ = 0;
+            pinned_ = false;
+        }
     }
+
+    T* data() noexcept { return data_; }
+    const T* data() const noexcept { return data_; }
+    std::size_t size() const noexcept { return size_; }
+    std::size_t capacity_elements() const noexcept { return cap_bytes_ / sizeof(T); }
+    std::size_t capacity_bytes() const noexcept { return cap_bytes_; }
+    bool empty() const noexcept { return size_ == 0; }
+    bool is_pinned() const noexcept { return pinned_; }
+    void set_size(std::size_t count) noexcept { size_ = count; }
+
+    T& operator[](std::size_t idx) noexcept { return data_[idx]; }
+    const T& operator[](std::size_t idx) const noexcept { return data_[idx]; }
+
+private:
+    T* data_ = nullptr;
+    std::size_t size_ = 0;
+    std::size_t cap_bytes_ = 0;
+    bool pinned_ = false;
 };
 
-template <class T> using FastHostVector = std::vector<T, DefaultInitAllocator<T>>;
-
 template <Coordinate T> struct SoaNeighborList {
-    FastHostVector<std::int64_t> structure;
-    FastHostVector<std::int64_t> source;
-    FastHostVector<std::int64_t> target;
-    FastHostVector<std::int32_t> shifts;
-    FastHostVector<T> vectors;
-    FastHostVector<T> distances;
+    HostBuffer<std::int64_t> structure;
+    HostBuffer<std::int64_t> source;
+    HostBuffer<std::int64_t> target;
+    HostBuffer<std::int32_t> shifts;
+    HostBuffer<T> vectors;
+    HostBuffer<T> distances;
     Diagnostics diagnostics;
 };
 

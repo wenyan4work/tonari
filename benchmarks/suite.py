@@ -19,7 +19,7 @@ import gc
 import json
 import math
 import platform
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from statistics import median, quantiles
@@ -56,6 +56,7 @@ DIAGNOSTICS = (
     "target_nodes",
     "device_storage_bytes",
     "device_source_bytes",
+    "gpu_search_ns",
 )
 
 
@@ -76,7 +77,7 @@ class Scenario:
     scale_mode: Literal["isotropic", "slab_fixed_x", "none"] = "isotropic"
     half_list: bool = False
     include_self: bool = False
-    vectors: bool = False
+    vectors: bool = True
     distances: bool = False
     ordering: Literal["unspecified", "source", "lexicographic"] = "unspecified"
     algorithm: Literal[
@@ -410,17 +411,22 @@ def _oom_kind_from_error(exc: BaseException, *, is_cuda: bool) -> str:
     return "host"
 
 
-def _time_call(fn, warmup: int, repeats: int) -> tuple[object, list[float]]:
+def _time_call(
+    fn, warmup: int, repeats: int
+) -> tuple[object, list[float], list[float]]:
     last = None
     for _ in range(warmup):
         last = fn()
     samples: list[float] = []
+    step3_samples: list[float] = []
     for _ in range(repeats):
         t0 = perf_counter_ns()
         last = fn()
         t1 = perf_counter_ns()
         samples.append((t1 - t0) / 1e9)
-    return last, samples
+        if isinstance(last, NeighborList) and last.diagnostics.gpu_search_ns > 0:
+            step3_samples.append(last.diagnostics.gpu_search_ns / 1e9)
+    return last, samples, step3_samples
 
 
 def _summary(samples: list[float], atoms: int, edges: int) -> dict:
@@ -445,6 +451,7 @@ def run_suite(
     *,
     profile: Literal["quick", "standard", "full"] = "standard",
     groups: tuple[str, ...] | None = None,
+    dtype: Literal["float32", "float64"] | None = None,
     cpu_threads: tuple[int, ...] = (1, 4, 8),
     run_cuda: bool = False,
     device: int = 0,
@@ -461,6 +468,8 @@ def run_suite(
     if groups:
         allowed = set(groups)
         scenarios = [s for s in scenarios if s.group in allowed]
+    if dtype is not None:
+        scenarios = [replace(s, dtype=dtype) for s in scenarios]
 
     rows: list[dict] = []
     all_passed = True
@@ -573,7 +582,7 @@ def run_suite(
                     else min(3, repeats)
                 )
                 try:
-                    ref_output, ref_samples = _time_call(
+                    ref_output, ref_samples, _ = _time_call(
                         lambda p=positions, c=cell, m=pbc, sc=scenario, e=est_edges: (
                             ckdtree_reference(
                                 p,
@@ -642,11 +651,11 @@ def run_suite(
                 any_oom = True
                 continue
 
-            run_warmup = 0 if scenario.quadratic else warmup
-            run_repeats = 1 if scenario.quadratic else repeats
+            run_warmup = 0 if (scenario.quadratic and not is_cuda) else warmup
+            run_repeats = 1 if (scenario.quadratic and not is_cuda) else repeats
 
             try:
-                out, samples = _time_call(
+                out, samples, step3_samples = _time_call(
                     lambda kw=backend_kwargs, p=positions, c=cell, m=pbc, sc=scenario, b=budget: (
                         neighbor_list(
                             p,
@@ -678,10 +687,34 @@ def run_suite(
 
             if not isinstance(out, NeighborList):
                 raise TypeError(f"expected NeighborList result, got {type(out)!r}")
+            if scenario.vectors and (
+                out.vectors is None
+                or out.vectors.shape != (len(out), 3)
+                or out.vectors.dtype != positions.dtype
+            ):
+                raise ValueError(
+                    f"expected vectors of shape {(len(out), 3)} and dtype {positions.dtype}, "
+                    f"got {None if out.vectors is None else (out.vectors.shape, out.vectors.dtype)}"
+                )
             any_ran = True
             if row["edges"] is None:
                 row["edges"] = len(out)
             stats = _summary(samples, scenario.points, len(out))
+            if step3_samples:
+                s3_med = median(step3_samples)
+                s3_q1, _, s3_q3 = (
+                    quantiles(step3_samples, n=4, method="inclusive")
+                    if len(step3_samples) > 1
+                    else [s3_med] * 3
+                )
+                stats["step3_median_ms"] = s3_med * 1e3
+                stats["step3_iqr_ms"] = (s3_q3 - s3_q1) * 1e3
+                stats["step3_atoms_per_second"] = (
+                    scenario.points / s3_med if s3_med > 0 else math.inf
+                )
+                stats["step3_edges_per_second"] = (
+                    len(out) / s3_med if s3_med > 0 else math.inf
+                )
             stats["diagnostics"] = {
                 field: getattr(out.diagnostics, field) for field in DIAGNOSTICS
             }
@@ -694,18 +727,40 @@ def run_suite(
             if ref_keys is not None:
                 try:
                     cmp = compare_keys(_keys_from_result(out), ref_keys)
+                    vec_ok = True
+                    vec_max_err = 0.0
+                    if cmp["passed"] and scenario.vectors and len(out) > 0:
+                        expected_vec = (
+                            positions[out.target].astype(np.float64)
+                            - positions[out.source].astype(np.float64)
+                            + out.shifts.astype(np.float64) @ cell.astype(np.float64)
+                        )
+                        vec_max_err = float(
+                            np.max(
+                                np.abs(out.vectors.astype(np.float64) - expected_vec)
+                            )
+                        )
+                        tol = (1e-4 if positions.dtype == np.float32 else 1e-11) * max(
+                            1.0, scenario.cutoff
+                        )
+                        vec_ok = vec_max_err <= tol
                 except Exception as exc:
                     if not is_oom_error(exc):
                         raise
                     stats["verified"] = None
                     stats["verify_oom"] = str(exc)
                 else:
-                    stats["verified"] = bool(cmp["passed"])
-                    if not cmp["passed"]:
+                    passed_verify = bool(cmp["passed"]) and vec_ok
+                    stats["verified"] = passed_verify
+                    if not passed_verify:
                         row_verified = False
                         all_passed = False
                         stats["status"] = "failed"
-                        stats["mismatch"] = cmp
+                        stats["mismatch"] = (
+                            cmp
+                            if not cmp["passed"]
+                            else {"vector_max_error": vec_max_err}
+                        )
             del out
             if scenario.points >= 262_144:
                 gc.collect()
@@ -765,12 +820,15 @@ def run_suite(
     }
 
 
-def _format_cell(entry: dict | None) -> str:
+def _format_cell(entry: dict | None, *, step3: bool = False) -> str:
     if entry is None:
         return "-"
     if entry.get("status") == "oom":
         kind = entry.get("oom_kind")
         return f"OOM ({kind})" if kind else "OOM"
+    if step3:
+        s3 = entry.get("step3_median_ms")
+        return "-" if s3 is None else f"{s3:.2f} ms"
     ms = entry["median_ms"]
     mark = "" if entry.get("verified", True) is not False else " FAIL"
     return f"{ms:.2f} ms{mark}"
@@ -791,9 +849,16 @@ def format_markdown_table(report: dict) -> str:
             for k in r["results"]:
                 if k not in labels:
                     labels.append(k)
+        has_cuda = "cuda" in labels
         has_ck = any(r["ckdtree"] is not None for r in group_rows)
         lines.append(f"### {group}")
-        header = ["Scenario", "N", "Edges", *labels]
+        col_headers: list[str] = []
+        for label in labels:
+            if label == "cuda":
+                col_headers.extend(["cuda (e2e)", "cuda (step3)"])
+            else:
+                col_headers.append(label)
+        header = ["Scenario", "N", "Edges", *col_headers]
         if has_ck:
             header.append("cKDTree (1T)")
             header.append("Best speedup")
@@ -806,6 +871,8 @@ def format_markdown_table(report: dict) -> str:
             for label in labels:
                 entry = r["results"].get(label)
                 cells.append(_format_cell(entry))
+                if label == "cuda" and has_cuda:
+                    cells.append(_format_cell(entry, step3=True))
                 if (
                     entry is not None
                     and entry.get("status") != "oom"
@@ -835,6 +902,11 @@ def main(argv: list[str] | None = None) -> int:
         "--profile", choices=("quick", "standard", "full"), default="standard"
     )
     parser.add_argument("--groups", nargs="+", help="subset of scenario groups")
+    parser.add_argument(
+        "--dtype",
+        choices=("float32", "float64"),
+        help="override dtype for all scenarios (default: scenario defaults)",
+    )
     parser.add_argument("--threads", type=int, nargs="+", default=[1, 4, 8])
     parser.add_argument("--cuda", action="store_true", help="include CUDA backend")
     parser.add_argument("--device", type=int, default=0)
@@ -873,6 +945,7 @@ def main(argv: list[str] | None = None) -> int:
     report = run_suite(
         profile=args.profile,
         groups=tuple(args.groups) if args.groups else None,
+        dtype=args.dtype,
         cpu_threads=tuple(dict.fromkeys(args.threads)),
         run_cuda=args.cuda,
         device=args.device,

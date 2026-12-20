@@ -6,7 +6,8 @@
 namespace gpu_native {
 
 constexpr int kBlock = 256;
-constexpr uint64_t kMaxDenseGridCells = 200'000'000ULL; // covers up to N=64M clouds
+constexpr int kSmemImages = 128;
+constexpr uint64_t kMaxDenseGridCells = 200'000'000ULL;
 
 struct alignas(16) SortedFmid {
     float x;
@@ -19,19 +20,27 @@ struct alignas(16) SortedPubImg {
     int32_t x;
     int32_t y;
     int32_t z;
-    int32_t pad;
+    int32_t is_zero;
 };
 
 struct AmbiguousPair {
     int32_t source;
     int32_t target;
     int64_t shift[3];
+    uint8_t emit_both;
 };
 
 struct WrapParams {
     double cell[9];
+    double approx_origin[3];
     double dual_mid[3][3];
-    double dual_rad[3][3];
+    float cell_f[9];
+    float approx_origin_f[3];
+    float dual_mid_f[3][3];
+    float dual_rad_f[3][3];
+    float origin_frac_mid_f[3];
+    float origin_frac_rad_f[3];
+    float frac_halo_f[3];
     double cutoff;
     uint32_t active_mask;
 };
@@ -41,6 +50,10 @@ struct WrapSummary {
     unsigned long long src_max_ord[3];
     unsigned long long frac_min_ord[3];
     unsigned long long frac_max_ord[3];
+    unsigned long long max_err_ord;
+    unsigned long long max_mag_ord;
+    int max_abs_wrap;
+    int boundary_count;
     int bad_input;
     int fallback;
 };
@@ -48,26 +61,34 @@ struct WrapSummary {
 struct GpuImage {
     int32_t img[3];
     int32_t is_zero;
-    double sh_mid[3];
-    double sh_err[3];
-    double cut_lo[3];
-    double cut_hi[3];
+    uint32_t req_mask;
+    float sh_mid_f[3];
+    float sh_err_f[3];
+    float cut_lo_f[3];
+    float cut_hi_f[3];
 };
 
-struct BinSummary {
-    long long min_bin[3];
-    long long max_bin[3];
-    unsigned long long max_unc_ord[3];
+struct CountSummary {
     unsigned long long max_err_ord;
     unsigned long long max_mag_ord;
     int fallback;
 };
 
+struct GridGeom {
+    double origin[3];
+    float origin_f[3];
+    float inv_bin_f;
+    int32_t grid_lo[3];
+    int32_t grid_dim[3];
+};
+
 struct DenseSearchParams {
     double cell[9];
+    float cell_f[9];
     double cutoff;
-    double unc[3];
-    int64_t grid_lo[3];
+    float inv_bin_f;
+    float r_pad_f;
+    int32_t grid_lo[3];
     int32_t grid_dim[3];
     int64_t structure_offset;
     float fast_reject_r2;
@@ -78,6 +99,20 @@ struct DenseSearchParams {
     bool include_self;
     bool need_vectors;
     bool need_distances;
+};
+
+struct LexKey {
+    int64_t source;
+    int64_t target;
+    int32_t sx;
+    int32_t sy;
+    int32_t sz;
+};
+
+struct LexKeyDecomposer {
+    __host__ __device__ auto operator()(LexKey& k) const {
+        return cuda::std::tie(k.source, k.target, k.sx, k.sy, k.sz);
+    }
 };
 
 __host__ __device__ __forceinline__ uint64_t double_to_ordered(double v) {
@@ -98,494 +133,1012 @@ __host__ __device__ __forceinline__ double ordered_to_double(uint64_t ord) {
 #endif
 }
 
-template <class T>
-__global__ void
-wrap_and_bounds_kernel(const T* __restrict__ positions, int64_t count, WrapParams params,
-                       double* __restrict__ w_val_out, float* __restrict__ w_err_out,
-                       int32_t* __restrict__ wraps_out, WrapSummary* __restrict__ summary) {
-    double local_smin[3] = {INFINITY, INFINITY, INFINITY};
-    double local_smax[3] = {-INFINITY, -INFINITY, -INFINITY};
-    double local_fmin[3] = {INFINITY, INFINITY, INFINITY};
-    double local_fmax[3] = {-INFINITY, -INFINITY, -INFINITY};
-    int local_bad = 0;
-    int local_fallback = 0;
+struct MinMaxBoxD {
+    double smin[3];
+    double smax[3];
+    int bad;
+    int fallback;
+};
 
-    constexpr double kFastLimit = 0x1p38;
-    const bool periodic = params.active_mask != 0U;
+struct MinMaxBoxDOp {
+    __device__ __forceinline__ MinMaxBoxD operator()(const MinMaxBoxD& a,
+                                                     const MinMaxBoxD& b) const {
+        MinMaxBoxD out;
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            out.smin[c] = fmin(a.smin[c], b.smin[c]);
+            out.smax[c] = fmax(a.smax[c], b.smax[c]);
+        }
+        out.bad = a.bad | b.bad;
+        out.fallback = a.fallback | b.fallback;
+        return out;
+    }
+};
 
+struct MinMaxBoxF {
+    float smin[3];
+    float smax[3];
+    float fmin_v[3];
+    float fmax_v[3];
+    float max_err;
+    float max_mag;
+    int max_abs_wrap;
+    int boundary_count;
+    int bad;
+    int fallback;
+};
+
+struct MinMaxBoxFOp {
+    __device__ __forceinline__ MinMaxBoxF operator()(const MinMaxBoxF& a,
+                                                     const MinMaxBoxF& b) const {
+        MinMaxBoxF out;
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            out.smin[c] = fminf(a.smin[c], b.smin[c]);
+            out.smax[c] = fmaxf(a.smax[c], b.smax[c]);
+            out.fmin_v[c] = fminf(a.fmin_v[c], b.fmin_v[c]);
+            out.fmax_v[c] = fmaxf(a.fmax_v[c], b.fmax_v[c]);
+        }
+        out.max_err = fmaxf(a.max_err, b.max_err);
+        out.max_mag = fmaxf(a.max_mag, b.max_mag);
+        out.max_abs_wrap = max(a.max_abs_wrap, b.max_abs_wrap);
+        out.boundary_count = a.boundary_count + b.boundary_count;
+        out.bad = a.bad | b.bad;
+        out.fallback = a.fallback | b.fallback;
+        return out;
+    }
+};
+
+// Pure-FP32 nonperiodic bounds kernel for float inputs (zero FP64 ops!).
+__global__ void bounds_0p_f32_kernel(const float* __restrict__ positions, int64_t count,
+                                     WrapSummary* __restrict__ summary) {
+    MinMaxBoxF acc;
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        acc.smin[c] = INFINITY;
+        acc.smax[c] = -INFINITY;
+        acc.fmin_v[c] = 0.0f;
+        acc.fmax_v[c] = 0.0f;
+    }
+    acc.max_err = 0.0f;
+    acc.max_mag = 0.0f;
+    acc.max_abs_wrap = 0;
+    acc.boundary_count = 0;
+    acc.bad = 0;
+    acc.fallback = 0;
+
+    constexpr float kFastLimit = 0x1p38f;
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-        const double p0 = static_cast<double>(positions[3 * i]);
-        const double p1 = static_cast<double>(positions[3 * i + 1]);
-        const double p2 = static_cast<double>(positions[3 * i + 2]);
+        const float p0 = positions[3 * i];
+        const float p1 = positions[3 * i + 1];
+        const float p2 = positions[3 * i + 2];
         if (!isfinite(p0) || !isfinite(p1) || !isfinite(p2)) {
-            local_bad = 1;
+            acc.bad = 1;
+            continue;
+        }
+        if (fabsf(p0) > kFastLimit || fabsf(p1) > kFastLimit || fabsf(p2) > kFastLimit) {
+            acc.fallback = 1;
+            continue;
+        }
+        acc.smin[0] = fminf(acc.smin[0], p0);
+        acc.smax[0] = fmaxf(acc.smax[0], p0);
+        acc.smin[1] = fminf(acc.smin[1], p1);
+        acc.smax[1] = fmaxf(acc.smax[1], p1);
+        acc.smin[2] = fminf(acc.smin[2], p2);
+        acc.smax[2] = fmaxf(acc.smax[2], p2);
+    }
+    using BlockReduce = cub::BlockReduce<MinMaxBoxF, kBlock>;
+    __shared__ typename BlockReduce::TempStorage smem;
+    const MinMaxBoxF reduced = BlockReduce(smem).Reduce(acc, MinMaxBoxFOp{});
+    if (threadIdx.x == 0) {
+        if (reduced.bad) {
+            atomicExch(&summary->bad_input, 1);
+        }
+        if (reduced.fallback) {
+            atomicExch(&summary->fallback, 1);
+        }
+        for (int c = 0; c < 3; ++c) {
+            if (isfinite(reduced.smin[c])) {
+                atomicMin(&summary->src_min_ord[c],
+                          double_to_ordered(static_cast<double>(reduced.smin[c])));
+            }
+            if (isfinite(reduced.smax[c])) {
+                atomicMax(&summary->src_max_ord[c],
+                          double_to_ordered(static_cast<double>(reduced.smax[c])));
+            }
+        }
+    }
+}
+
+__global__ void bounds_0p_f64_kernel(const double* __restrict__ positions, int64_t count,
+                                     WrapSummary* __restrict__ summary) {
+    MinMaxBoxD acc;
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        acc.smin[c] = INFINITY;
+        acc.smax[c] = -INFINITY;
+    }
+    acc.bad = 0;
+    acc.fallback = 0;
+
+    constexpr double kFastLimit = 0x1p38;
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const double p0 = positions[3 * i];
+        const double p1 = positions[3 * i + 1];
+        const double p2 = positions[3 * i + 2];
+        if (!isfinite(p0) || !isfinite(p1) || !isfinite(p2)) {
+            acc.bad = 1;
             continue;
         }
         if (fabs(p0) > kFastLimit || fabs(p1) > kFastLimit || fabs(p2) > kFastLimit) {
-            local_fallback = 1;
+            acc.fallback = 1;
             continue;
         }
+        acc.smin[0] = fmin(acc.smin[0], p0);
+        acc.smax[0] = fmax(acc.smax[0], p0);
+        acc.smin[1] = fmin(acc.smin[1], p1);
+        acc.smax[1] = fmax(acc.smax[1], p1);
+        acc.smin[2] = fmin(acc.smin[2], p2);
+        acc.smax[2] = fmax(acc.smax[2], p2);
+    }
+    using BlockReduce = cub::BlockReduce<MinMaxBoxD, kBlock>;
+    __shared__ typename BlockReduce::TempStorage smem;
+    const MinMaxBoxD reduced = BlockReduce(smem).Reduce(acc, MinMaxBoxDOp{});
+    if (threadIdx.x == 0) {
+        if (reduced.bad) {
+            atomicExch(&summary->bad_input, 1);
+        }
+        if (reduced.fallback) {
+            atomicExch(&summary->fallback, 1);
+        }
+        for (int c = 0; c < 3; ++c) {
+            if (isfinite(reduced.smin[c])) {
+                atomicMin(&summary->src_min_ord[c], double_to_ordered(reduced.smin[c]));
+            }
+            if (isfinite(reduced.smax[c])) {
+                atomicMax(&summary->src_max_ord[c], double_to_ordered(reduced.smax[c]));
+            }
+        }
+    }
+}
 
-        if (!periodic) {
-            local_smin[0] = fmin(local_smin[0], p0);
-            local_smax[0] = fmax(local_smax[0], p0);
-            local_smin[1] = fmin(local_smin[1], p1);
-            local_smax[1] = fmax(local_smax[1], p1);
-            local_smin[2] = fmin(local_smin[2], p2);
-            local_smax[2] = fmax(local_smax[2], p2);
-            continue;
+// Periodic wrap & bounds kernel: pure-FP32 reduction & error bounds (minimal FP64
+// ops even in FP64 mode), keeping wrap=0 whenever frac is already inside [0, 1].
+template <class T>
+__global__ void wrap_periodic_kernel(const T* __restrict__ positions, int64_t count,
+                                     WrapParams params, float4* __restrict__ w_f4_out,
+                                     int4* __restrict__ wraps4_out,
+                                     WrapSummary* __restrict__ summary) {
+    MinMaxBoxF acc;
+#pragma unroll
+    for (int c = 0; c < 3; ++c) {
+        acc.smin[c] = INFINITY;
+        acc.smax[c] = -INFINITY;
+        acc.fmin_v[c] = INFINITY;
+        acc.fmax_v[c] = -INFINITY;
+    }
+    acc.max_err = 0.0f;
+    acc.max_mag = 0.0f;
+    acc.max_abs_wrap = 0;
+    acc.boundary_count = 0;
+    acc.bad = 0;
+    acc.fallback = 0;
+
+    constexpr double kFastLimit = 0x1p38;
+    constexpr float kFracSlack = 1.0e-3f;
+    const float max_we_limit = static_cast<float>(1.0e-4 * params.cutoff);
+
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const T r0 = positions[3 * i];
+        const T r1 = positions[3 * i + 1];
+        const T r2 = positions[3 * i + 2];
+        const float f0 = static_cast<float>(r0);
+        const float f1 = static_cast<float>(r1);
+        const float f2 = static_cast<float>(r2);
+
+        if constexpr (std::is_same_v<T, float>) {
+            if (!isfinite(f0) || !isfinite(f1) || !isfinite(f2)) {
+                acc.bad = 1;
+                continue;
+            }
+            if (fabsf(f0) > 0x1p38f || fabsf(f1) > 0x1p38f || fabsf(f2) > 0x1p38f) {
+                acc.fallback = 1;
+                continue;
+            }
+        } else {
+            if (!isfinite(r0) || !isfinite(r1) || !isfinite(r2)) {
+                acc.bad = 1;
+                continue;
+            }
+            if (fabs(r0) > kFastLimit || fabs(r1) > kFastLimit || fabs(r2) > kFastLimit) {
+                acc.fallback = 1;
+                continue;
+            }
         }
 
         int32_t wrap[3] = {0, 0, 0};
         bool ok = true;
-        for (int a = 0; a < 3; ++a) {
-            if ((params.active_mask & (1U << a)) == 0U) {
-                continue;
-            }
-            const double frac = p0 * params.dual_mid[0][a] + p1 * params.dual_mid[1][a] +
-                                p2 * params.dual_mid[2][a];
-            if (!isfinite(frac) || fabs(frac) >= 0x1p30) {
-                ok = false;
-                break;
-            }
-            wrap[a] = static_cast<int32_t>(floor(frac));
-        }
-        if (!ok) {
-            local_fallback = 1;
-            continue;
-        }
-
-        double wv[3] = {p0, p1, p2};
-        double we[3] = {0.0, 0.0, 0.0};
-        for (int c = 0; c < 3; ++c) {
-            double val = wv[c];
-            double scale = fabs(val);
+        if (fabsf(f0) < 0x1p20f && fabsf(f1) < 0x1p20f && fabsf(f2) < 0x1p20f) {
+#pragma unroll
             for (int a = 0; a < 3; ++a) {
-                if (wrap[a] != 0) {
-                    const double term = static_cast<double>(-wrap[a]) * params.cell[3 * a + c];
-                    val += term;
-                    scale += fabs(term);
+                if ((params.active_mask & (1U << a)) == 0U) {
+                    continue;
+                }
+                const float frac = f0 * params.dual_mid_f[0][a] + f1 * params.dual_mid_f[1][a] +
+                                   f2 * params.dual_mid_f[2][a];
+                if (isfinite(frac) && fabsf(frac) < 0x1p22f) {
+                    // Keep wrap == 0 when already inside [0, 1] (within 1e-5) so
+                    // wrapped clouds avoid spurious +-1 wraps at cell faces.
+                    if (frac < -1.0e-5f || frac > 1.0f + 1.0e-5f) {
+                        wrap[a] = __float2int_rd(frac);
+                    }
+                } else {
+                    ok = false;
+                    break;
                 }
             }
-            const double err = 0x1p-47 * scale + 0x1p-890;
-            if (!isfinite(val) || !isfinite(err) || fabs(val) > kFastLimit ||
-                err > 1e-6 * params.cutoff) {
-                ok = false;
-                break;
-            }
-            wv[c] = val;
-            we[c] = err;
+        } else {
+            ok = false;
         }
         if (!ok) {
-            local_fallback = 1;
+            ok = true;
+            wrap[0] = wrap[1] = wrap[2] = 0;
+            const double p0 = static_cast<double>(r0);
+            const double p1 = static_cast<double>(r1);
+            const double p2 = static_cast<double>(r2);
+#pragma unroll
+            for (int a = 0; a < 3; ++a) {
+                if ((params.active_mask & (1U << a)) == 0U) {
+                    continue;
+                }
+                const double frac = p0 * params.dual_mid[0][a] + p1 * params.dual_mid[1][a] +
+                                    p2 * params.dual_mid[2][a];
+                if (!isfinite(frac) || fabs(frac) >= 0x1p29) {
+                    ok = false;
+                    break;
+                }
+                if (frac < -1.0e-5 || frac > 1.0 + 1.0e-5) {
+                    wrap[a] = static_cast<int32_t>(floor(frac));
+                }
+            }
+        }
+        if (!ok) {
+            acc.fallback = 1;
             continue;
         }
 
-        double flo[3] = {0.0, 0.0, 0.0};
-        double fhi[3] = {0.0, 0.0, 0.0};
+        const bool zero_wrap = (wrap[0] | wrap[1] | wrap[2]) == 0;
+        float wf[3];
+        float we[3];
+        if constexpr (std::is_same_v<T, float>) {
+            const float pf[3] = {f0, f1, f2};
+            bool fp32_ok = true;
+            if (zero_wrap) {
+#pragma unroll
+                for (int c = 0; c < 3; ++c) {
+                    const float rel = pf[c] - params.approx_origin_f[c];
+                    const float err = 0x1p-23f * fabsf(rel) + 0x1p-120f;
+                    if (!isfinite(rel) || fabsf(rel) > 0x1p21f || err > max_we_limit) {
+                        fp32_ok = false;
+                        break;
+                    }
+                    wf[c] = rel;
+                    we[c] = err;
+                }
+            } else if (abs(wrap[0]) < (1 << 22) && abs(wrap[1]) < (1 << 22) &&
+                       abs(wrap[2]) < (1 << 22)) {
+#pragma unroll
+                for (int c = 0; c < 3; ++c) {
+                    float val = pf[c] - params.approx_origin_f[c];
+                    float scale = fabsf(pf[c]) + fabsf(params.approx_origin_f[c]);
+#pragma unroll
+                    for (int a = 0; a < 3; ++a) {
+                        if (wrap[a] != 0) {
+                            const float term =
+                                static_cast<float>(-wrap[a]) * params.cell_f[3 * a + c];
+                            val += term;
+                            scale += fabsf(term);
+                        }
+                    }
+                    const float err = 0x1p-19f * scale + 0x1p-120f;
+                    if (!isfinite(val) || !isfinite(err) || fabsf(val) > 0x1p21f ||
+                        err > max_we_limit) {
+                        fp32_ok = false;
+                        break;
+                    }
+                    wf[c] = val;
+                    we[c] = err;
+                }
+            } else {
+                fp32_ok = false;
+            }
+            if (!fp32_ok) {
+                const double pd[3] = {static_cast<double>(f0), static_cast<double>(f1),
+                                      static_cast<double>(f2)};
+#pragma unroll
+                for (int c = 0; c < 3; ++c) {
+                    double val = pd[c] - params.approx_origin[c];
+                    double scale = fabs(pd[c]) + fabs(params.approx_origin[c]);
+#pragma unroll
+                    for (int a = 0; a < 3; ++a) {
+                        if (wrap[a] != 0) {
+                            const double term =
+                                static_cast<double>(-wrap[a]) * params.cell[3 * a + c];
+                            val += term;
+                            scale += fabs(term);
+                        }
+                    }
+                    const float fv = static_cast<float>(val);
+                    const float err_f =
+                        0x1p-23f * fabsf(fv) +
+                        __double2float_ru((zero_wrap ? 0x1p-50 * fabs(val) : 0x1p-47 * scale) +
+                                          0x1p-120);
+                    if (!isfinite(fv) || !isfinite(err_f) || fabsf(fv) > 0x1p21f ||
+                        err_f > max_we_limit) {
+                        ok = false;
+                        break;
+                    }
+                    wf[c] = fv;
+                    we[c] = err_f;
+                }
+            }
+        } else {
+            const double pd[3] = {r0, r1, r2};
+            if (zero_wrap) {
+                // Only 3 FP64 subtractions; IEEE-754 float cast error is bounded
+                // strictly by 2^-24 * |fv| + 2^-150, certified in pure FP32!
+#pragma unroll
+                for (int c = 0; c < 3; ++c) {
+                    const float fv = static_cast<float>(pd[c] - params.approx_origin[c]);
+                    const float err_f = 0x1p-23f * fabsf(fv) + 0x1p-120f;
+                    if (!isfinite(fv) || fabsf(fv) > 0x1p21f || err_f > max_we_limit) {
+                        ok = false;
+                        break;
+                    }
+                    wf[c] = fv;
+                    we[c] = err_f;
+                }
+            } else {
+#pragma unroll
+                for (int c = 0; c < 3; ++c) {
+                    double val = pd[c] - params.approx_origin[c];
+                    double scale = fabs(pd[c]) + fabs(params.approx_origin[c]);
+#pragma unroll
+                    for (int a = 0; a < 3; ++a) {
+                        if (wrap[a] != 0) {
+                            const double term =
+                                static_cast<double>(-wrap[a]) * params.cell[3 * a + c];
+                            val += term;
+                            scale += fabs(term);
+                        }
+                    }
+                    const float fv = static_cast<float>(val);
+                    const float err_f =
+                        0x1p-23f * fabsf(fv) + __double2float_ru(0x1p-47 * scale + 0x1p-120);
+                    if (!isfinite(fv) || !isfinite(err_f) || fabsf(fv) > 0x1p21f ||
+                        err_f > max_we_limit) {
+                        ok = false;
+                        break;
+                    }
+                    wf[c] = fv;
+                    we[c] = err_f;
+                }
+            }
+        }
+        if (!ok) {
+            acc.fallback = 1;
+            continue;
+        }
+
+        // Certified FP32 fractional bounds around origin_frac_mid_f.
+        float flo[3] = {0.0f, 0.0f, 0.0f};
+        float fhi[3] = {0.0f, 0.0f, 0.0f};
+        uint32_t bmask = 0;
+#pragma unroll
         for (int a = 0; a < 3; ++a) {
             if ((params.active_mask & (1U << a)) == 0U) {
                 continue;
             }
-            double fval = 0.0;
-            double ferr = 0.0;
+            float fval = params.origin_frac_mid_f[a];
+            float ferr = params.origin_frac_rad_f[a];
+#pragma unroll
             for (int c = 0; c < 3; ++c) {
-                const double dm = params.dual_mid[c][a];
-                const double dr = params.dual_rad[c][a];
-                const double prod = wv[c] * dm;
+                const float dm = params.dual_mid_f[c][a];
+                const float dr = params.dual_rad_f[c][a];
+                const float prod = wf[c] * dm;
                 fval += prod;
-                ferr += fabs(wv[c]) * dr + we[c] * (fabs(dm) + dr) + 0x1p-48 * fabs(prod);
+                ferr += fabsf(wf[c]) * dr + we[c] * (fabsf(dm) + dr) + 0x1p-20f * fabsf(prod);
             }
-            ferr = (ferr + 0x1p-48 * fabs(fval)) * (1.0 + 0x1p-45) + 0x1p-890;
-            flo[a] = __dsub_rd(fval, 2.0 * ferr);
-            fhi[a] = __dadd_ru(fval, 2.0 * ferr);
+            ferr = (ferr + 0x1p-20f * fabsf(fval)) * (1.0f + 0x1p-18f) + 0x1p-120f;
+            flo[a] = __fsub_rd(fval, 2.0f * ferr);
+            fhi[a] = __fadd_ru(fval, 2.0f * ferr);
             if (!isfinite(flo[a]) || !isfinite(fhi[a])) {
                 ok = false;
                 break;
             }
+            if (flo[a] <= kFracSlack + params.frac_halo_f[a]) {
+                bmask |= (1U << (2 * a));
+            }
+            if (fhi[a] >= (1.0f - kFracSlack) - params.frac_halo_f[a]) {
+                bmask |= (1U << (2 * a + 1));
+            }
         }
         if (!ok) {
-            local_fallback = 1;
+            acc.fallback = 1;
             continue;
         }
 
-        wraps_out[3 * i] = wrap[0];
-        wraps_out[3 * i + 1] = wrap[1];
-        wraps_out[3 * i + 2] = wrap[2];
-        for (int c = 0; c < 3; ++c) {
-            const float pad_f = __double2float_ru(2.0 * we[c]);
-            w_val_out[3 * i + c] = wv[c];
-            w_err_out[3 * i + c] = pad_f;
-            const double pad = static_cast<double>(pad_f);
-            local_smin[c] = fmin(local_smin[c], __dsub_rd(wv[c], pad));
-            local_smax[c] = fmax(local_smax[c], __dadd_ru(wv[c], pad));
+        const float max_we = fmaxf(we[0], fmaxf(we[1], we[2]));
+        const float pad_f = __fmul_ru(2.0f, max_we);
+        w_f4_out[i] = make_float4(wf[0], wf[1], wf[2], pad_f);
+        wraps4_out[i] = make_int4(wrap[0], wrap[1], wrap[2], static_cast<int32_t>(bmask));
+
+        if (!zero_wrap) {
+            acc.max_abs_wrap =
+                max(acc.max_abs_wrap, max(abs(wrap[0]), max(abs(wrap[1]), abs(wrap[2]))));
         }
+        if (bmask != 0U) {
+            ++acc.boundary_count;
+        }
+        acc.max_err = fmaxf(acc.max_err, pad_f);
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            acc.max_mag = fmaxf(acc.max_mag, fabsf(wf[c]));
+            acc.smin[c] = fminf(acc.smin[c], __fsub_rd(wf[c], pad_f));
+            acc.smax[c] = fmaxf(acc.smax[c], __fadd_ru(wf[c], pad_f));
+        }
+#pragma unroll
         for (int a = 0; a < 3; ++a) {
             if ((params.active_mask & (1U << a)) != 0U) {
-                local_fmin[a] = fmin(local_fmin[a], flo[a]);
-                local_fmax[a] = fmax(local_fmax[a], fhi[a]);
+                acc.fmin_v[a] = fminf(acc.fmin_v[a], flo[a]);
+                acc.fmax_v[a] = fmaxf(acc.fmax_v[a], fhi[a]);
             }
         }
     }
 
-    using ReduceD = cub::BlockReduce<double, kBlock>;
-    using ReduceI = cub::BlockReduce<int, kBlock>;
-    __shared__ union {
-        typename ReduceD::TempStorage d_tmp;
-        typename ReduceI::TempStorage i_tmp;
-    } smem;
-
-    const int any_bad = ReduceI(smem.i_tmp).Sum(local_bad);
-    __syncthreads();
-    if (threadIdx.x == 0 && any_bad > 0) {
-        atomicExch(&summary->bad_input, 1);
-    }
-    const int any_fb = ReduceI(smem.i_tmp).Sum(local_fallback);
-    __syncthreads();
-    if (threadIdx.x == 0 && any_fb > 0) {
-        atomicExch(&summary->fallback, 1);
-    }
-
-    for (int c = 0; c < 3; ++c) {
-        const double bmin = ReduceD(smem.d_tmp).Reduce(local_smin[c], cuda::minimum<>{});
-        __syncthreads();
-        const double bmax = ReduceD(smem.d_tmp).Reduce(local_smax[c], cuda::maximum<>{});
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            if (isfinite(bmin)) {
-                atomicMin(&summary->src_min_ord[c], double_to_ordered(bmin));
-            }
-            if (isfinite(bmax)) {
-                atomicMax(&summary->src_max_ord[c], double_to_ordered(bmax));
-            }
+    using BlockReduce = cub::BlockReduce<MinMaxBoxF, kBlock>;
+    __shared__ typename BlockReduce::TempStorage smem;
+    const MinMaxBoxF reduced = BlockReduce(smem).Reduce(acc, MinMaxBoxFOp{});
+    if (threadIdx.x == 0) {
+        if (reduced.bad) {
+            atomicExch(&summary->bad_input, 1);
         }
-    }
-    if (periodic) {
-        for (int a = 0; a < 3; ++a) {
-            if ((params.active_mask & (1U << a)) == 0U) {
-                continue;
+        if (reduced.fallback) {
+            atomicExch(&summary->fallback, 1);
+        }
+        if (reduced.max_abs_wrap > 0) {
+            atomicMax(&summary->max_abs_wrap, reduced.max_abs_wrap);
+        }
+        if (reduced.boundary_count > 0) {
+            atomicAdd(&summary->boundary_count, reduced.boundary_count);
+        }
+        if (isfinite(reduced.max_err)) {
+            atomicMax(&summary->max_err_ord,
+                      double_to_ordered(static_cast<double>(reduced.max_err)));
+        }
+        if (isfinite(reduced.max_mag)) {
+            atomicMax(&summary->max_mag_ord,
+                      double_to_ordered(static_cast<double>(reduced.max_mag)));
+        }
+        for (int c = 0; c < 3; ++c) {
+            if (isfinite(reduced.smin[c])) {
+                atomicMin(&summary->src_min_ord[c],
+                          double_to_ordered(static_cast<double>(reduced.smin[c])));
             }
-            const double fmin_b = ReduceD(smem.d_tmp).Reduce(local_fmin[a], cuda::minimum<>{});
-            __syncthreads();
-            const double fmax_b = ReduceD(smem.d_tmp).Reduce(local_fmax[a], cuda::maximum<>{});
-            __syncthreads();
-            if (threadIdx.x == 0) {
-                if (isfinite(fmin_b)) {
-                    atomicMin(&summary->frac_min_ord[a], double_to_ordered(fmin_b));
+            if (isfinite(reduced.smax[c])) {
+                atomicMax(&summary->src_max_ord[c],
+                          double_to_ordered(static_cast<double>(reduced.smax[c])));
+            }
+            if ((params.active_mask & (1U << c)) != 0U) {
+                if (isfinite(reduced.fmin_v[c])) {
+                    atomicMin(&summary->frac_min_ord[c],
+                              double_to_ordered(static_cast<double>(reduced.fmin_v[c])));
                 }
-                if (isfinite(fmax_b)) {
-                    atomicMax(&summary->frac_max_ord[a], double_to_ordered(fmax_b));
+                if (isfinite(reduced.fmax_v[c])) {
+                    atomicMax(&summary->frac_max_ord[c],
+                              double_to_ordered(static_cast<double>(reduced.fmax_v[c])));
                 }
             }
         }
     }
 }
 
-__global__ void count_halo_kernel(const double* __restrict__ w_val, const float* __restrict__ w_err,
-                                  int64_t count, const GpuImage* __restrict__ images,
-                                  int num_images, int64_t* __restrict__ counts_out) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-        const double w0 = w_val[3 * i];
-        const double w1 = w_val[3 * i + 1];
-        const double w2 = w_val[3 * i + 2];
-        const double e0 = static_cast<double>(w_err[3 * i]);
-        const double e1 = static_cast<double>(w_err[3 * i + 1]);
-        const double e2 = static_cast<double>(w_err[3 * i + 2]);
-        const double lo0 = __dsub_rd(w0, e0);
-        const double hi0 = __dadd_ru(w0, e0);
-        const double lo1 = __dsub_rd(w1, e1);
-        const double hi1 = __dadd_ru(w1, e1);
-        const double lo2 = __dsub_rd(w2, e2);
-        const double hi2 = __dadd_ru(w2, e2);
-        int64_t kept = 0;
-        for (int k = 0; k < num_images; ++k) {
-            const GpuImage& im = images[k];
-            if (im.is_zero || !(hi0 < im.cut_lo[0] || lo0 > im.cut_hi[0] || hi1 < im.cut_lo[1] ||
-                                lo1 > im.cut_hi[1] || hi2 < im.cut_lo[2] || lo2 > im.cut_hi[2])) {
-                ++kept;
-            }
-        }
-        counts_out[i] = kept;
-    }
-}
+struct ErrMagAcc {
+    float max_err;
+    float max_mag;
+    int fallback;
+};
 
-__device__ __forceinline__ bool encode_point_and_bin(double t_val[3], double t_err[3],
-                                                     const double origin[3], double cutoff,
-                                                     float f_out[3], int64_t bin_out[3],
-                                                     double& max_err, double& max_mag,
-                                                     double unc[3]) {
-    constexpr double kSafe = 0x1p38;
-    for (int c = 0; c < 3; ++c) {
-        const double t_lo = __dsub_rd(t_val[c], t_err[c]);
-        const double t_hi = __dadd_ru(t_val[c], t_err[c]);
-        if (!isfinite(t_lo) || !isfinite(t_hi)) {
-            return false;
-        }
-        const double scaled = __ddiv_rn(t_lo, cutoff);
-        if (!isfinite(scaled) || fabs(scaled) >= static_cast<double>(kCoordinateLimit)) {
-            return false;
-        }
-        bin_out[c] = static_cast<int64_t>(floor(scaled));
-        unc[c] = fmax(unc[c], __dsub_ru(t_hi, t_lo));
-
-        const double rel = t_val[c] - origin[c];
-        const double rel_err = t_err[c] + 0x1p-48 * (fabs(t_val[c]) + fabs(origin[c])) + 0x1p-900;
-        if (!isfinite(rel) || !isfinite(rel_err) || fabs(rel) > kSafe) {
-            return false;
-        }
-        const float f = static_cast<float>(rel);
-        if (!isfinite(f)) {
-            return false;
-        }
-        f_out[c] = f;
-        const double ferr =
-            rel_err + fabs(rel - static_cast<double>(f)) + 0x1p-48 * fabs(rel) + 0x1p-120;
-        max_err = fmax(max_err, ferr);
-        max_mag = fmax(max_mag, fabs(static_cast<double>(f)));
+struct ErrMagOp {
+    __device__ __forceinline__ ErrMagAcc operator()(const ErrMagAcc& a, const ErrMagAcc& b) const {
+        return {fmaxf(a.max_err, b.max_err), fmaxf(a.max_mag, b.max_mag), a.fallback | b.fallback};
     }
+};
+
+__device__ __forceinline__ bool fp32_cell_id(const float f[3], const GridGeom& g, int32_t& cid) {
+    const float sx = __fmul_rn(f[0], g.inv_bin_f);
+    const float sy = __fmul_rn(f[1], g.inv_bin_f);
+    const float sz = __fmul_rn(f[2], g.inv_bin_f);
+    if (!isfinite(sx) || !isfinite(sy) || !isfinite(sz) || fabsf(sx) >= 0x1p22f ||
+        fabsf(sy) >= 0x1p22f || fabsf(sz) >= 0x1p22f) {
+        return false;
+    }
+    const int32_t bx = __float2int_rd(sx) - g.grid_lo[0];
+    const int32_t by = __float2int_rd(sy) - g.grid_lo[1];
+    const int32_t bz = __float2int_rd(sz) - g.grid_lo[2];
+    if (bx < 0 || bx >= g.grid_dim[0] || by < 0 || by >= g.grid_dim[1] || bz < 0 ||
+        bz >= g.grid_dim[2]) {
+        return false;
+    }
+    cid = (bx * g.grid_dim[1] + by) * g.grid_dim[2] + bz;
     return true;
 }
 
-__device__ __forceinline__ void reduce_bin_summary(int local_fb, long long lmin[3],
-                                                   long long lmax[3], double lunc[3], double lerr,
-                                                   double lmag, BinSummary* summary) {
-    using ReduceD = cub::BlockReduce<double, kBlock>;
-    using ReduceLL = cub::BlockReduce<long long, kBlock>;
-    using ReduceI = cub::BlockReduce<int, kBlock>;
-    __shared__ union {
-        typename ReduceD::TempStorage d_tmp;
-        typename ReduceLL::TempStorage ll_tmp;
-        typename ReduceI::TempStorage i_tmp;
-    } smem;
+__device__ __forceinline__ int32_t warp_atomic_add_i32(int32_t* counter) {
+    const unsigned mask = __activemask();
+    const int lane = threadIdx.x & 31;
+    const int leader = __ffs(mask) - 1;
+    const int count = __popc(mask);
+    const int rank = __popc(mask & ((1U << lane) - 1U));
+    int32_t base = 0;
+    if (lane == leader) {
+        base = atomicAdd(counter, count);
+    }
+    return __shfl_sync(mask, base, leader) + rank;
+}
 
-    const int any_fb = ReduceI(smem.i_tmp).Sum(local_fb);
-    __syncthreads();
-    if (threadIdx.x == 0 && any_fb > 0) {
-        atomicExch(&summary->fallback, 1);
+__device__ __forceinline__ unsigned long long warp_atomic_add(unsigned long long* counter,
+                                                              unsigned long long delta) {
+    const unsigned mask = __activemask();
+    const int lane = threadIdx.x & 31;
+    const int leader = __ffs(mask) - 1;
+    const unsigned int count = __popc(mask);
+    const unsigned int rank = __popc(mask & ((1U << lane) - 1U));
+    unsigned long long base = 0;
+    if (lane == leader) {
+        base = atomicAdd(counter, static_cast<unsigned long long>(count) * delta);
     }
-    for (int c = 0; c < 3; ++c) {
-        const long long bmin = ReduceLL(smem.ll_tmp).Reduce(lmin[c], cuda::minimum<>{});
-        __syncthreads();
-        const long long bmax = ReduceLL(smem.ll_tmp).Reduce(lmax[c], cuda::maximum<>{});
-        __syncthreads();
-        const double bunc = ReduceD(smem.d_tmp).Reduce(lunc[c], cuda::maximum<>{});
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            atomicMin(&summary->min_bin[c], bmin);
-            atomicMax(&summary->max_bin[c], bmax);
-            if (isfinite(bunc)) {
-                atomicMax(&summary->max_unc_ord[c], double_to_ordered(bunc));
-            }
+    return __shfl_sync(mask, base, leader) + static_cast<unsigned long long>(rank) * delta;
+}
+
+// Warp-level variable-count reservation (called by all 32 lanes of a warp):
+// performs at most 1 global atomicAdd per warp.
+__device__ __forceinline__ unsigned long long warp_reserve_full(unsigned long long* counter,
+                                                                unsigned int my_count) {
+    const int lane = threadIdx.x & 31;
+    unsigned int val = my_count;
+#pragma unroll
+    for (int offset = 1; offset < 32; offset <<= 1) {
+        const unsigned int n = __shfl_up_sync(0xffffffffu, val, offset);
+        if (lane >= offset) {
+            val += n;
         }
     }
-    const double berr = ReduceD(smem.d_tmp).Reduce(lerr, cuda::maximum<>{});
-    __syncthreads();
-    const double bmag = ReduceD(smem.d_tmp).Reduce(lmag, cuda::maximum<>{});
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        if (isfinite(berr)) {
-            atomicMax(&summary->max_err_ord, double_to_ordered(berr));
+    const unsigned int excl = val - my_count;
+    const unsigned int total = __shfl_sync(0xffffffffu, val, 31);
+    unsigned long long base = 0;
+    if (lane == 31 && total > 0U) {
+        base = atomicAdd(counter, static_cast<unsigned long long>(total));
+    }
+    base = __shfl_sync(0xffffffffu, base, 31);
+    return base + static_cast<unsigned long long>(excl);
+}
+
+template <class T>
+__global__ void count_cells_0p_kernel(const T* __restrict__ positions, int64_t count, GridGeom g,
+                                      int32_t* __restrict__ cell_counts) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        float f[3];
+        if constexpr (std::is_same_v<T, float>) {
+            f[0] = positions[3 * i] - g.origin_f[0];
+            f[1] = positions[3 * i + 1] - g.origin_f[1];
+            f[2] = positions[3 * i + 2] - g.origin_f[2];
+        } else {
+            f[0] = static_cast<float>(positions[3 * i] - g.origin[0]);
+            f[1] = static_cast<float>(positions[3 * i + 1] - g.origin[1]);
+            f[2] = static_cast<float>(positions[3 * i + 2] - g.origin[2]);
         }
-        if (isfinite(bmag)) {
-            atomicMax(&summary->max_mag_ord, double_to_ordered(bmag));
+        int32_t cid = 0;
+        if (fp32_cell_id(f, g, cid)) {
+            atomicAdd(&cell_counts[cid], 1);
         }
     }
 }
 
 template <class T>
-__global__ void
-bin_single_image_kernel(const T* __restrict__ positions, const double* __restrict__ w_val,
-                        const float* __restrict__ w_err, const int32_t* __restrict__ wraps,
-                        int64_t count, double origin0, double origin1, double origin2,
-                        double cutoff, Float3* __restrict__ source_fmid,
-                        SortedFmid* __restrict__ node_fmid, SortedPubImg* __restrict__ node_pub_img,
-                        int64_t* __restrict__ node_bx, int64_t* __restrict__ node_by,
-                        int64_t* __restrict__ node_bz, BinSummary* __restrict__ summary) {
-    const double origin[3] = {origin0, origin1, origin2};
-    long long lmin[3] = {LLONG_MAX, LLONG_MAX, LLONG_MAX};
-    long long lmax[3] = {LLONG_MIN, LLONG_MIN, LLONG_MIN};
-    double lunc[3] = {0.0, 0.0, 0.0};
-    double lerr = 0.0;
-    double lmag = 0.0;
-    int local_fb = 0;
-
+__global__ void scatter_0p_kernel(const T* __restrict__ positions, int64_t count, GridGeom g,
+                                  int32_t* __restrict__ cell_cursor,
+                                  SortedFmid* __restrict__ sorted_fmid) {
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-        double tv[3];
-        double te[3];
-        if (w_val != nullptr) {
-            tv[0] = w_val[3 * i];
-            tv[1] = w_val[3 * i + 1];
-            tv[2] = w_val[3 * i + 2];
-            te[0] = static_cast<double>(w_err[3 * i]);
-            te[1] = static_cast<double>(w_err[3 * i + 1]);
-            te[2] = static_cast<double>(w_err[3 * i + 2]);
-        } else {
-            tv[0] = static_cast<double>(positions[3 * i]);
-            tv[1] = static_cast<double>(positions[3 * i + 1]);
-            tv[2] = static_cast<double>(positions[3 * i + 2]);
-            te[0] = te[1] = te[2] = 0.0;
-        }
         float f[3];
-        int64_t bin[3];
-        if (!encode_point_and_bin(tv, te, origin, cutoff, f, bin, lerr, lmag, lunc)) {
-            local_fb = 1;
-            continue;
+        if constexpr (std::is_same_v<T, float>) {
+            f[0] = positions[3 * i] - g.origin_f[0];
+            f[1] = positions[3 * i + 1] - g.origin_f[1];
+            f[2] = positions[3 * i + 2] - g.origin_f[2];
+        } else {
+            f[0] = static_cast<float>(positions[3 * i] - g.origin[0]);
+            f[1] = static_cast<float>(positions[3 * i + 1] - g.origin[1]);
+            f[2] = static_cast<float>(positions[3 * i + 2] - g.origin[2]);
         }
-        if (source_fmid != nullptr) {
-            source_fmid[i] = Float3{f[0], f[1], f[2]};
-        }
-        node_fmid[i] = SortedFmid{f[0], f[1], f[2], static_cast<int32_t>(i)};
-        if (node_pub_img != nullptr) {
-            node_pub_img[i] = SortedPubImg{-wraps[3 * i], -wraps[3 * i + 1], -wraps[3 * i + 2], 0};
-        }
-        node_bx[i] = bin[0];
-        node_by[i] = bin[1];
-        node_bz[i] = bin[2];
-        for (int c = 0; c < 3; ++c) {
-            lmin[c] = min(lmin[c], static_cast<long long>(bin[c]));
-            lmax[c] = max(lmax[c], static_cast<long long>(bin[c]));
+        int32_t cid = 0;
+        if (fp32_cell_id(f, g, cid)) {
+            const int32_t pos = atomicAdd(&cell_cursor[cid], 1);
+            sorted_fmid[pos] = SortedFmid{f[0], f[1], f[2], static_cast<int32_t>(i)};
         }
     }
-    reduce_bin_summary(local_fb, lmin, lmax, lunc, lerr, lmag, summary);
 }
 
-__global__ void emit_halo_and_bin_kernel(
-    const double* __restrict__ w_val, const float* __restrict__ w_err,
-    const int32_t* __restrict__ wraps, const int64_t* __restrict__ halo_offsets, int64_t count,
-    const GpuImage* __restrict__ images, int num_images, double origin0, double origin1,
-    double origin2, double cutoff, Float3* __restrict__ source_fmid,
-    SortedFmid* __restrict__ node_fmid, SortedPubImg* __restrict__ node_pub_img,
-    int64_t* __restrict__ src_bx, int64_t* __restrict__ src_by, int64_t* __restrict__ src_bz,
-    int64_t* __restrict__ node_bx, int64_t* __restrict__ node_by, int64_t* __restrict__ node_bz,
-    BinSummary* __restrict__ summary) {
-    const double origin[3] = {origin0, origin1, origin2};
-    long long lmin[3] = {LLONG_MAX, LLONG_MAX, LLONG_MAX};
-    long long lmax[3] = {LLONG_MIN, LLONG_MIN, LLONG_MIN};
-    double lunc[3] = {0.0, 0.0, 0.0};
-    double lerr = 0.0;
-    double lmag = 0.0;
-    int local_fb = 0;
+__global__ void count_core_and_boundary_kernel(const float4* __restrict__ w_f4,
+                                               const int4* __restrict__ wraps4, int64_t count,
+                                               GridGeom g, int32_t* __restrict__ cell_counts,
+                                               int32_t* __restrict__ boundary_atoms,
+                                               int32_t* __restrict__ boundary_cursor) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const float4 wf = w_f4[i];
+        const float f[3] = {wf.x, wf.y, wf.z};
+        int32_t cid = 0;
+        if (fp32_cell_id(f, g, cid)) {
+            atomicAdd(&cell_counts[cid], 1);
+        }
+        if (boundary_atoms != nullptr && wraps4[i].w != 0) {
+            const int32_t bpos = warp_atomic_add_i32(boundary_cursor);
+            boundary_atoms[bpos] = static_cast<int32_t>(i);
+        }
+    }
+}
+
+__global__ void scatter_core_kernel(const float4* __restrict__ w_f4, int64_t count, GridGeom g,
+                                    int32_t* __restrict__ cell_cursor,
+                                    SortedFmid* __restrict__ sorted_fmid) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const float4 wf = w_f4[i];
+        const float f[3] = {wf.x, wf.y, wf.z};
+        int32_t cid = 0;
+        if (fp32_cell_id(f, g, cid)) {
+            const int32_t pos = atomicAdd(&cell_cursor[cid], 1);
+            sorted_fmid[pos] = SortedFmid{wf.x, wf.y, wf.z, static_cast<int32_t>(i)};
+        }
+    }
+}
+
+__global__ void
+count_halo_only_kernel(const float4* __restrict__ w_f4, const int4* __restrict__ wraps4,
+                       const int32_t* __restrict__ boundary_atoms, int64_t boundary_count,
+                       const GpuImage* __restrict__ images, int num_images, GridGeom g,
+                       int32_t* __restrict__ cell_counts, CountSummary* __restrict__ summary) {
+    __shared__ GpuImage smem_images[kSmemImages];
+    if (num_images <= kSmemImages) {
+        for (int k = threadIdx.x; k < num_images; k += blockDim.x) {
+            smem_images[k] = images[k];
+        }
+        __syncthreads();
+    }
+    const GpuImage* img_ptr = num_images <= kSmemImages ? smem_images : images;
+
+    ErrMagAcc acc{0.0f, 0.0f, 0};
+    for (int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         tid < boundary_count; tid += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const int32_t i = boundary_atoms[tid];
+        const float4 wf = w_f4[i];
+        const uint32_t bmask = static_cast<uint32_t>(wraps4[i].w);
+        const float e = wf.w;
+        const float w0_lo = __fsub_rd(wf.x, e);
+        const float w0_hi = __fadd_ru(wf.x, e);
+        const float w1_lo = __fsub_rd(wf.y, e);
+        const float w1_hi = __fadd_ru(wf.y, e);
+        const float w2_lo = __fsub_rd(wf.z, e);
+        const float w2_hi = __fadd_ru(wf.z, e);
+
+        for (int k = 0; k < num_images; ++k) {
+            const GpuImage& im = img_ptr[k];
+            if ((bmask & im.req_mask) != im.req_mask) {
+                continue;
+            }
+            if (w0_hi < im.cut_lo_f[0] || w0_lo > im.cut_hi_f[0] || w1_hi < im.cut_lo_f[1] ||
+                w1_lo > im.cut_hi_f[1] || w2_hi < im.cut_lo_f[2] || w2_lo > im.cut_hi_f[2]) {
+                continue;
+            }
+            const float f[3] = {wf.x + im.sh_mid_f[0], wf.y + im.sh_mid_f[1],
+                                wf.z + im.sh_mid_f[2]};
+            int32_t cid = 0;
+            if (!fp32_cell_id(f, g, cid)) {
+                acc.fallback = 1;
+                continue;
+            }
+            atomicAdd(&cell_counts[cid], 1);
+#pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const float fa = fabsf(f[c]);
+                const float err = e + im.sh_err_f[c] + 0x1p-23f * fa + 0x1p-120f;
+                acc.max_err = fmaxf(acc.max_err, err);
+                acc.max_mag = fmaxf(acc.max_mag, fa);
+            }
+        }
+    }
+    using BlockReduce = cub::BlockReduce<ErrMagAcc, kBlock>;
+    __shared__ typename BlockReduce::TempStorage smem;
+    const ErrMagAcc reduced = BlockReduce(smem).Reduce(acc, ErrMagOp{});
+    if (threadIdx.x == 0) {
+        if (reduced.fallback) {
+            atomicExch(&summary->fallback, 1);
+        }
+        if (isfinite(reduced.max_err)) {
+            atomicMax(&summary->max_err_ord,
+                      double_to_ordered(static_cast<double>(reduced.max_err)));
+        }
+        if (isfinite(reduced.max_mag)) {
+            atomicMax(&summary->max_mag_ord,
+                      double_to_ordered(static_cast<double>(reduced.max_mag)));
+        }
+    }
+}
+
+__global__ void
+scatter_halo_only_kernel(const float4* __restrict__ w_f4, const int4* __restrict__ wraps4,
+                         const int32_t* __restrict__ boundary_atoms, int64_t boundary_count,
+                         const GpuImage* __restrict__ images, int num_images, GridGeom g,
+                         int32_t* __restrict__ cell_cursor, SortedFmid* __restrict__ sorted_fmid,
+                         SortedPubImg* __restrict__ sorted_pub_img) {
+    __shared__ GpuImage smem_images[kSmemImages];
+    if (num_images <= kSmemImages) {
+        for (int k = threadIdx.x; k < num_images; k += blockDim.x) {
+            smem_images[k] = images[k];
+        }
+        __syncthreads();
+    }
+    const GpuImage* img_ptr = num_images <= kSmemImages ? smem_images : images;
+
+    for (int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+         tid < boundary_count; tid += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const int32_t i = boundary_atoms[tid];
+        const float4 wf = w_f4[i];
+        const int4 wr = wraps4[i];
+        const uint32_t bmask = static_cast<uint32_t>(wr.w);
+        const float e = wf.w;
+        const float w0_lo = __fsub_rd(wf.x, e);
+        const float w0_hi = __fadd_ru(wf.x, e);
+        const float w1_lo = __fsub_rd(wf.y, e);
+        const float w1_hi = __fadd_ru(wf.y, e);
+        const float w2_lo = __fsub_rd(wf.z, e);
+        const float w2_hi = __fadd_ru(wf.z, e);
+
+        for (int k = 0; k < num_images; ++k) {
+            const GpuImage& im = img_ptr[k];
+            if ((bmask & im.req_mask) != im.req_mask) {
+                continue;
+            }
+            if (w0_hi < im.cut_lo_f[0] || w0_lo > im.cut_hi_f[0] || w1_hi < im.cut_lo_f[1] ||
+                w1_lo > im.cut_hi_f[1] || w2_hi < im.cut_lo_f[2] || w2_lo > im.cut_hi_f[2]) {
+                continue;
+            }
+            const float f[3] = {wf.x + im.sh_mid_f[0], wf.y + im.sh_mid_f[1],
+                                wf.z + im.sh_mid_f[2]};
+            int32_t cid = 0;
+            if (!fp32_cell_id(f, g, cid)) {
+                continue;
+            }
+            const int32_t pos = atomicAdd(&cell_cursor[cid], 1);
+            sorted_fmid[pos] = SortedFmid{f[0], f[1], f[2], i};
+            sorted_pub_img[pos] =
+                SortedPubImg{im.img[0] - wr.x, im.img[1] - wr.y, im.img[2] - wr.z, 0};
+        }
+    }
+}
+
+__global__ void count_unified_halo_kernel(const float4* __restrict__ w_f4, int64_t count,
+                                          const GpuImage* __restrict__ images, int num_images,
+                                          GridGeom g, int32_t* __restrict__ cell_counts,
+                                          CountSummary* __restrict__ summary) {
+    __shared__ GpuImage smem_images[kSmemImages];
+    if (num_images <= kSmemImages) {
+        for (int k = threadIdx.x; k < num_images; k += blockDim.x) {
+            smem_images[k] = images[k];
+        }
+        __syncthreads();
+    }
+    const GpuImage* img_ptr = num_images <= kSmemImages ? smem_images : images;
+
+    ErrMagAcc acc{0.0f, 0.0f, 0};
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const float4 wf = w_f4[i];
+        const float e = wf.w;
+        const float w0_lo = __fsub_rd(wf.x, e);
+        const float w0_hi = __fadd_ru(wf.x, e);
+        const float w1_lo = __fsub_rd(wf.y, e);
+        const float w1_hi = __fadd_ru(wf.y, e);
+        const float w2_lo = __fsub_rd(wf.z, e);
+        const float w2_hi = __fadd_ru(wf.z, e);
+
+        for (int k = 0; k < num_images; ++k) {
+            const GpuImage& im = img_ptr[k];
+            if (!im.is_zero &&
+                (w0_hi < im.cut_lo_f[0] || w0_lo > im.cut_hi_f[0] || w1_hi < im.cut_lo_f[1] ||
+                 w1_lo > im.cut_hi_f[1] || w2_hi < im.cut_lo_f[2] || w2_lo > im.cut_hi_f[2])) {
+                continue;
+            }
+            const float f[3] = {im.is_zero ? wf.x : (wf.x + im.sh_mid_f[0]),
+                                im.is_zero ? wf.y : (wf.y + im.sh_mid_f[1]),
+                                im.is_zero ? wf.z : (wf.z + im.sh_mid_f[2])};
+            int32_t cid = 0;
+            if (!fp32_cell_id(f, g, cid)) {
+                acc.fallback = 1;
+                continue;
+            }
+            atomicAdd(&cell_counts[cid], 1);
+#pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                const float fa = fabsf(f[c]);
+                const float err =
+                    e + (im.is_zero ? 0.0f : (im.sh_err_f[c] + 0x1p-23f * fa)) + 0x1p-120f;
+                acc.max_err = fmaxf(acc.max_err, err);
+                acc.max_mag = fmaxf(acc.max_mag, fa);
+            }
+        }
+    }
+    using BlockReduce = cub::BlockReduce<ErrMagAcc, kBlock>;
+    __shared__ typename BlockReduce::TempStorage smem;
+    const ErrMagAcc reduced = BlockReduce(smem).Reduce(acc, ErrMagOp{});
+    if (threadIdx.x == 0) {
+        if (reduced.fallback) {
+            atomicExch(&summary->fallback, 1);
+        }
+        if (isfinite(reduced.max_err)) {
+            atomicMax(&summary->max_err_ord,
+                      double_to_ordered(static_cast<double>(reduced.max_err)));
+        }
+        if (isfinite(reduced.max_mag)) {
+            atomicMax(&summary->max_mag_ord,
+                      double_to_ordered(static_cast<double>(reduced.max_mag)));
+        }
+    }
+}
+
+__global__ void scatter_unified_halo_kernel(const float4* __restrict__ w_f4,
+                                            const int4* __restrict__ wraps4, int64_t count,
+                                            const GpuImage* __restrict__ images, int num_images,
+                                            GridGeom g, int32_t* __restrict__ cell_cursor,
+                                            SortedFmid* __restrict__ sorted_fmid,
+                                            SortedPubImg* __restrict__ sorted_pub_img,
+                                            int32_t* __restrict__ zero_ords,
+                                            int32_t* __restrict__ zero_cursor) {
+    __shared__ GpuImage smem_images[kSmemImages];
+    if (num_images <= kSmemImages) {
+        for (int k = threadIdx.x; k < num_images; k += blockDim.x) {
+            smem_images[k] = images[k];
+        }
+        __syncthreads();
+    }
+    const GpuImage* img_ptr = num_images <= kSmemImages ? smem_images : images;
 
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-        const double w[3] = {w_val[3 * i], w_val[3 * i + 1], w_val[3 * i + 2]};
-        const double e[3] = {static_cast<double>(w_err[3 * i]),
-                             static_cast<double>(w_err[3 * i + 1]),
-                             static_cast<double>(w_err[3 * i + 2])};
-        const double lo0 = __dsub_rd(w[0], e[0]);
-        const double hi0 = __dadd_ru(w[0], e[0]);
-        const double lo1 = __dsub_rd(w[1], e[1]);
-        const double hi1 = __dadd_ru(w[1], e[1]);
-        const double lo2 = __dsub_rd(w[2], e[2]);
-        const double hi2 = __dadd_ru(w[2], e[2]);
-        const int32_t wr0 = wraps[3 * i];
-        const int32_t wr1 = wraps[3 * i + 1];
-        const int32_t wr2 = wraps[3 * i + 2];
+        const float4 wf = w_f4[i];
+        const int4 wr = wraps4[i];
+        const float e = wf.w;
+        const float w0_lo = __fsub_rd(wf.x, e);
+        const float w0_hi = __fadd_ru(wf.x, e);
+        const float w1_lo = __fsub_rd(wf.y, e);
+        const float w1_hi = __fadd_ru(wf.y, e);
+        const float w2_lo = __fsub_rd(wf.z, e);
+        const float w2_hi = __fadd_ru(wf.z, e);
 
-        int64_t out_pos = halo_offsets[i];
         for (int k = 0; k < num_images; ++k) {
-            const GpuImage& im = images[k];
-            if (!im.is_zero && (hi0 < im.cut_lo[0] || lo0 > im.cut_hi[0] || hi1 < im.cut_lo[1] ||
-                                lo1 > im.cut_hi[1] || hi2 < im.cut_lo[2] || lo2 > im.cut_hi[2])) {
+            const GpuImage& im = img_ptr[k];
+            if (!im.is_zero &&
+                (w0_hi < im.cut_lo_f[0] || w0_lo > im.cut_hi_f[0] || w1_hi < im.cut_lo_f[1] ||
+                 w1_lo > im.cut_hi_f[1] || w2_hi < im.cut_lo_f[2] || w2_lo > im.cut_hi_f[2])) {
                 continue;
             }
-            double tv[3];
-            double te[3];
+            const float f[3] = {im.is_zero ? wf.x : (wf.x + im.sh_mid_f[0]),
+                                im.is_zero ? wf.y : (wf.y + im.sh_mid_f[1]),
+                                im.is_zero ? wf.z : (wf.z + im.sh_mid_f[2])};
+            int32_t cid = 0;
+            if (!fp32_cell_id(f, g, cid)) {
+                continue;
+            }
+            const int32_t pos = atomicAdd(&cell_cursor[cid], 1);
+            sorted_fmid[pos] = SortedFmid{f[0], f[1], f[2], static_cast<int32_t>(i)};
+            sorted_pub_img[pos] = SortedPubImg{im.img[0] - wr.x, im.img[1] - wr.y, im.img[2] - wr.z,
+                                               im.is_zero ? 1 : 0};
             if (im.is_zero) {
-                tv[0] = w[0];
-                tv[1] = w[1];
-                tv[2] = w[2];
-                te[0] = e[0];
-                te[1] = e[1];
-                te[2] = e[2];
+                const int32_t zpos = warp_atomic_add_i32(zero_cursor);
+                zero_ords[zpos] = pos;
+            }
+        }
+    }
+}
+
+// Precision-mode geometry reconstruction:
+// - FP32 mode (T = float): certified directed FP32 displacement + sqrtf (exact fallback).
+// - FP64 mode (T = double): certified directed FP64 displacement + sqrt (exact fallback).
+template <class T>
+__device__ __forceinline__ void
+compute_edge_geometry(const T* __restrict__ positions, const DenseSearchParams& params, int32_t s,
+                      int32_t t, const int64_t (&shift)[3], T (&vec_out)[3], T& dist_out,
+                      bool need_dist) {
+    const int64_t s64 = static_cast<int64_t>(s);
+    const int64_t t64 = static_cast<int64_t>(t);
+    if constexpr (std::is_same_v<T, float>) {
+        const float sp_f[3] = {positions[3 * s64], positions[3 * s64 + 1], positions[3 * s64 + 2]};
+        const float tp_f[3] = {positions[3 * t64], positions[3 * t64 + 1], positions[3 * t64 + 2]};
+        const bool zero_shift = shift[0] == 0 && shift[1] == 0 && shift[2] == 0;
+        for (int axis = 0; axis < 3; ++axis) {
+            if (zero_shift) {
+                const float df = tp_f[axis] - sp_f[axis];
+                if (isfinite(df)) {
+                    vec_out[axis] = df;
+                    continue;
+                }
             } else {
-                for (int c = 0; c < 3; ++c) {
-                    tv[c] = w[c] + im.sh_mid[c];
-                    te[c] = e[c] + im.sh_err[c] + 0x1p-48 * (fabs(w[c]) + fabs(im.sh_mid[c])) +
-                            0x1p-900;
+                float lo = __fsub_rd(tp_f[axis], sp_f[axis]);
+                float hi = __fsub_ru(tp_f[axis], sp_f[axis]);
+                bool exact_shift = true;
+                for (int row = 0; row < 3; ++row) {
+                    if (shift[row] != 0) {
+                        const float factor = static_cast<float>(shift[row]);
+                        if (static_cast<int64_t>(factor) == shift[row]) {
+                            lo = __fmaf_rd(factor, params.cell_f[3 * row + axis], lo);
+                            hi = __fmaf_ru(factor, params.cell_f[3 * row + axis], hi);
+                        } else {
+                            exact_shift = false;
+                            break;
+                        }
+                    }
+                }
+                if (exact_shift && isfinite(lo) && isfinite(hi)) {
+                    const float mag = fmaxf(fabsf(lo), fabsf(hi));
+                    if (lo == hi || fabsf(hi - lo) <= 0x1p-21f * mag) {
+                        vec_out[axis] = 0.5f * (lo + hi);
+                        continue;
+                    }
                 }
             }
-            float f[3];
-            int64_t bin[3];
-            if (!encode_point_and_bin(tv, te, origin, cutoff, f, bin, lerr, lmag, lunc)) {
-                local_fb = 1;
-                continue;
-            }
-            if (im.is_zero) {
-                source_fmid[i] = Float3{f[0], f[1], f[2]};
-                src_bx[i] = bin[0];
-                src_by[i] = bin[1];
-                src_bz[i] = bin[2];
-            }
-            node_fmid[out_pos] = SortedFmid{f[0], f[1], f[2], static_cast<int32_t>(i)};
-            node_pub_img[out_pos] =
-                SortedPubImg{im.img[0] - wr0, im.img[1] - wr1, im.img[2] - wr2, 0};
-            node_bx[out_pos] = bin[0];
-            node_by[out_pos] = bin[1];
-            node_bz[out_pos] = bin[2];
-            for (int c = 0; c < 3; ++c) {
-                lmin[c] = min(lmin[c], static_cast<long long>(bin[c]));
-                lmax[c] = max(lmax[c], static_cast<long long>(bin[c]));
-            }
-            ++out_pos;
+            const double sp[3] = {static_cast<double>(sp_f[0]), static_cast<double>(sp_f[1]),
+                                  static_cast<double>(sp_f[2])};
+            const double tp[3] = {static_cast<double>(tp_f[0]), static_cast<double>(tp_f[1]),
+                                  static_cast<double>(tp_f[2])};
+            vec_out[axis] =
+                static_cast<float>(as_double(displacement(sp, tp, params.cell, shift, axis)));
         }
-    }
-    reduce_bin_summary(local_fb, lmin, lmax, lunc, lerr, lmag, summary);
-}
-
-__global__ void count_cells_kernel(const int64_t* __restrict__ bx, const int64_t* __restrict__ by,
-                                   const int64_t* __restrict__ bz, int64_t count, int64_t lo0,
-                                   int64_t lo1, int64_t lo2, int32_t dy, int32_t dz,
-                                   int32_t* __restrict__ cell_counts) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-        const int32_t cx = static_cast<int32_t>(bx[i] - lo0);
-        const int32_t cy = static_cast<int32_t>(by[i] - lo1);
-        const int32_t cz = static_cast<int32_t>(bz[i] - lo2);
-        const int32_t cid = (cx * dy + cy) * dz + cz;
-        atomicAdd(&cell_counts[cid], 1);
-    }
-}
-
-__global__ void scatter_nodes_kernel(const int64_t* __restrict__ bx, const int64_t* __restrict__ by,
-                                     const int64_t* __restrict__ bz,
-                                     const SortedFmid* __restrict__ in_fmid,
-                                     const SortedPubImg* __restrict__ in_pub_img, int64_t count,
-                                     int64_t lo0, int64_t lo1, int64_t lo2, int32_t dy, int32_t dz,
-                                     int32_t* __restrict__ cell_cursor,
-                                     SortedFmid* __restrict__ out_fmid,
-                                     SortedPubImg* __restrict__ out_pub_img) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-        const int32_t cx = static_cast<int32_t>(bx[i] - lo0);
-        const int32_t cy = static_cast<int32_t>(by[i] - lo1);
-        const int32_t cz = static_cast<int32_t>(bz[i] - lo2);
-        const int32_t cid = (cx * dy + cy) * dz + cz;
-        const int32_t pos = atomicAdd(&cell_cursor[cid], 1);
-        out_fmid[pos] = in_fmid[i];
-        if (out_pub_img != nullptr) {
-            out_pub_img[pos] = in_pub_img[i];
+        if (need_dist) {
+            const float max_abs =
+                fmaxf(fabsf(vec_out[0]), fmaxf(fabsf(vec_out[1]), fabsf(vec_out[2])));
+            if (max_abs == 0.0f) {
+                dist_out = 0.0f;
+            } else if (max_abs >= 0x1p-60f && max_abs <= 0x1p60f) {
+                dist_out = sqrtf(vec_out[0] * vec_out[0] + vec_out[1] * vec_out[1] +
+                                 vec_out[2] * vec_out[2]);
+            } else {
+                dist_out = static_cast<float>(
+                    hypot(hypot(static_cast<double>(vec_out[0]), static_cast<double>(vec_out[1])),
+                          static_cast<double>(vec_out[2])));
+            }
         }
-    }
-}
-
-__global__ void scatter_sources_kernel(const int64_t* __restrict__ bx,
-                                       const int64_t* __restrict__ by,
-                                       const int64_t* __restrict__ bz, int64_t count, int64_t lo0,
-                                       int64_t lo1, int64_t lo2, int32_t dy, int32_t dz,
-                                       int32_t* __restrict__ cell_cursor,
-                                       int32_t* __restrict__ sorted_sources) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-        const int32_t cx = static_cast<int32_t>(bx[i] - lo0);
-        const int32_t cy = static_cast<int32_t>(by[i] - lo1);
-        const int32_t cz = static_cast<int32_t>(bz[i] - lo2);
-        const int32_t cid = (cx * dy + cy) * dz + cz;
-        const int32_t pos = atomicAdd(&cell_cursor[cid], 1);
-        sorted_sources[pos] = static_cast<int32_t>(i);
+    } else {
+        const double sp[3] = {positions[3 * s64], positions[3 * s64 + 1], positions[3 * s64 + 2]};
+        const double tp[3] = {positions[3 * t64], positions[3 * t64 + 1], positions[3 * t64 + 2]};
+        for (int axis = 0; axis < 3; ++axis) {
+            vec_out[axis] = fast_or_exact_displacement(sp, tp, params.cell, shift, axis);
+        }
+        if (need_dist) {
+            const double max_abs = fmax(fabs(vec_out[0]), fmax(fabs(vec_out[1]), fabs(vec_out[2])));
+            if (max_abs == 0.0) {
+                dist_out = 0.0;
+            } else if (max_abs >= 0x1p-400 && max_abs <= 0x1p400) {
+                dist_out = sqrt(vec_out[0] * vec_out[0] + vec_out[1] * vec_out[1] +
+                                vec_out[2] * vec_out[2]);
+            } else {
+                dist_out = hypot(hypot(vec_out[0], vec_out[1]), vec_out[2]);
+            }
+        }
     }
 }
 
@@ -598,68 +1151,552 @@ emit_soa_edge(const T* __restrict__ positions, const DenseSearchParams& params, 
               int* __restrict__ bad_shift) {
     out_source[pos] = params.structure_offset + static_cast<int64_t>(s);
     out_target[pos] = params.structure_offset + static_cast<int64_t>(t);
-    bool valid = true;
-    int32_t s32[3] = {0, 0, 0};
-    for (int a = 0; a < 3; ++a) {
-        if (shift[a] < INT32_MIN || shift[a] > INT32_MAX) {
-            valid = false;
-        } else {
-            s32[a] = static_cast<int32_t>(shift[a]);
-        }
-    }
-    if (!valid) {
-        atomicExch(bad_shift, 1);
-    }
-    out_shifts[3 * pos] = s32[0];
-    out_shifts[3 * pos + 1] = s32[1];
-    out_shifts[3 * pos + 2] = s32[2];
-    if (params.need_vectors || params.need_distances) {
-        const double sp[3] = {static_cast<double>(positions[3 * static_cast<int64_t>(s)]),
-                              static_cast<double>(positions[3 * static_cast<int64_t>(s) + 1]),
-                              static_cast<double>(positions[3 * static_cast<int64_t>(s) + 2])};
-        const double tp[3] = {static_cast<double>(positions[3 * static_cast<int64_t>(t)]),
-                              static_cast<double>(positions[3 * static_cast<int64_t>(t) + 1]),
-                              static_cast<double>(positions[3 * static_cast<int64_t>(t) + 2])};
-        double d[3];
-        for (int axis = 0; axis < 3; ++axis) {
-            d[axis] = fast_or_exact_displacement(sp, tp, params.cell, shift, axis);
-            if (params.need_vectors) {
-                out_vectors[3 * pos + axis] = static_cast<T>(d[axis]);
+    if (out_shifts != nullptr) {
+        bool valid = true;
+        int32_t s32[3] = {0, 0, 0};
+#pragma unroll
+        for (int a = 0; a < 3; ++a) {
+            if (shift[a] < INT32_MIN || shift[a] > INT32_MAX) {
+                valid = false;
+            } else {
+                s32[a] = static_cast<int32_t>(shift[a]);
             }
+        }
+        if (!valid) {
+            atomicExch(bad_shift, 1);
+        }
+        out_shifts[3 * pos] = s32[0];
+        out_shifts[3 * pos + 1] = s32[1];
+        out_shifts[3 * pos + 2] = s32[2];
+    }
+    if (params.need_vectors || params.need_distances) {
+        T d[3];
+        T dist = T{0};
+        compute_edge_geometry<T>(positions, params, s, t, shift, d, dist, params.need_distances);
+        if (params.need_vectors) {
+            out_vectors[3 * pos] = d[0];
+            out_vectors[3 * pos + 1] = d[1];
+            out_vectors[3 * pos + 2] = d[2];
         }
         if (params.need_distances) {
-            const double max_abs = fmax(fabs(d[0]), fmax(fabs(d[1]), fabs(d[2])));
-            double dist = 0.0;
-            if (max_abs > 0.0) {
-                if (max_abs >= 0x1p-400 && max_abs <= 0x1p400) {
-                    dist = sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]);
-                } else {
-                    dist = hypot(hypot(d[0], d[1]), d[2]);
-                }
-            }
-            out_distances[pos] = static_cast<T>(dist);
+            out_distances[pos] = dist;
         }
     }
 }
 
-__device__ __forceinline__ unsigned long long warp_atomic_inc(unsigned long long* counter) {
-    const unsigned mask = __activemask();
-    const int lane = threadIdx.x & 31;
-    const int leader = __ffs(mask) - 1;
-    const int count = __popc(mask);
-    const int rank = __popc(mask & ((1U << lane) - 1U));
-    unsigned long long base = 0;
-    if (lane == leader) {
-        base = atomicAdd(counter, static_cast<unsigned long long>(count));
+template <class T>
+__device__ __forceinline__ void
+emit_soa_pair(const T* __restrict__ positions, const DenseSearchParams& params, int32_t s,
+              int32_t t, const int64_t (&shift)[3], uint64_t pos, int64_t* __restrict__ out_source,
+              int64_t* __restrict__ out_target, int32_t* __restrict__ out_shifts,
+              T* __restrict__ out_vectors, T* __restrict__ out_distances,
+              int* __restrict__ bad_shift) {
+    const int64_t s_id = params.structure_offset + static_cast<int64_t>(s);
+    const int64_t t_id = params.structure_offset + static_cast<int64_t>(t);
+    out_source[pos] = s_id;
+    out_target[pos] = t_id;
+    out_source[pos + 1] = t_id;
+    out_target[pos + 1] = s_id;
+
+    if (out_shifts != nullptr) {
+        bool valid = true;
+        int32_t s32[3] = {0, 0, 0};
+        int32_t n32[3] = {0, 0, 0};
+#pragma unroll
+        for (int a = 0; a < 3; ++a) {
+            const int64_t v = shift[a];
+            const int64_t nv = -v;
+            if (v < INT32_MIN || v > INT32_MAX || nv < INT32_MIN || nv > INT32_MAX) {
+                valid = false;
+            } else {
+                s32[a] = static_cast<int32_t>(v);
+                n32[a] = static_cast<int32_t>(nv);
+            }
+        }
+        if (!valid) {
+            atomicExch(bad_shift, 1);
+        }
+        out_shifts[3 * pos] = s32[0];
+        out_shifts[3 * pos + 1] = s32[1];
+        out_shifts[3 * pos + 2] = s32[2];
+        out_shifts[3 * (pos + 1)] = n32[0];
+        out_shifts[3 * (pos + 1) + 1] = n32[1];
+        out_shifts[3 * (pos + 1) + 2] = n32[2];
     }
-    return __shfl_sync(mask, base, leader) + static_cast<unsigned long long>(rank);
+
+    if (params.need_vectors || params.need_distances) {
+        T d[3];
+        T dist = T{0};
+        compute_edge_geometry<T>(positions, params, s, t, shift, d, dist, params.need_distances);
+        if (params.need_vectors) {
+            out_vectors[3 * pos] = d[0];
+            out_vectors[3 * pos + 1] = d[1];
+            out_vectors[3 * pos + 2] = d[2];
+            out_vectors[3 * (pos + 1)] = -d[0];
+            out_vectors[3 * (pos + 1) + 1] = -d[1];
+            out_vectors[3 * (pos + 1) + 2] = -d[2];
+        }
+        if (params.need_distances) {
+            out_distances[pos] = dist;
+            out_distances[pos + 1] = dist;
+        }
+    }
 }
 
-template <class T, bool HalfList, bool Periodic>
-__global__ void search_dense_grid_kernel(
-    const T* __restrict__ positions, const double* __restrict__ w_val,
-    const float* __restrict__ w_err, const int32_t* __restrict__ wraps,
-    const Float3* __restrict__ source_fmid, const int32_t* __restrict__ sorted_sources,
+// Half-shell search for central image k == (0,0,0) (0P and split-periodic Core):
+// - Registers buffer up to 12 accepted neighbors per thread for zero-wrap fast
+//   path, flushing ONCE at thread exit via 1 warp-aggregated atomicAdd!
+// - Skips writing out_shifts completely when out_shifts == nullptr!
+template <class T, bool HasWraps, bool HalfList>
+__global__ void search_core_halfshell_kernel(
+    const T* __restrict__ positions, const int4* __restrict__ wraps4,
+    const SortedFmid* __restrict__ sorted_fmid, const int32_t* __restrict__ cell_start,
+    int64_t first_idx, int64_t batch_n, DenseSearchParams params, int64_t* __restrict__ out_source,
+    int64_t* __restrict__ out_target, int32_t* __restrict__ out_shifts, T* __restrict__ out_vectors,
+    T* __restrict__ out_distances, int64_t out_cap, AmbiguousPair* __restrict__ ambig_out,
+    int64_t ambig_cap, unsigned long long* __restrict__ status, int* __restrict__ bad_shift) {
+    constexpr int kRegBuf = 12;
+    int32_t reg_t[kRegBuf];
+    int reg_n = 0;
+    int32_t s = 0;
+    int64_t visited = 0;
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const bool active_thread = tid < batch_n;
+    const bool use_reg_buf = !HasWraps && !params.need_vectors && !params.need_distances;
+
+    if (active_thread) {
+        const int64_t ord = first_idx + tid;
+        const SortedFmid sf = sorted_fmid[ord];
+        s = sf.atom;
+        const int64_t s64 = static_cast<int64_t>(s);
+        int4 sw{0, 0, 0, 0};
+        if constexpr (HasWraps) {
+            sw = wraps4[s64];
+        }
+
+        if (params.include_self) {
+            ++visited;
+            const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
+            if (pos < static_cast<unsigned long long>(out_cap)) {
+                const int64_t zshift[3] = {0, 0, 0};
+                emit_soa_edge<T>(positions, params, s, s, zshift, pos, out_source, out_target,
+                                 out_shifts, out_vectors, out_distances, bad_shift);
+            } else {
+                atomicExch(&status[3], 1ULL);
+            }
+        }
+
+        const float sm[3] = {sf.x, sf.y, sf.z};
+        const int32_t cx = __float2int_rd(__fmul_rn(sm[0], params.inv_bin_f)) - params.grid_lo[0];
+        const int32_t cy = __float2int_rd(__fmul_rn(sm[1], params.inv_bin_f)) - params.grid_lo[1];
+        const int32_t cz = __float2int_rd(__fmul_rn(sm[2], params.inv_bin_f)) - params.grid_lo[2];
+
+        int32_t lo[3];
+        int32_t hi[3];
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const float rlo = __fsub_rd(sm[c], params.r_pad_f);
+            const float rhi = __fadd_ru(sm[c], params.r_pad_f);
+            const int32_t qlo =
+                __float2int_rd(__fmul_rn(rlo, params.inv_bin_f)) - params.grid_lo[c];
+            const int32_t qhi =
+                __float2int_rd(__fmul_rn(rhi, params.inv_bin_f)) - params.grid_lo[c];
+            lo[c] = max(0, qlo);
+            hi[c] = min(params.grid_dim[c] - 1, qhi);
+        }
+
+        const int32_t dy = params.grid_dim[1];
+        const int32_t dz = params.grid_dim[2];
+        const float rej_r2 = params.fast_reject_r2;
+        const float acc_r2 = params.fast_accept_r2;
+        const bool use_fp32 = params.fast_fp32;
+        bool aborted = false;
+
+        auto flush_reg_overflow = [&]() -> bool {
+            const unsigned int mult = HalfList ? 1U : 2U;
+            const unsigned int need = static_cast<unsigned int>(reg_n) * mult;
+            const unsigned long long base =
+                atomicAdd(&status[2], static_cast<unsigned long long>(need));
+            if (base + need > static_cast<unsigned long long>(out_cap)) {
+                atomicExch(&status[3], 1ULL);
+                reg_n = 0;
+                return false;
+            }
+            const int64_t s_id = params.structure_offset + static_cast<int64_t>(s);
+            for (int k = 0; k < reg_n; ++k) {
+                const int64_t t_id = params.structure_offset + static_cast<int64_t>(reg_t[k]);
+                if constexpr (HalfList) {
+                    const uint64_t p = base + static_cast<uint64_t>(k);
+                    out_source[p] = s_id < t_id ? s_id : t_id;
+                    out_target[p] = s_id < t_id ? t_id : s_id;
+                    if (out_shifts != nullptr) {
+                        out_shifts[3 * p] = 0;
+                        out_shifts[3 * p + 1] = 0;
+                        out_shifts[3 * p + 2] = 0;
+                    }
+                } else {
+                    const uint64_t p = base + 2ULL * static_cast<uint64_t>(k);
+                    out_source[p] = s_id;
+                    out_target[p] = t_id;
+                    out_source[p + 1] = t_id;
+                    out_target[p + 1] = s_id;
+                    if (out_shifts != nullptr) {
+                        out_shifts[3 * p] = 0;
+                        out_shifts[3 * p + 1] = 0;
+                        out_shifts[3 * p + 2] = 0;
+                        out_shifts[3 * (p + 1)] = 0;
+                        out_shifts[3 * (p + 1) + 1] = 0;
+                        out_shifts[3 * (p + 1) + 2] = 0;
+                    }
+                }
+            }
+            reg_n = 0;
+            return true;
+        };
+
+        auto scan_range = [&](int32_t begin, int32_t end) {
+            if (begin >= end) {
+                return;
+            }
+            visited += static_cast<int64_t>(end - begin) * (HalfList ? 1 : 2);
+            for (int32_t idx = begin; idx < end; ++idx) {
+                const SortedFmid tm = sorted_fmid[idx];
+                Decision dec = Decision::reject;
+                if (use_fp32) {
+                    const float dx = tm.x - sm[0];
+                    const float dy_f = tm.y - sm[1];
+                    const float dz_f = tm.z - sm[2];
+                    const float d2 = dx * dx + dy_f * dy_f + dz_f * dz_f;
+                    if (d2 > rej_r2) {
+                        continue;
+                    }
+                    if (d2 < acc_r2) {
+                        dec = Decision::accept;
+                    }
+                }
+                const int32_t t = tm.atom;
+                if (dec == Decision::accept && use_reg_buf) {
+                    reg_t[reg_n++] = t;
+                    if (reg_n == kRegBuf) {
+                        if (!flush_reg_overflow()) {
+                            aborted = true;
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                int64_t shift[3] = {0, 0, 0};
+                if constexpr (HasWraps) {
+                    const int4 tw = wraps4[static_cast<int64_t>(t)];
+                    shift[0] = static_cast<int64_t>(sw.x) - static_cast<int64_t>(tw.x);
+                    shift[1] = static_cast<int64_t>(sw.y) - static_cast<int64_t>(tw.y);
+                    shift[2] = static_cast<int64_t>(sw.z) - static_cast<int64_t>(tw.z);
+                }
+                if (dec == Decision::reject) {
+                    const double sp[3] = {static_cast<double>(positions[3 * s64]),
+                                          static_cast<double>(positions[3 * s64 + 1]),
+                                          static_cast<double>(positions[3 * s64 + 2])};
+                    const int64_t t64 = static_cast<int64_t>(t);
+                    const double tp[3] = {static_cast<double>(positions[3 * t64]),
+                                          static_cast<double>(positions[3 * t64 + 1]),
+                                          static_cast<double>(positions[3 * t64 + 2])};
+                    dec = filter(sp, tp, params.cell, shift, params.cutoff);
+                }
+                if (dec == Decision::accept) {
+                    if (use_reg_buf) {
+                        reg_t[reg_n++] = t;
+                        if (reg_n == kRegBuf) {
+                            if (!flush_reg_overflow()) {
+                                aborted = true;
+                                return;
+                            }
+                        }
+                    } else if constexpr (HalfList) {
+                        const bool swap_st = t < s;
+                        const int32_t a = swap_st ? t : s;
+                        const int32_t b = swap_st ? s : t;
+                        const int64_t hshift[3] = {swap_st ? -shift[0] : shift[0],
+                                                   swap_st ? -shift[1] : shift[1],
+                                                   swap_st ? -shift[2] : shift[2]};
+                        const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
+                        if (pos < static_cast<unsigned long long>(out_cap)) {
+                            emit_soa_edge<T>(positions, params, a, b, hshift, pos, out_source,
+                                             out_target, out_shifts, out_vectors, out_distances,
+                                             bad_shift);
+                        } else {
+                            atomicExch(&status[3], 1ULL);
+                            aborted = true;
+                            return;
+                        }
+                    } else {
+                        const unsigned long long pos = warp_atomic_add(&status[2], 2ULL);
+                        if (pos + 1ULL < static_cast<unsigned long long>(out_cap)) {
+                            emit_soa_pair<T>(positions, params, s, t, shift, pos, out_source,
+                                             out_target, out_shifts, out_vectors, out_distances,
+                                             bad_shift);
+                        } else {
+                            atomicExch(&status[3], 1ULL);
+                            aborted = true;
+                            return;
+                        }
+                    }
+                } else if (dec == Decision::ambiguous) {
+                    const unsigned long long pos = warp_atomic_add(&status[1], 1ULL);
+                    if (pos < static_cast<unsigned long long>(ambig_cap)) {
+                        if constexpr (HalfList) {
+                            const bool swap_st = t < s;
+                            ambig_out[pos] = AmbiguousPair{swap_st ? t : s,
+                                                           swap_st ? s : t,
+                                                           {swap_st ? -shift[0] : shift[0],
+                                                            swap_st ? -shift[1] : shift[1],
+                                                            swap_st ? -shift[2] : shift[2]},
+                                                           0U};
+                        } else {
+                            ambig_out[pos] =
+                                AmbiguousPair{s, t, {shift[0], shift[1], shift[2]}, 1U};
+                        }
+                    } else {
+                        atomicExch(&status[3], 1ULL);
+                        aborted = true;
+                        return;
+                    }
+                }
+            }
+        };
+
+        // 1. Same (cx, cy), same cell after ord + forward z cells.
+        if (!aborted && cz <= hi[2]) {
+            const int32_t row_base = (cx * dy + cy) * dz;
+            scan_range(static_cast<int32_t>(ord) + 1, cell_start[row_base + hi[2] + 1]);
+        }
+        // 2. Same cx, y > cy.
+        for (int32_t y = cy + 1; y <= hi[1] && !aborted; ++y) {
+            const int32_t row_base = (cx * dy + y) * dz;
+            scan_range(cell_start[row_base + lo[2]], cell_start[row_base + hi[2] + 1]);
+        }
+        // 3. Forward x > cx.
+        for (int32_t x = cx + 1; x <= hi[0] && !aborted; ++x) {
+            const int32_t x_base = x * dy;
+            for (int32_t y = lo[1]; y <= hi[1] && !aborted; ++y) {
+                const int32_t row_base = (x_base + y) * dz;
+                scan_range(cell_start[row_base + lo[2]], cell_start[row_base + hi[2] + 1]);
+            }
+        }
+    }
+
+    // Single warp-aggregated flush for all buffered edges across all 32 lanes!
+    if (use_reg_buf) {
+        const unsigned int mult = HalfList ? 1U : 2U;
+        const unsigned int need = static_cast<unsigned int>(reg_n) * mult;
+        const unsigned long long base = warp_reserve_full(&status[2], need);
+        if (reg_n > 0) {
+            if (base + need > static_cast<unsigned long long>(out_cap)) {
+                atomicExch(&status[3], 1ULL);
+            } else {
+                const int64_t s_id = params.structure_offset + static_cast<int64_t>(s);
+                for (int k = 0; k < reg_n; ++k) {
+                    const int64_t t_id = params.structure_offset + static_cast<int64_t>(reg_t[k]);
+                    if constexpr (HalfList) {
+                        const uint64_t p = base + static_cast<uint64_t>(k);
+                        out_source[p] = s_id < t_id ? s_id : t_id;
+                        out_target[p] = s_id < t_id ? t_id : s_id;
+                        if (out_shifts != nullptr) {
+                            out_shifts[3 * p] = 0;
+                            out_shifts[3 * p + 1] = 0;
+                            out_shifts[3 * p + 2] = 0;
+                        }
+                    } else {
+                        const uint64_t p = base + 2ULL * static_cast<uint64_t>(k);
+                        out_source[p] = s_id;
+                        out_target[p] = t_id;
+                        out_source[p + 1] = t_id;
+                        out_target[p + 1] = s_id;
+                        if (out_shifts != nullptr) {
+                            out_shifts[3 * p] = 0;
+                            out_shifts[3 * p + 1] = 0;
+                            out_shifts[3 * p + 2] = 0;
+                            out_shifts[3 * (p + 1)] = 0;
+                            out_shifts[3 * (p + 1) + 1] = 0;
+                            out_shifts[3 * (p + 1) + 2] = 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    using BlockReduce = cub::BlockReduce<int64_t, kBlock>;
+    __shared__ typename BlockReduce::TempStorage workspace;
+    const int64_t total = BlockReduce(workspace).Sum(visited);
+    if (threadIdx.x == 0 && total > 0) {
+        atomicAdd(&status[0], static_cast<unsigned long long>(total));
+    }
+}
+
+template <class T, bool HalfList>
+__global__ void search_halo_only_kernel(
+    const T* __restrict__ positions, const float4* __restrict__ w_f4,
+    const int4* __restrict__ wraps4, const int32_t* __restrict__ boundary_atoms,
+    const SortedFmid* __restrict__ halo_fmid, const SortedPubImg* __restrict__ halo_pub_img,
+    const int32_t* __restrict__ halo_cell_start, int64_t first_idx, int64_t batch_n,
+    DenseSearchParams params, int64_t* __restrict__ out_source, int64_t* __restrict__ out_target,
+    int32_t* __restrict__ out_shifts, T* __restrict__ out_vectors, T* __restrict__ out_distances,
+    int64_t out_cap, AmbiguousPair* __restrict__ ambig_out, int64_t ambig_cap,
+    unsigned long long* __restrict__ status, int* __restrict__ bad_shift) {
+    int64_t visited = 0;
+    const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (tid < batch_n) {
+        const int32_t s = boundary_atoms[first_idx + tid];
+        const int64_t s64 = static_cast<int64_t>(s);
+        const float4 sf = w_f4[s64];
+        const float sm[3] = {sf.x, sf.y, sf.z};
+
+        int32_t lo[3];
+        int32_t hi[3];
+        bool empty_query = false;
+#pragma unroll
+        for (int c = 0; c < 3; ++c) {
+            const float rlo = __fsub_rd(sm[c], params.r_pad_f);
+            const float rhi = __fadd_ru(sm[c], params.r_pad_f);
+            const int32_t qlo =
+                __float2int_rd(__fmul_rn(rlo, params.inv_bin_f)) - params.grid_lo[c];
+            const int32_t qhi =
+                __float2int_rd(__fmul_rn(rhi, params.inv_bin_f)) - params.grid_lo[c];
+            if (qhi < 0 || qlo >= params.grid_dim[c]) {
+                empty_query = true;
+                break;
+            }
+            lo[c] = max(0, qlo);
+            hi[c] = min(params.grid_dim[c] - 1, qhi);
+        }
+
+        if (!empty_query) {
+            const int4 sw = wraps4[s64];
+            const int32_t dy = params.grid_dim[1];
+            const int32_t dz = params.grid_dim[2];
+            const float rej_r2 = params.fast_reject_r2;
+            const float acc_r2 = params.fast_accept_r2;
+            const bool use_fp32 = params.fast_fp32;
+            bool aborted = false;
+
+            for (int32_t x = lo[0]; x <= hi[0] && !aborted; ++x) {
+                const int32_t x_base = x * dy;
+                for (int32_t y = lo[1]; y <= hi[1] && !aborted; ++y) {
+                    const int32_t row_base = (x_base + y) * dz;
+                    const int32_t begin = halo_cell_start[row_base + lo[2]];
+                    const int32_t end = halo_cell_start[row_base + hi[2] + 1];
+                    for (int32_t idx = begin; idx < end; ++idx) {
+                        const SortedFmid tm = halo_fmid[idx];
+                        const int32_t t = tm.atom;
+                        if (t < s) {
+                            continue;
+                        }
+                        int64_t shift[3];
+                        bool shift_loaded = false;
+                        if (t == s) {
+                            const SortedPubImg pi = halo_pub_img[idx];
+                            shift[0] = static_cast<int64_t>(pi.x) + sw.x;
+                            shift[1] = static_cast<int64_t>(pi.y) + sw.y;
+                            shift[2] = static_cast<int64_t>(pi.z) + sw.z;
+                            shift_loaded = true;
+                            const int64_t first_nz =
+                                shift[0] != 0 ? shift[0] : (shift[1] != 0 ? shift[1] : shift[2]);
+                            if (first_nz >= 0) {
+                                continue;
+                            }
+                        }
+
+                        visited += HalfList ? 1 : 2;
+                        Decision dec = Decision::reject;
+                        if (use_fp32) {
+                            const float dx = tm.x - sm[0];
+                            const float dy_f = tm.y - sm[1];
+                            const float dz_f = tm.z - sm[2];
+                            const float d2 = dx * dx + dy_f * dy_f + dz_f * dz_f;
+                            if (d2 > rej_r2) {
+                                continue;
+                            }
+                            if (d2 < acc_r2) {
+                                dec = Decision::accept;
+                            }
+                        }
+                        if (dec == Decision::reject) {
+                            if (!shift_loaded) {
+                                const SortedPubImg pi = halo_pub_img[idx];
+                                shift[0] = static_cast<int64_t>(pi.x) + sw.x;
+                                shift[1] = static_cast<int64_t>(pi.y) + sw.y;
+                                shift[2] = static_cast<int64_t>(pi.z) + sw.z;
+                                shift_loaded = true;
+                            }
+                            const double sp[3] = {static_cast<double>(positions[3 * s64]),
+                                                  static_cast<double>(positions[3 * s64 + 1]),
+                                                  static_cast<double>(positions[3 * s64 + 2])};
+                            const int64_t t64 = static_cast<int64_t>(t);
+                            const double tp[3] = {static_cast<double>(positions[3 * t64]),
+                                                  static_cast<double>(positions[3 * t64 + 1]),
+                                                  static_cast<double>(positions[3 * t64 + 2])};
+                            dec = filter(sp, tp, params.cell, shift, params.cutoff);
+                        }
+                        if (dec == Decision::accept) {
+                            if (!shift_loaded) {
+                                const SortedPubImg pi = halo_pub_img[idx];
+                                shift[0] = static_cast<int64_t>(pi.x) + sw.x;
+                                shift[1] = static_cast<int64_t>(pi.y) + sw.y;
+                                shift[2] = static_cast<int64_t>(pi.z) + sw.z;
+                            }
+                            if constexpr (HalfList) {
+                                const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
+                                if (pos < static_cast<unsigned long long>(out_cap)) {
+                                    emit_soa_edge<T>(positions, params, s, t, shift, pos,
+                                                     out_source, out_target, out_shifts,
+                                                     out_vectors, out_distances, bad_shift);
+                                } else {
+                                    atomicExch(&status[3], 1ULL);
+                                    aborted = true;
+                                    break;
+                                }
+                            } else {
+                                const unsigned long long pos = warp_atomic_add(&status[2], 2ULL);
+                                if (pos + 1ULL < static_cast<unsigned long long>(out_cap)) {
+                                    emit_soa_pair<T>(positions, params, s, t, shift, pos,
+                                                     out_source, out_target, out_shifts,
+                                                     out_vectors, out_distances, bad_shift);
+                                } else {
+                                    atomicExch(&status[3], 1ULL);
+                                    aborted = true;
+                                    break;
+                                }
+                            }
+                        } else if (dec == Decision::ambiguous) {
+                            const unsigned long long pos = warp_atomic_add(&status[1], 1ULL);
+                            if (pos < static_cast<unsigned long long>(ambig_cap)) {
+                                ambig_out[pos] = AmbiguousPair{
+                                    s, t, {shift[0], shift[1], shift[2]}, HalfList ? 0U : 1U};
+                            } else {
+                                atomicExch(&status[3], 1ULL);
+                                aborted = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    using BlockReduce = cub::BlockReduce<int64_t, kBlock>;
+    __shared__ typename BlockReduce::TempStorage workspace;
+    const int64_t total = BlockReduce(workspace).Sum(visited);
+    if (threadIdx.x == 0 && total > 0) {
+        atomicAdd(&status[0], static_cast<unsigned long long>(total));
+    }
+}
+
+// Unified periodic symmetric search (for multi-image r_c > L): launches ONLY
+// over compacted central-image source ordinals (count threads, not node_count!).
+template <class T, bool HalfList>
+__global__ void search_unified_periodic_kernel(
+    const T* __restrict__ positions, const int32_t* __restrict__ zero_ords,
     const SortedFmid* __restrict__ sorted_fmid, const SortedPubImg* __restrict__ sorted_pub_img,
     const int32_t* __restrict__ cell_start, int64_t first_idx, int64_t batch_n,
     DenseSearchParams params, int64_t* __restrict__ out_source, int64_t* __restrict__ out_target,
@@ -669,65 +1706,34 @@ __global__ void search_dense_grid_kernel(
     int64_t visited = 0;
     const int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (tid < batch_n) {
-        const int64_t ord = first_idx + tid;
-        const int32_t s = Periodic ? sorted_sources[ord] : sorted_fmid[ord].atom;
+        const int32_t ord = zero_ords[first_idx + tid];
+        const SortedPubImg spi = sorted_pub_img[ord];
+        const SortedFmid sf = sorted_fmid[ord];
+        const int32_t s = sf.atom;
         const int64_t s64 = static_cast<int64_t>(s);
-        const int64_t s_id = params.structure_offset + s64;
-
-        double s_lo[3];
-        double s_hi[3];
-        if constexpr (Periodic) {
-            for (int c = 0; c < 3; ++c) {
-                const double wv = w_val[3 * s64 + c];
-                const double we = static_cast<double>(w_err[3 * s64 + c]);
-                s_lo[c] = __dsub_rd(wv, we);
-                s_hi[c] = __dadd_ru(wv, we);
-            }
-        } else {
-            for (int c = 0; c < 3; ++c) {
-                const double p = static_cast<double>(positions[3 * s64 + c]);
-                s_lo[c] = p;
-                s_hi[c] = p;
-            }
-        }
+        const float sm[3] = {sf.x, sf.y, sf.z};
+        const int32_t sw[3] = {-spi.x, -spi.y, -spi.z};
 
         int32_t lo[3];
         int32_t hi[3];
         bool empty_query = false;
+#pragma unroll
         for (int c = 0; c < 3; ++c) {
-            const double rlo = __dsub_rd(__dsub_rd(s_lo[c], params.cutoff), params.unc[c]);
-            const double rhi = __dadd_ru(s_hi[c], params.cutoff);
-            const int64_t qlo = static_cast<int64_t>(floor(__ddiv_rn(rlo, params.cutoff)));
-            const int64_t qhi = static_cast<int64_t>(floor(__ddiv_rn(rhi, params.cutoff)));
-            const int64_t glo = params.grid_lo[c];
-            const int64_t ghi = glo + static_cast<int64_t>(params.grid_dim[c]) - 1;
-            if (qhi < glo || qlo > ghi) {
+            const float rlo = __fsub_rd(sm[c], params.r_pad_f);
+            const float rhi = __fadd_ru(sm[c], params.r_pad_f);
+            const int32_t qlo =
+                __float2int_rd(__fmul_rn(rlo, params.inv_bin_f)) - params.grid_lo[c];
+            const int32_t qhi =
+                __float2int_rd(__fmul_rn(rhi, params.inv_bin_f)) - params.grid_lo[c];
+            if (qhi < 0 || qlo >= params.grid_dim[c]) {
                 empty_query = true;
                 break;
             }
-            lo[c] = static_cast<int32_t>(max(qlo, glo) - glo);
-            hi[c] = static_cast<int32_t>(min(qhi, ghi) - glo);
+            lo[c] = max(0, qlo);
+            hi[c] = min(params.grid_dim[c] - 1, qhi);
         }
 
         if (!empty_query) {
-            Float3 sm;
-            if constexpr (Periodic) {
-                sm = source_fmid[s64];
-            } else {
-                const SortedFmid sf = sorted_fmid[ord];
-                sm = Float3{sf.x, sf.y, sf.z};
-            }
-            int32_t sw[3] = {0, 0, 0};
-            if constexpr (Periodic) {
-                sw[0] = wraps[3 * s64];
-                sw[1] = wraps[3 * s64 + 1];
-                sw[2] = wraps[3 * s64 + 2];
-            }
-
-            const double sp[3] = {static_cast<double>(positions[3 * s64]),
-                                  static_cast<double>(positions[3 * s64 + 1]),
-                                  static_cast<double>(positions[3 * s64 + 2])};
-
             const int32_t dy = params.grid_dim[1];
             const int32_t dz = params.grid_dim[2];
             const float rej_r2 = params.fast_reject_r2;
@@ -744,48 +1750,54 @@ __global__ void search_dense_grid_kernel(
                     for (int32_t idx = begin; idx < end; ++idx) {
                         const SortedFmid tm = sorted_fmid[idx];
                         const int32_t t = tm.atom;
-                        int64_t shift[3] = {0, 0, 0};
+                        if (t < s) {
+                            continue;
+                        }
+                        int64_t shift[3];
                         bool shift_loaded = false;
-
-                        if constexpr (HalfList) {
-                            if constexpr (Periodic) {
-                                const SortedPubImg pi = sorted_pub_img[idx];
-                                shift[0] = static_cast<int64_t>(pi.x) + sw[0];
-                                shift[1] = static_cast<int64_t>(pi.y) + sw[1];
-                                shift[2] = static_cast<int64_t>(pi.z) + sw[2];
-                            }
+                        bool zero_self = false;
+                        if (t == s) {
+                            const SortedPubImg pi = sorted_pub_img[idx];
+                            shift[0] = static_cast<int64_t>(pi.x) + sw[0];
+                            shift[1] = static_cast<int64_t>(pi.y) + sw[1];
+                            shift[2] = static_cast<int64_t>(pi.z) + sw[2];
                             shift_loaded = true;
-                            const int64_t t_id = params.structure_offset + static_cast<int64_t>(t);
-                            using namespace tonari::detail;
-                            if (is_zero_shift_self_pair(s_id, t_id, shift)) {
+                            if (shift[0] == 0 && shift[1] == 0 && shift[2] == 0) {
                                 if (!params.include_self) {
                                     continue;
                                 }
-                            } else if (!is_canonical_half_pair(s_id, t_id, shift)) {
-                                continue;
-                            }
-                        } else {
-                            if (t == s) {
-                                if constexpr (Periodic) {
-                                    const SortedPubImg pi = sorted_pub_img[idx];
-                                    shift[0] = static_cast<int64_t>(pi.x) + sw[0];
-                                    shift[1] = static_cast<int64_t>(pi.y) + sw[1];
-                                    shift[2] = static_cast<int64_t>(pi.z) + sw[2];
-                                }
-                                shift_loaded = true;
-                                if (shift[0] == 0 && shift[1] == 0 && shift[2] == 0 &&
-                                    !params.include_self) {
+                                zero_self = true;
+                            } else {
+                                const int64_t first_nz =
+                                    shift[0] != 0 ? shift[0]
+                                                  : (shift[1] != 0 ? shift[1] : shift[2]);
+                                if (first_nz > 0) {
                                     continue;
                                 }
                             }
                         }
 
-                        ++visited;
+                        if (zero_self) {
+                            ++visited;
+                            const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
+                            if (pos < static_cast<unsigned long long>(out_cap)) {
+                                emit_soa_edge<T>(positions, params, s, s, shift, pos, out_source,
+                                                 out_target, out_shifts, out_vectors, out_distances,
+                                                 bad_shift);
+                            } else {
+                                atomicExch(&status[3], 1ULL);
+                                aborted = true;
+                                break;
+                            }
+                            continue;
+                        }
+
+                        visited += HalfList ? 1 : 2;
                         Decision dec = Decision::reject;
                         if (use_fp32) {
-                            const float dx = tm.x - sm.x;
-                            const float dy_f = tm.y - sm.y;
-                            const float dz_f = tm.z - sm.z;
+                            const float dx = tm.x - sm[0];
+                            const float dy_f = tm.y - sm[1];
+                            const float dz_f = tm.z - sm[2];
                             const float d2 = dx * dx + dy_f * dy_f + dz_f * dz_f;
                             if (d2 > rej_r2) {
                                 continue;
@@ -795,15 +1807,16 @@ __global__ void search_dense_grid_kernel(
                             }
                         }
                         if (dec == Decision::reject) {
-                            if constexpr (Periodic) {
-                                if (!shift_loaded) {
-                                    const SortedPubImg pi = sorted_pub_img[idx];
-                                    shift[0] = static_cast<int64_t>(pi.x) + sw[0];
-                                    shift[1] = static_cast<int64_t>(pi.y) + sw[1];
-                                    shift[2] = static_cast<int64_t>(pi.z) + sw[2];
-                                    shift_loaded = true;
-                                }
+                            if (!shift_loaded) {
+                                const SortedPubImg pi = sorted_pub_img[idx];
+                                shift[0] = static_cast<int64_t>(pi.x) + sw[0];
+                                shift[1] = static_cast<int64_t>(pi.y) + sw[1];
+                                shift[2] = static_cast<int64_t>(pi.z) + sw[2];
+                                shift_loaded = true;
                             }
+                            const double sp[3] = {static_cast<double>(positions[3 * s64]),
+                                                  static_cast<double>(positions[3 * s64 + 1]),
+                                                  static_cast<double>(positions[3 * s64 + 2])};
                             const int64_t t64 = static_cast<int64_t>(t);
                             const double tp[3] = {static_cast<double>(positions[3 * t64]),
                                                   static_cast<double>(positions[3 * t64 + 1]),
@@ -812,29 +1825,40 @@ __global__ void search_dense_grid_kernel(
                         }
 
                         if (dec == Decision::accept) {
-                            if constexpr (Periodic) {
-                                if (!shift_loaded) {
-                                    const SortedPubImg pi = sorted_pub_img[idx];
-                                    shift[0] = static_cast<int64_t>(pi.x) + sw[0];
-                                    shift[1] = static_cast<int64_t>(pi.y) + sw[1];
-                                    shift[2] = static_cast<int64_t>(pi.z) + sw[2];
+                            if (!shift_loaded) {
+                                const SortedPubImg pi = sorted_pub_img[idx];
+                                shift[0] = static_cast<int64_t>(pi.x) + sw[0];
+                                shift[1] = static_cast<int64_t>(pi.y) + sw[1];
+                                shift[2] = static_cast<int64_t>(pi.z) + sw[2];
+                            }
+                            if constexpr (HalfList) {
+                                const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
+                                if (pos < static_cast<unsigned long long>(out_cap)) {
+                                    emit_soa_edge<T>(positions, params, s, t, shift, pos,
+                                                     out_source, out_target, out_shifts,
+                                                     out_vectors, out_distances, bad_shift);
+                                } else {
+                                    atomicExch(&status[3], 1ULL);
+                                    aborted = true;
+                                    break;
+                                }
+                            } else {
+                                const unsigned long long pos = warp_atomic_add(&status[2], 2ULL);
+                                if (pos + 1ULL < static_cast<unsigned long long>(out_cap)) {
+                                    emit_soa_pair<T>(positions, params, s, t, shift, pos,
+                                                     out_source, out_target, out_shifts,
+                                                     out_vectors, out_distances, bad_shift);
+                                } else {
+                                    atomicExch(&status[3], 1ULL);
+                                    aborted = true;
+                                    break;
                                 }
                             }
-                            const unsigned long long pos = warp_atomic_inc(&status[2]);
-                            if (pos < static_cast<unsigned long long>(out_cap)) {
-                                emit_soa_edge<T>(positions, params, s, t, shift, pos, out_source,
-                                                 out_target, out_shifts, out_vectors, out_distances,
-                                                 bad_shift);
-                            } else {
-                                atomicExch(&status[3], 1ULL);
-                                aborted = true;
-                                break;
-                            }
                         } else if (dec == Decision::ambiguous) {
-                            const unsigned long long pos = warp_atomic_inc(&status[1]);
+                            const unsigned long long pos = warp_atomic_add(&status[1], 1ULL);
                             if (pos < static_cast<unsigned long long>(ambig_cap)) {
-                                ambig_out[pos] =
-                                    AmbiguousPair{s, t, {shift[0], shift[1], shift[2]}};
+                                ambig_out[pos] = AmbiguousPair{
+                                    s, t, {shift[0], shift[1], shift[2]}, HalfList ? 0U : 1U};
                             } else {
                                 atomicExch(&status[3], 1ULL);
                                 aborted = true;
@@ -875,15 +1899,209 @@ refine_dense_kernel(const T* __restrict__ positions, const AmbiguousPair* __rest
                               static_cast<double>(positions[3 * t64 + 2])};
         const int64_t shift[3] = {p.shift[0], p.shift[1], p.shift[2]};
         if (exact_inside(sp, tp, params.cell, shift, params.cutoff)) {
-            const unsigned long long pos = atomicAdd(&status[2], 1ULL);
-            if (pos < static_cast<unsigned long long>(out_cap)) {
-                emit_soa_edge<T>(positions, params, p.source, p.target, shift, pos, out_source,
-                                 out_target, out_shifts, out_vectors, out_distances, bad_shift);
+            if (p.emit_both) {
+                const unsigned long long pos = atomicAdd(&status[2], 2ULL);
+                if (pos + 1ULL < static_cast<unsigned long long>(out_cap)) {
+                    emit_soa_pair<T>(positions, params, p.source, p.target, shift, pos, out_source,
+                                     out_target, out_shifts, out_vectors, out_distances, bad_shift);
+                } else {
+                    atomicExch(&status[3], 1ULL);
+                }
             } else {
-                atomicExch(&status[3], 1ULL);
+                const unsigned long long pos = atomicAdd(&status[2], 1ULL);
+                if (pos < static_cast<unsigned long long>(out_cap)) {
+                    emit_soa_edge<T>(positions, params, p.source, p.target, shift, pos, out_source,
+                                     out_target, out_shifts, out_vectors, out_distances, bad_shift);
+                } else {
+                    atomicExch(&status[3], 1ULL);
+                }
             }
         }
     }
+}
+
+__global__ void build_lex_keys_kernel(const int64_t* __restrict__ source,
+                                      const int64_t* __restrict__ target,
+                                      const int32_t* __restrict__ shifts, int64_t count,
+                                      LexKey* __restrict__ keys, int32_t* __restrict__ indices) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const int32_t sx = shifts != nullptr ? shifts[3 * i] : 0;
+        const int32_t sy = shifts != nullptr ? shifts[3 * i + 1] : 0;
+        const int32_t sz = shifts != nullptr ? shifts[3 * i + 2] : 0;
+        keys[i] = LexKey{source[i], target[i], sx, sy, sz};
+        indices[i] = static_cast<int32_t>(i);
+    }
+}
+
+__global__ void build_packed64_lex_keys_kernel(const int64_t* __restrict__ source,
+                                               const int64_t* __restrict__ target,
+                                               const int32_t* __restrict__ shifts, int64_t count,
+                                               uint64_t* __restrict__ keys,
+                                               int32_t* __restrict__ indices,
+                                               int* __restrict__ overflow) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const uint64_t s = static_cast<uint64_t>(source[i]);
+        const uint64_t t = static_cast<uint64_t>(target[i]);
+        const int32_t sx = (shifts != nullptr ? shifts[3 * i] : 0) + 128;
+        const int32_t sy = (shifts != nullptr ? shifts[3 * i + 1] : 0) + 128;
+        const int32_t sz = (shifts != nullptr ? shifts[3 * i + 2] : 0) + 128;
+        if (overflow != nullptr && (s >= (1ULL << 20) || t >= (1ULL << 20) || sx < 0 || sx > 255 ||
+                                    sy < 0 || sy > 255 || sz < 0 || sz > 255)) {
+            atomicExch(overflow, 1);
+        }
+        keys[i] = (s << 44U) | (t << 24U) | (static_cast<uint64_t>(sx & 255) << 16U) |
+                  (static_cast<uint64_t>(sy & 255) << 8U) | static_cast<uint64_t>(sz & 255);
+        indices[i] = static_cast<int32_t>(i);
+    }
+}
+
+__global__ void iota32_kernel(int32_t* __restrict__ out, int64_t count) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        out[i] = static_cast<int32_t>(i);
+    }
+}
+
+template <class T>
+__global__ void
+gather_soa_kernel(const int32_t* __restrict__ perm, int64_t count,
+                  const int64_t* __restrict__ in_source, const int64_t* __restrict__ in_target,
+                  const int32_t* __restrict__ in_shifts, const T* __restrict__ in_vectors,
+                  const T* __restrict__ in_distances, int64_t* __restrict__ out_source,
+                  int64_t* __restrict__ out_target, int32_t* __restrict__ out_shifts,
+                  T* __restrict__ out_vectors, T* __restrict__ out_distances) {
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        const int64_t src = static_cast<int64_t>(perm[i]);
+        out_source[i] = in_source[src];
+        out_target[i] = in_target[src];
+        if (out_shifts != nullptr) {
+            out_shifts[3 * i] = in_shifts[3 * src];
+            out_shifts[3 * i + 1] = in_shifts[3 * src + 1];
+            out_shifts[3 * i + 2] = in_shifts[3 * src + 2];
+        }
+        if (out_vectors != nullptr) {
+            out_vectors[3 * i] = in_vectors[3 * src];
+            out_vectors[3 * i + 1] = in_vectors[3 * src + 1];
+            out_vectors[3 * i + 2] = in_vectors[3 * src + 2];
+        }
+        if (out_distances != nullptr) {
+            out_distances[i] = in_distances[src];
+        }
+    }
+}
+
+template <class T>
+bool sort_soa_on_device(int64_t count, Ordering ordering, int64_t max_atom_id,
+                        bool known_small_shifts, DeviceBuffer<int64_t>& d_source,
+                        DeviceBuffer<int64_t>& d_target, DeviceBuffer<int32_t>& d_shifts,
+                        DeviceBuffer<T>& d_vectors, DeviceBuffer<T>& d_distances, bool need_vectors,
+                        bool need_distances, DeviceStorage& storage, cudaStream_t stream) {
+    if (ordering == Ordering::unspecified || count <= 1) {
+        return true;
+    }
+    if (count > INT32_MAX) {
+        return false;
+    }
+    const size_t n = static_cast<size_t>(count);
+    const bool has_shifts = d_shifts.data() != nullptr;
+    const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
+    DeviceBuffer<int32_t> d_perm_in(storage, n);
+    DeviceBuffer<int32_t> d_perm_out(storage, n);
+
+    if (ordering == Ordering::source) {
+        iota32_kernel<<<blocks, kBlock, 0, stream>>>(d_perm_in.data(), count);
+        check(cudaGetLastError(), "iota CUDA source sort indices");
+        DeviceBuffer<int64_t> d_key_out(storage, n);
+        size_t sort_bytes = 0;
+        check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, d_source.data(),
+                                              d_key_out.data(), d_perm_in.data(), d_perm_out.data(),
+                                              count, 0, 64, stream),
+              "size CUDA source radix sort");
+        DeviceBuffer<std::byte> ws(storage, sort_bytes);
+        check(cub::DeviceRadixSort::SortPairs(ws.data(), sort_bytes, d_source.data(),
+                                              d_key_out.data(), d_perm_in.data(), d_perm_out.data(),
+                                              count, 0, 64, stream),
+              "run CUDA source radix sort");
+    } else {
+        bool used_fast64 = false;
+        if (max_atom_id < (1LL << 20)) {
+            DeviceBuffer<uint64_t> d_k_in(storage, n);
+            DeviceBuffer<uint64_t> d_k_out(storage, n);
+            const bool skip_ovf = known_small_shifts || !has_shifts;
+            DeviceBuffer<int> d_ovf(storage, skip_ovf ? 0 : 1);
+            int ovf = 0;
+            if (!skip_ovf) {
+                check(cudaMemsetAsync(d_ovf.data(), 0, sizeof(int), stream),
+                      "clear CUDA lex overflow");
+            }
+            build_packed64_lex_keys_kernel<<<blocks, kBlock, 0, stream>>>(
+                d_source.data(), d_target.data(), d_shifts.data(), count, d_k_in.data(),
+                d_perm_in.data(), skip_ovf ? nullptr : d_ovf.data());
+            check(cudaGetLastError(), "build CUDA packed 64-bit lex keys");
+            if (!skip_ovf) {
+                download(std::span<int>(&ovf, 1), d_ovf.data(), stream);
+                finish(stream);
+            }
+            if (ovf == 0) {
+                size_t sort_bytes = 0;
+                check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, d_k_in.data(),
+                                                      d_k_out.data(), d_perm_in.data(),
+                                                      d_perm_out.data(), count, 0, 64, stream),
+                      "size CUDA 64-bit lex radix sort");
+                DeviceBuffer<std::byte> ws(storage, sort_bytes);
+                check(cub::DeviceRadixSort::SortPairs(ws.data(), sort_bytes, d_k_in.data(),
+                                                      d_k_out.data(), d_perm_in.data(),
+                                                      d_perm_out.data(), count, 0, 64, stream),
+                      "run CUDA 64-bit lex radix sort");
+                used_fast64 = true;
+            }
+        }
+        if (!used_fast64) {
+            DeviceBuffer<LexKey> d_k_in(storage, n);
+            DeviceBuffer<LexKey> d_k_out(storage, n);
+            build_lex_keys_kernel<<<blocks, kBlock, 0, stream>>>(d_source.data(), d_target.data(),
+                                                                 d_shifts.data(), count,
+                                                                 d_k_in.data(), d_perm_in.data());
+            check(cudaGetLastError(), "build CUDA full lex keys");
+            size_t sort_bytes = 0;
+            check(cub::DeviceRadixSort::SortPairs(
+                      nullptr, sort_bytes, d_k_in.data(), d_k_out.data(), d_perm_in.data(),
+                      d_perm_out.data(), count, LexKeyDecomposer{}, stream),
+                  "size CUDA full lex radix sort");
+            DeviceBuffer<std::byte> ws(storage, sort_bytes);
+            check(cub::DeviceRadixSort::SortPairs(
+                      ws.data(), sort_bytes, d_k_in.data(), d_k_out.data(), d_perm_in.data(),
+                      d_perm_out.data(), count, LexKeyDecomposer{}, stream),
+                  "run CUDA full lex radix sort");
+        }
+    }
+
+    DeviceBuffer<int64_t> s_out(storage, n);
+    DeviceBuffer<int64_t> t_out(storage, n);
+    DeviceBuffer<int32_t> sh_out(storage, has_shifts ? 3 * n : 0);
+    DeviceBuffer<T> v_out(storage, need_vectors ? 3 * n : 0);
+    DeviceBuffer<T> d_out(storage, need_distances ? n : 0);
+    gather_soa_kernel<T><<<blocks, kBlock, 0, stream>>>(
+        d_perm_out.data(), count, d_source.data(), d_target.data(), d_shifts.data(),
+        need_vectors ? d_vectors.data() : nullptr, need_distances ? d_distances.data() : nullptr,
+        s_out.data(), t_out.data(), sh_out.data(), need_vectors ? v_out.data() : nullptr,
+        need_distances ? d_out.data() : nullptr);
+    check(cudaGetLastError(), "gather CUDA sorted SoA edges");
+    d_source.swap(s_out);
+    d_target.swap(t_out);
+    if (has_shifts) {
+        d_shifts.swap(sh_out);
+    }
+    if (need_vectors) {
+        d_vectors.swap(v_out);
+    }
+    if (need_distances) {
+        d_distances.swap(d_out);
+    }
+    return true;
 }
 
 template <class T>
@@ -893,13 +2111,220 @@ __global__ void pack_edges_aos_kernel(int64_t structure, const int64_t* __restri
                                       Edge* __restrict__ out_edges) {
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-        out_edges[i] = Edge{
-            structure, source[i], target[i], {shifts[3 * i], shifts[3 * i + 1], shifts[3 * i + 2]}};
+        if (shifts != nullptr) {
+            out_edges[i] = Edge{structure,
+                                source[i],
+                                target[i],
+                                {shifts[3 * i], shifts[3 * i + 1], shifts[3 * i + 2]}};
+        } else {
+            out_edges[i] = Edge{structure, source[i], target[i], {0, 0, 0}};
+        }
     }
 }
 
-// Output adapters so both C++ NeighborList<T> and Python SoaNeighborList<T>
-// share one GPU-native implementation with zero redundant copies.
+class LocalCopyTeam {
+public:
+    explicit LocalCopyTeam(int num_threads) : n_(std::max(1, num_threads)) {
+        if (n_ <= 1) {
+            return;
+        }
+        workers_.reserve(static_cast<size_t>(n_ - 1));
+        for (int t = 1; t < n_; ++t) {
+            workers_.emplace_back([this, t] { worker_loop(t); });
+        }
+    }
+    LocalCopyTeam(const LocalCopyTeam&) = delete;
+    ~LocalCopyTeam() {
+        if (n_ > 1) {
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                stop_ = true;
+                ++gen_;
+            }
+            cv_.notify_all();
+            workers_.clear();
+        }
+    }
+
+    void copy(void* dst, const void* src, size_t bytes) {
+        if (n_ <= 1 || bytes < 2ULL * 1024ULL * 1024ULL) {
+            std::memcpy(dst, src, bytes);
+            return;
+        }
+        dispatch(0, static_cast<std::byte*>(dst), static_cast<const std::byte*>(src), bytes,
+                 nullptr, 0);
+    }
+
+    void zero_two(void* p1, size_t b1, void* p2, size_t b2) {
+        if (n_ <= 1 || b1 + b2 < 8ULL * 1024ULL * 1024ULL) {
+            if (b1 > 0) {
+                std::memset(p1, 0, b1);
+            }
+            if (b2 > 0) {
+                std::memset(p2, 0, b2);
+            }
+            return;
+        }
+        dispatch(1, static_cast<std::byte*>(p1), nullptr, b1, static_cast<std::byte*>(p2), b2);
+    }
+
+private:
+    void dispatch(int mode, std::byte* d1, const std::byte* s1, size_t b1, std::byte* d2,
+                  size_t b2) {
+        {
+            std::lock_guard<std::mutex> lock(mu_);
+            mode_ = mode;
+            dst_ = d1;
+            src_ = s1;
+            bytes_ = b1;
+            dst2_ = d2;
+            bytes2_ = b2;
+            remaining_ = n_ - 1;
+            ++gen_;
+        }
+        cv_.notify_all();
+        run_slice(0);
+        std::unique_lock<std::mutex> lock(mu_);
+        done_cv_.wait(lock, [&] { return remaining_ == 0; });
+    }
+
+    void run_slice(int tid) {
+        if (mode_ == 0) {
+            const size_t chunk = (bytes_ + static_cast<size_t>(n_) - 1U) / static_cast<size_t>(n_);
+            const size_t off = static_cast<size_t>(tid) * chunk;
+            if (off < bytes_) {
+                std::memcpy(dst_ + off, src_ + off, std::min(chunk, bytes_ - off));
+            }
+            return;
+        }
+        if (bytes_ > 0) {
+            const size_t chunk = (bytes_ + static_cast<size_t>(n_) - 1U) / static_cast<size_t>(n_);
+            const size_t off = static_cast<size_t>(tid) * chunk;
+            if (off < bytes_) {
+                std::memset(dst_ + off, 0, std::min(chunk, bytes_ - off));
+            }
+        }
+        if (bytes2_ > 0) {
+            const size_t chunk = (bytes2_ + static_cast<size_t>(n_) - 1U) / static_cast<size_t>(n_);
+            const size_t off = static_cast<size_t>(tid) * chunk;
+            if (off < bytes2_) {
+                std::memset(dst2_ + off, 0, std::min(chunk, bytes2_ - off));
+            }
+        }
+    }
+
+    void worker_loop(int tid) {
+        uint64_t seen = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lock(mu_);
+                cv_.wait(lock, [&] { return gen_ != seen; });
+                if (stop_) {
+                    return;
+                }
+                seen = gen_;
+            }
+            run_slice(tid);
+            std::lock_guard<std::mutex> lock(mu_);
+            if (--remaining_ == 0) {
+                done_cv_.notify_one();
+            }
+        }
+    }
+
+    int n_ = 1;
+    int mode_ = 0;
+    std::byte* dst_ = nullptr;
+    const std::byte* src_ = nullptr;
+    size_t bytes_ = 0;
+    std::byte* dst2_ = nullptr;
+    size_t bytes2_ = 0;
+    uint64_t gen_ = 0;
+    int remaining_ = 0;
+    bool stop_ = false;
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::condition_variable done_cv_;
+    std::vector<std::jthread> workers_;
+};
+
+inline void download_fast_bytes(void* dst, bool dst_pinned, const void* dev_src, size_t bytes,
+                                cudaStream_t stream, LocalCopyTeam* team = nullptr) {
+    if (bytes == 0) {
+        return;
+    }
+    if (dst_pinned || bytes < 16ULL * 1024ULL * 1024ULL) {
+        check(cudaMemcpyAsync(dst, dev_src, bytes, cudaMemcpyDeviceToHost, stream),
+              "download CUDA output buffer");
+        return;
+    }
+    auto staging = PinnedHostPool::instance().acquire_staging();
+    if (staging.buf[0] == nullptr) {
+        check(cudaMemcpyAsync(dst, dev_src, bytes, cudaMemcpyDeviceToHost, stream),
+              "download CUDA output buffer");
+        return;
+    }
+    struct StagingGuard {
+        PinnedHostPool::StagingPair pair;
+        ~StagingGuard() { PinnedHostPool::instance().release_staging(pair); }
+    } sg{staging};
+
+    cudaEvent_t ev[2]{};
+    check(cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming), "create D2H event 0");
+    check(cudaEventCreateWithFlags(&ev[1], cudaEventDisableTiming), "create D2H event 1");
+    struct EventGuard {
+        cudaEvent_t e[2];
+        ~EventGuard() {
+            cudaEventDestroy(e[0]);
+            cudaEventDestroy(e[1]);
+        }
+    } eg{{ev[0], ev[1]}};
+
+    auto* out = static_cast<std::byte*>(dst);
+    const auto* src = static_cast<const std::byte*>(dev_src);
+    constexpr size_t kChunk = PinnedHostPool::StagingPair::kChunkBytes;
+    int cur = 0;
+    size_t prev_off = 0;
+    size_t prev_len = 0;
+    auto do_copy = [&](void* d, const void* s, size_t len) {
+        if (team != nullptr) {
+            team->copy(d, s, len);
+        } else {
+            std::memcpy(d, s, len);
+        }
+    };
+    for (size_t off = 0; off < bytes; off += kChunk) {
+        const size_t len = std::min(kChunk, bytes - off);
+        check(cudaMemcpyAsync(staging.buf[cur], src + off, len, cudaMemcpyDeviceToHost, stream),
+              "pipeline CUDA pinned D2H chunk");
+        check(cudaEventRecord(ev[cur], stream), "record CUDA D2H chunk event");
+        if (prev_len > 0) {
+            check(cudaEventSynchronize(ev[1 - cur]), "sync CUDA D2H chunk event");
+            do_copy(out + prev_off, staging.buf[1 - cur], prev_len);
+        }
+        prev_off = off;
+        prev_len = len;
+        cur = 1 - cur;
+    }
+    if (prev_len > 0) {
+        check(cudaEventSynchronize(ev[1 - cur]), "sync final CUDA D2H chunk event");
+        do_copy(out + prev_off, staging.buf[1 - cur], prev_len);
+    }
+}
+
+template <class U> void ensure_host_buffer_capacity(HostBuffer<U>& buf, size_t needed_elements) {
+    if (needed_elements <= buf.capacity_elements()) {
+        return;
+    }
+    const size_t needed_bytes = needed_elements * sizeof(U);
+    auto slab = PinnedHostPool::instance().acquire(needed_bytes);
+    HostBuffer<U> fresh(static_cast<U*>(slab.ptr), buf.size(), slab.bytes, slab.pinned);
+    if (buf.size() > 0) {
+        std::memcpy(fresh.data(), buf.data(), buf.size() * sizeof(U));
+    }
+    buf = std::move(fresh);
+}
+
 template <Coordinate T> struct AosSink {
     NeighborList<T>& result;
     int64_t structure;
@@ -933,17 +2358,19 @@ template <Coordinate T> struct AosSink {
                                                                 d_shifts, count, d_edges.data());
         check(cudaGetLastError(), "pack CUDA AoS edges");
         result.edges.resize(old_n + n);
+        LocalCopyTeam team(n * sizeof(Edge) >= 32ULL * 1024ULL * 1024ULL ? 4 : 1);
         const StreamOnError guard(stream);
-        download(std::span<Edge>(result.edges.data() + old_n, n), d_edges.data(), stream);
+        download_fast_bytes(result.edges.data() + old_n, false, d_edges.data(), n * sizeof(Edge),
+                            stream, &team);
         if (d_vectors != nullptr) {
             result.vectors.resize(old_n + n);
-            check(cudaMemcpyAsync(result.vectors.data() + old_n, d_vectors, 3 * n * sizeof(T),
-                                  cudaMemcpyDeviceToHost, stream),
-                  "download CUDA vectors");
+            download_fast_bytes(result.vectors.data() + old_n, false, d_vectors, 3 * n * sizeof(T),
+                                stream, &team);
         }
         if (d_distances != nullptr) {
             result.distances.resize(old_n + n);
-            download(std::span<T>(result.distances.data() + old_n, n), d_distances, stream);
+            download_fast_bytes(result.distances.data() + old_n, false, d_distances, n * sizeof(T),
+                                stream, &team);
         }
         finish(stream);
     }
@@ -957,18 +2384,16 @@ template <Coordinate T> struct SoaSink {
     Diagnostics& diagnostics() { return result.diagnostics; }
 
     void reserve_hint(uint64_t total_edges, bool need_vectors, bool need_distances) {
-        if (total_edges > result.source.capacity()) {
-            const auto cap = static_cast<size_t>(total_edges);
-            result.structure.reserve(cap);
-            result.source.reserve(cap);
-            result.target.reserve(cap);
-            result.shifts.reserve(3 * cap);
-            if (need_vectors) {
-                result.vectors.reserve(3 * cap);
-            }
-            if (need_distances) {
-                result.distances.reserve(cap);
-            }
+        const auto cap = static_cast<size_t>(total_edges);
+        ensure_host_buffer_capacity(result.structure, cap);
+        ensure_host_buffer_capacity(result.source, cap);
+        ensure_host_buffer_capacity(result.target, cap);
+        ensure_host_buffer_capacity(result.shifts, 3 * cap);
+        if (need_vectors) {
+            ensure_host_buffer_capacity(result.vectors, 3 * cap);
+        }
+        if (need_distances) {
+            ensure_host_buffer_capacity(result.distances, cap);
         }
     }
 
@@ -980,38 +2405,187 @@ template <Coordinate T> struct SoaSink {
         }
         const size_t old_n = result.source.size();
         const size_t n = static_cast<size_t>(count);
-        result.source.resize(old_n + n);
-        result.target.resize(old_n + n);
-        result.shifts.resize(3 * (old_n + n));
-        const StreamOnError guard(stream);
-        download(std::span<int64_t>(result.source.data() + old_n, n), d_source, stream);
-        download(std::span<int64_t>(result.target.data() + old_n, n), d_target, stream);
-        download(std::span<int32_t>(result.shifts.data() + 3 * old_n, 3 * n), d_shifts, stream);
+        const size_t total = old_n + n;
+        ensure_host_buffer_capacity(result.source, total);
+        ensure_host_buffer_capacity(result.target, total);
+        ensure_host_buffer_capacity(result.shifts, 3 * total);
+        ensure_host_buffer_capacity(result.structure, total);
         if (d_vectors != nullptr) {
-            result.vectors.resize(3 * (old_n + n));
-            download(std::span<T>(result.vectors.data() + 3 * old_n, 3 * n), d_vectors, stream);
+            ensure_host_buffer_capacity(result.vectors, 3 * total);
         }
         if (d_distances != nullptr) {
-            result.distances.resize(old_n + n);
-            download(std::span<T>(result.distances.data() + old_n, n), d_distances, stream);
+            ensure_host_buffer_capacity(result.distances, total);
         }
-        // Fill structure IDs on CPU while async D2H transfers are in flight.
-        result.structure.resize(old_n + n);
-        std::fill_n(result.structure.data() + old_n, n, structure);
+
+        const bool any_large_pageable =
+            (!result.source.is_pinned() && n * sizeof(int64_t) >= 16ULL * 1024ULL * 1024ULL) ||
+            (!result.shifts.is_pinned() && 3 * n * sizeof(int32_t) >= 16ULL * 1024ULL * 1024ULL) ||
+            (d_vectors != nullptr && !result.vectors.is_pinned() &&
+             3 * n * sizeof(T) >= 16ULL * 1024ULL * 1024ULL);
+        LocalCopyTeam team(any_large_pageable ? 4 : 1);
+
+        const StreamOnError guard(stream);
+        download_fast_bytes(result.source.data() + old_n, result.source.is_pinned(), d_source,
+                            n * sizeof(int64_t), stream, &team);
+        download_fast_bytes(result.target.data() + old_n, result.target.is_pinned(), d_target,
+                            n * sizeof(int64_t), stream, &team);
+        if (d_shifts != nullptr) {
+            download_fast_bytes(result.shifts.data() + 3 * old_n, result.shifts.is_pinned(),
+                                d_shifts, 3 * n * sizeof(int32_t), stream, &team);
+        }
+        if (d_vectors != nullptr) {
+            download_fast_bytes(result.vectors.data() + 3 * old_n, result.vectors.is_pinned(),
+                                d_vectors, 3 * n * sizeof(T), stream, &team);
+            result.vectors.set_size(3 * total);
+        }
+        if (d_distances != nullptr) {
+            download_fast_bytes(result.distances.data() + old_n, result.distances.is_pinned(),
+                                d_distances, n * sizeof(T), stream, &team);
+            result.distances.set_size(total);
+        }
+        // Zero all-zero shifts and structure IDs concurrently with async D2H.
+        // Keep per-thread memset chunks above glibc's non-temporal threshold
+        // (~24 MiB) so warm pinned slabs avoid read-for-ownership traffic!
+        void* z1 =
+            d_shifts == nullptr ? static_cast<void*>(result.shifts.data() + 3 * old_n) : nullptr;
+        const size_t b1 = d_shifts == nullptr ? 3 * n * sizeof(int32_t) : 0U;
+        void* z2 = structure == 0 ? static_cast<void*>(result.structure.data() + old_n) : nullptr;
+        const size_t b2 = structure == 0 ? n * sizeof(int64_t) : 0U;
+        if (b1 > 0 || b2 > 0) {
+            if (any_large_pageable) {
+                team.zero_two(z1, b1, z2, b2);
+            } else if (b1 >= 48ULL * 1024ULL * 1024ULL && b2 >= 32ULL * 1024ULL * 1024ULL) {
+                std::jthread zero_worker([z2, b2] { std::memset(z2, 0, b2); });
+                std::memset(z1, 0, b1);
+            } else {
+                if (b1 > 0) {
+                    std::memset(z1, 0, b1);
+                }
+                if (b2 > 0) {
+                    std::memset(z2, 0, b2);
+                }
+            }
+        }
+        if (structure != 0) {
+            std::fill_n(result.structure.data() + old_n, n, structure);
+        }
+        result.structure.set_size(total);
+        result.source.set_size(total);
+        result.target.set_size(total);
+        result.shifts.set_size(3 * total);
         finish(stream);
     }
 };
 
-// Returns true if handled completely on GPU; returns false to fall back to the
-// general host-prepared path (e.g. brute_force, experimental_tensor_core,
-// extreme exponents/cancellation, or ultra-sparse vacuum bounding boxes).
+inline bool build_grid_geom(const double src_min[3], const double src_max[3], double cutoff,
+                            bool periodic, size_t count, const double approx_origin[3], GridGeom& g,
+                            uint64_t& total_cells) {
+    const double pad = periodic ? 1.05 * cutoff : 0.05 * cutoff;
+    double raw_cells = 1.0;
+    for (int c = 0; c < 3; ++c) {
+        double ext = 0.0;
+        if (periodic) {
+            g.origin[c] = approx_origin[c];
+            g.origin_f[c] = static_cast<float>(approx_origin[c]);
+            ext = (src_max[c] - src_min[c]) + 2.0 * pad;
+        } else {
+            const double mid = 0.5 * (src_min[c] + src_max[c]);
+            const float mid_f = static_cast<float>(mid);
+            g.origin[c] = static_cast<double>(mid_f);
+            g.origin_f[c] = mid_f;
+            ext = (src_max[c] - src_min[c]) + 2.0 * pad;
+        }
+        raw_cells *= std::max(1.0, ext / cutoff + 4.0);
+    }
+
+    // Keep bin_scale = 1.0 up to ~10M cells; gently scale up to 1.20 for
+    // 10M..64M cells so cell_start stays L2-resident without hurting search,
+    // and up to 2.0 above 64M cells on ultra-large N >= 32M clouds.
+    double bin_scale = 1.0;
+    constexpr double kL2Cells = 10'000'000.0;
+    constexpr double kMaxIdealCells = 64'000'000.0;
+    if (raw_cells > kMaxIdealCells) {
+        bin_scale = std::clamp(std::cbrt(raw_cells / kMaxIdealCells), 1.0, 2.0);
+    } else if (raw_cells > kL2Cells) {
+        bin_scale = std::clamp(std::cbrt(raw_cells / kL2Cells), 1.0, 1.20);
+    }
+    const float inv_bin_f = static_cast<float>(1.0 / (bin_scale * cutoff));
+    if (!std::isfinite(inv_bin_f) || inv_bin_f <= 0.0f) {
+        return false;
+    }
+    g.inv_bin_f = inv_bin_f;
+    total_cells = 1;
+    const uint64_t max_cells_est =
+        std::min<uint64_t>(kMaxDenseGridCells, std::max<uint64_t>(8ULL * count, 4'194'304ULL));
+    for (int c = 0; c < 3; ++c) {
+        const double lo_v = (periodic ? src_min[c] : (src_min[c] - g.origin[c])) - pad;
+        const double hi_v = (periodic ? src_max[c] : (src_max[c] - g.origin[c])) + pad;
+        const double slo = lo_v * static_cast<double>(inv_bin_f);
+        const double shi = hi_v * static_cast<double>(inv_bin_f);
+        if (!std::isfinite(slo) || !std::isfinite(shi) || std::abs(slo) >= 0x1p21 ||
+            std::abs(shi) >= 0x1p21) {
+            return false;
+        }
+        const int32_t glo = static_cast<int32_t>(std::floor(slo)) - 2;
+        const int32_t ghi = static_cast<int32_t>(std::floor(shi)) + 2;
+        const int64_t span = static_cast<int64_t>(ghi) - static_cast<int64_t>(glo) + 1;
+        if (span <= 0 || span > INT32_MAX ||
+            static_cast<uint64_t>(span) > max_cells_est / total_cells) {
+            return false;
+        }
+        g.grid_lo[c] = glo;
+        g.grid_dim[c] = static_cast<int32_t>(span);
+        total_cells *= static_cast<uint64_t>(span);
+    }
+    return true;
+}
+
+inline bool build_fp32_screen_params(double max_err, double max_mag, double cutoff, float& r_pad_f,
+                                     bool& fast_fp32, float& fast_reject_r2,
+                                     float& fast_accept_r2) {
+    if (!std::isfinite(max_err) || max_err >= 0.25 * cutoff) {
+        return false;
+    }
+    r_pad_f =
+        std::nextafter(static_cast<float>(cutoff + 2.0 * max_err * (1.0 + 0x1p-40) + 0x1p-110),
+                       std::numeric_limits<float>::infinity());
+    if (!std::isfinite(r_pad_f)) {
+        return false;
+    }
+    fast_fp32 = false;
+    fast_reject_r2 = 0.0f;
+    fast_accept_r2 = -1.0f;
+    const double err = 4.0 * max_err + 64.0 * 0x1p-23 * (max_mag + cutoff) + 0x1p-110;
+    if (std::isfinite(err) && err < 0.25 * cutoff) {
+        const double r_hi = cutoff + err;
+        const double r_lo = cutoff - err;
+        const double rej = r_hi * r_hi * (1.0 + 0x1p-18) + 0x1p-110;
+        const double acc = std::max(0.0, r_lo * r_lo * (1.0 - 0x1p-18) - 0x1p-110);
+        if (std::isfinite(rej) && std::isfinite(acc) && rej <= 1e35) {
+            const float f_rej =
+                std::nextafter(static_cast<float>(rej), std::numeric_limits<float>::infinity());
+            const float f_acc =
+                std::nextafter(static_cast<float>(acc), -std::numeric_limits<float>::infinity());
+            if (std::isfinite(f_rej) && std::isfinite(f_acc)) {
+                fast_reject_r2 = f_rej;
+                fast_accept_r2 = f_acc;
+                fast_fp32 = true;
+            }
+        }
+    }
+    return true;
+}
+
+#include "gpu_quadratic.cuh"
+
+// Returns true if handled completely on GPU; sets gpu_sorted=true when the
+// requested ordering has already been applied on GPU.
 template <Coordinate T, class Sink>
 bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9>& cell,
                         const uint8_t* pbc, int64_t offset, int64_t remaining_image_budget,
-                        const SearchOptions& options, CudaExecution execution, Sink& sink) {
-    if (options.algorithm != Algorithm::automatic && options.algorithm != Algorithm::cell_list) {
-        return false;
-    }
+                        const SearchOptions& options, CudaExecution execution, bool single_batch,
+                        Sink& sink, bool& gpu_sorted) {
+    gpu_sorted = false;
     const size_t count = positions.size() / 3;
     if (count == 0) {
         return true;
@@ -1032,6 +2606,12 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
             active_mask |= (1U << a);
         }
     }
+    const bool periodic = active_mask != 0U;
+    const bool quadratic_algo = options.algorithm == Algorithm::brute_force ||
+                                options.algorithm == Algorithm::experimental_tensor_core;
+    if (quadratic_algo && periodic) {
+        return false;
+    }
     for (int i = 0; i < 9; ++i) {
         require_input(std::isfinite(cell[i]), "cell must contain only finite values");
         if (std::abs(cell[i]) > kSafeLimit) {
@@ -1042,12 +2622,67 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
     const auto dual = detail::certify_dual(cell, active);
     WrapParams wrap_params{};
     std::copy(cell.begin(), cell.end(), wrap_params.cell);
+    for (int i = 0; i < 9; ++i) {
+        wrap_params.cell_f[i] = static_cast<float>(cell[i]);
+    }
     wrap_params.cutoff = options.cutoff;
     wrap_params.active_mask = active_mask;
+
+    std::array<double, 3> approx_origin{0.0, 0.0, 0.0};
+    if (periodic) {
+        if (active_mask == 7U || execution.positions == PositionMemory::device) {
+            for (int c = 0; c < 3; ++c) {
+                double mid = 0.0;
+                for (int a = 0; a < 3; ++a) {
+                    if (active[a]) {
+                        mid += 0.5 * cell[3 * a + c];
+                    }
+                }
+                approx_origin[c] = static_cast<double>(static_cast<float>(mid));
+            }
+        } else {
+            const double p0[3] = {static_cast<double>(positions[0]),
+                                  static_cast<double>(positions[1]),
+                                  static_cast<double>(positions[2])};
+            if (std::isfinite(p0[0]) && std::isfinite(p0[1]) && std::isfinite(p0[2]) &&
+                std::abs(p0[0]) <= kSafeLimit && std::abs(p0[1]) <= kSafeLimit &&
+                std::abs(p0[2]) <= kSafeLimit) {
+                double w0[3] = {p0[0], p0[1], p0[2]};
+                for (int a = 0; a < 3; ++a) {
+                    if (!active[a]) {
+                        continue;
+                    }
+                    double frac = 0.0;
+                    for (int c = 0; c < 3; ++c) {
+                        frac += p0[c] * static_cast<double>(0.5L * (dual[c][a].lo + dual[c][a].hi));
+                    }
+                    if (std::isfinite(frac) && std::abs(frac) < 0x1p28) {
+                        const double wr = std::floor(frac);
+                        for (int c = 0; c < 3; ++c) {
+                            w0[c] -= wr * cell[3 * a + c];
+                        }
+                    }
+                }
+                for (int c = 0; c < 3; ++c) {
+                    if (std::isfinite(w0[c]) && std::abs(w0[c]) <= kSafeLimit) {
+                        approx_origin[c] = static_cast<double>(static_cast<float>(w0[c]));
+                    }
+                }
+            }
+        }
+    }
+    for (int c = 0; c < 3; ++c) {
+        wrap_params.approx_origin[c] = approx_origin[c];
+        wrap_params.approx_origin_f[c] = static_cast<float>(approx_origin[c]);
+    }
+
+    std::array<Interval, 3> dual_norm_l2{};
     for (int a = 0; a < 3; ++a) {
         if (!active[a]) {
             continue;
         }
+        Interval ofrac;
+        Interval norm2;
         for (int c = 0; c < 3; ++c) {
             const Interval d = dual[c][a];
             if (!detail::finite(d) || std::abs(d.lo) > kSafeLimit || std::abs(d.hi) > kSafeLimit) {
@@ -1062,19 +2697,44 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
                 return false;
             }
             wrap_params.dual_mid[c][a] = mid;
-            wrap_params.dual_rad[c][a] = rad;
+            const float mid_f = static_cast<float>(mid);
+            const float rad_f = static_cast<float>(
+                (rad + std::abs(mid - static_cast<double>(mid_f))) * (1.0 + 0x1p-20) + 0x1p-120);
+            if (!std::isfinite(mid_f) || !std::isfinite(rad_f)) {
+                return false;
+            }
+            wrap_params.dual_mid_f[c][a] = mid_f;
+            wrap_params.dual_rad_f[c][a] = rad_f;
+            ofrac = ofrac + Interval(approx_origin[c]) * d;
+            const long double dm = detail::magnitude(d);
+            norm2 = norm2 + Interval(dm) * Interval(dm);
+        }
+        if (!detail::finite(ofrac) || !detail::finite(norm2) || norm2.hi < 0.0L) {
+            return false;
+        }
+        const auto omid = static_cast<double>(0.5L * (ofrac.lo + ofrac.hi));
+        const float omid_f = static_cast<float>(omid);
+        const double orad =
+            static_cast<double>(std::max(std::abs(ofrac.hi - omid), std::abs(omid - ofrac.lo))) +
+            std::abs(omid - static_cast<double>(omid_f));
+        wrap_params.origin_frac_mid_f[a] = omid_f;
+        wrap_params.origin_frac_rad_f[a] = static_cast<float>(orad * (1.0 + 0x1p-20) + 0x1p-120);
+        const long double norm_hi =
+            std::nextafter(std::sqrt(norm2.hi), std::numeric_limits<long double>::infinity());
+        dual_norm_l2[a] = Interval(0.0L, norm_hi);
+        const double fhalo =
+            static_cast<double>(Interval(options.cutoff).hi * norm_hi) * (1.0 + 0x1p-20) + 0x1p-120;
+        wrap_params.frac_halo_f[a] =
+            std::nextafter(static_cast<float>(fhalo), std::numeric_limits<float>::infinity());
+        if (!std::isfinite(wrap_params.frac_halo_f[a])) {
+            return false;
         }
     }
 
     cudaStream_t stream = execution.stream;
-    int mem_pools = 0;
-    int current_device = 0;
-    check(cudaGetDevice(&current_device), "get active CUDA device");
-    check(cudaDeviceGetAttribute(&mem_pools, cudaDevAttrMemoryPoolsSupported, current_device),
-          "query CUDA stream-ordered memory pool support");
-    DeviceStorage storage{0, sink.diagnostics().device_storage_bytes, stream, mem_pools != 0};
+    DeviceStorage storage{0, sink.diagnostics().device_storage_bytes, stream,
+                          device_supports_async_pool(execution.device)};
 
-    // Stage raw T[3*N] positions directly (zero-copy when already on device).
     const T* d_pos_ptr = nullptr;
     DeviceBuffer<T> d_pos_owned(storage,
                                 execution.positions == PositionMemory::host ? positions.size() : 0);
@@ -1093,10 +2753,11 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
     sink.diagnostics().device_source_bytes =
         std::max<uint64_t>(sink.diagnostics().device_source_bytes, positions.size_bytes());
 
-    const bool periodic = active_mask != 0U;
-    DeviceBuffer<double> d_w_val(storage, periodic ? 3 * count : 0);
-    DeviceBuffer<float> d_w_err(storage, periodic ? 3 * count : 0);
-    DeviceBuffer<int32_t> d_wraps(storage, periodic ? 3 * count : 0);
+    GpuStep3Timer step3_timer;
+    step3_timer.begin(stream);
+
+    DeviceBuffer<float4> d_w_f4(storage, periodic ? count : 0);
+    DeviceBuffer<int4> d_wraps4(storage, periodic ? count : 0);
     DeviceBuffer<WrapSummary> d_wrap_summary(storage, 1);
 
     WrapSummary init_wrap{};
@@ -1108,11 +2769,21 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
         init_wrap.frac_min_ord[c] = pos_inf_ord;
         init_wrap.frac_max_ord[c] = neg_inf_ord;
     }
+    init_wrap.max_err_ord = double_to_ordered(0.0);
+    init_wrap.max_mag_ord = double_to_ordered(0.0);
     upload(d_wrap_summary.data(), std::span<const WrapSummary>(&init_wrap, 1), stream);
     const unsigned atom_blocks = static_cast<unsigned>((count + kBlock - 1) / kBlock);
-    wrap_and_bounds_kernel<T><<<atom_blocks, kBlock, 0, stream>>>(
-        d_pos_ptr, static_cast<int64_t>(count), wrap_params, d_w_val.data(), d_w_err.data(),
-        d_wraps.data(), d_wrap_summary.data());
+    if (periodic) {
+        wrap_periodic_kernel<T><<<atom_blocks, kBlock, 0, stream>>>(
+            d_pos_ptr, static_cast<int64_t>(count), wrap_params, d_w_f4.data(), d_wraps4.data(),
+            d_wrap_summary.data());
+    } else if constexpr (std::is_same_v<T, float>) {
+        bounds_0p_f32_kernel<<<atom_blocks, kBlock, 0, stream>>>(
+            d_pos_ptr, static_cast<int64_t>(count), d_wrap_summary.data());
+    } else {
+        bounds_0p_f64_kernel<<<atom_blocks, kBlock, 0, stream>>>(
+            d_pos_ptr, static_cast<int64_t>(count), d_wrap_summary.data());
+    }
     check(cudaGetLastError(), "launch CUDA GPU wrap and bounds");
     WrapSummary wrap_summary{};
     download(std::span<WrapSummary>(&wrap_summary, 1), d_wrap_summary.data(), stream);
@@ -1133,10 +2804,10 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
         }
     }
 
-    // Compute exact certified periodic image limits on host (3x3 math).
     std::array<int64_t, 3> lower{};
     std::array<int64_t, 3> upper{};
     int64_t image_count = 1;
+    bool split_ok = periodic;
     for (int a = 0; a < 3; ++a) {
         if (!active[a]) {
             continue;
@@ -1146,11 +2817,11 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
         if (!std::isfinite(fmin) || !std::isfinite(fmax)) {
             return false;
         }
-        Interval norm;
-        for (int c = 0; c < 3; ++c) {
-            norm = norm + Interval(detail::magnitude(dual[c][a]));
+        if (fmin < -1.0e-3 || fmax > 1.001) {
+            split_ok = false;
         }
-        const Interval extent = Interval(fmax) - Interval(fmin) + Interval(options.cutoff) * norm;
+        const Interval extent =
+            Interval(fmax) - Interval(fmin) + Interval(options.cutoff) * dual_norm_l2[a];
         const long double bound = std::floor(extent.hi);
         require_search(std::isfinite(bound) && bound >= 0.0L && bound < 0x1p50L,
                        "geometry-certification failed: image range exceeds checked integer range");
@@ -1168,293 +2839,836 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
         return false;
     }
 
-    // Build pre-pruned active image list on host using certified box bounds.
-    std::array<long double, 3> box_lo{};
-    std::array<long double, 3> box_hi{};
-    std::array<double, 3> d_box_lo{};
-    std::array<double, 3> d_box_hi{};
-    for (int c = 0; c < 3; ++c) {
-        box_lo[c] = (Interval(src_min[c]) - Interval(options.cutoff)).lo;
-        box_hi[c] = (Interval(src_max[c]) + Interval(options.cutoff)).hi;
-        if (!std::isfinite(box_lo[c]) || !std::isfinite(box_hi[c]) ||
-            std::abs(box_lo[c]) > kSafeLimit || std::abs(box_hi[c]) > kSafeLimit) {
-            return false;
-        }
-        const auto lo_d = static_cast<double>(box_lo[c]);
-        const auto hi_d = static_cast<double>(box_hi[c]);
-        d_box_lo[c] = lo_d - (0x1p-48 * std::abs(lo_d) + 0x1p-900);
-        d_box_hi[c] = hi_d + (0x1p-48 * std::abs(hi_d) + 0x1p-900);
+    if (!periodic && (quadratic_algo || !choose_cells(options, count, count))) {
+        return try_run_gpu_quadratic_0p<T>(d_pos_ptr, count, cell, src_min, src_max, offset,
+                                           options, single_batch, storage, stream, step3_timer,
+                                           sink, gpu_sorted);
     }
 
-    std::vector<GpuImage> active_images;
-    active_images.push_back(GpuImage{{0, 0, 0}, 1, {}, {}, {}, {}});
-    const auto widen_lo = [](double a, double b) {
-        const double diff = a - b;
-        return diff - (0x1p-48 * (std::abs(a) + std::abs(b)) + 0x1p-900);
-    };
-    const auto widen_hi = [](double a, double b) {
-        const double diff = a - b;
-        return diff + (0x1p-48 * (std::abs(a) + std::abs(b)) + 0x1p-900);
-    };
-    for (int64_t x = lower[0]; x <= upper[0]; ++x) {
-        for (int64_t y = lower[1]; y <= upper[1]; ++y) {
-            for (int64_t z = lower[2]; z <= upper[2]; ++z) {
-                if (x == 0 && y == 0 && z == 0) {
+    GridGeom g{};
+    uint64_t total_cells = 0;
+    if (!build_grid_geom(src_min, src_max, options.cutoff, periodic, count, approx_origin.data(), g,
+                         total_cells)) {
+        return false;
+    }
+
+    // =========================================================================
+    // FAST PATH 1: NONPERIODIC (0P) — ZERO EXTRA SYNC, ZERO d_out_shifts!
+    // =========================================================================
+    if (!periodic) {
+        require_search(static_cast<int64_t>(count) <= options.budget.nodes,
+                       "resource limit exceeded: target-image nodes");
+        if (!choose_cells(options, count, count)) {
+            return false;
+        }
+        double max_mag_0p = options.cutoff;
+        for (int c = 0; c < 3; ++c) {
+            max_mag_0p = std::max(max_mag_0p, std::max(std::abs(src_min[c] - g.origin[c]),
+                                                       std::abs(src_max[c] - g.origin[c])));
+        }
+        if (!std::isfinite(max_mag_0p) || max_mag_0p > 0x1p21) {
+            return false;
+        }
+        const double max_err_0p = 0x1p-22 * max_mag_0p + 0x1p-115;
+        float r_pad_f = 0.0f;
+        bool fast_fp32 = false;
+        float fast_reject_r2 = 0.0f;
+        float fast_accept_r2 = -1.0f;
+        if (!build_fp32_screen_params(max_err_0p, max_mag_0p, options.cutoff, r_pad_f, fast_fp32,
+                                      fast_reject_r2, fast_accept_r2)) {
+            return false;
+        }
+
+        DeviceBuffer<int32_t> d_cell_start(storage, total_cells + 1);
+        DeviceBuffer<SortedFmid> d_sorted_fmid(storage, count);
+        {
+            DeviceBuffer<int32_t> d_cell_counts(storage, total_cells + 1);
+            DeviceBuffer<int32_t> d_cell_cursor(storage, total_cells + 1);
+            check(cudaMemsetAsync(d_cell_counts.data(), 0, (total_cells + 1) * sizeof(int32_t),
+                                  stream),
+                  "clear CUDA 0P cell counts");
+            count_cells_0p_kernel<T><<<atom_blocks, kBlock, 0, stream>>>(
+                d_pos_ptr, static_cast<int64_t>(count), g, d_cell_counts.data());
+            check(cudaGetLastError(), "launch CUDA 0P cell count");
+            size_t scan_bytes = 0;
+            check(cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_cell_counts.data(),
+                                                d_cell_start.data(),
+                                                static_cast<int64_t>(total_cells + 1), stream),
+                  "size CUDA 0P scan workspace");
+            DeviceBuffer<std::byte> scan_ws(storage, scan_bytes);
+            check(cub::DeviceScan::ExclusiveSum(scan_ws.data(), scan_bytes, d_cell_counts.data(),
+                                                d_cell_start.data(),
+                                                static_cast<int64_t>(total_cells + 1), stream),
+                  "scan CUDA 0P cell offsets");
+            check(cudaMemcpyAsync(d_cell_cursor.data(), d_cell_start.data(),
+                                  (total_cells + 1) * sizeof(int32_t), cudaMemcpyDeviceToDevice,
+                                  stream),
+                  "copy CUDA 0P cell cursors");
+            scatter_0p_kernel<T>
+                <<<atom_blocks, kBlock, 0, stream>>>(d_pos_ptr, static_cast<int64_t>(count), g,
+                                                     d_cell_cursor.data(), d_sorted_fmid.data());
+            check(cudaGetLastError(), "launch CUDA 0P cell scatter");
+        }
+
+        sink.diagnostics().images += 1ULL;
+        sink.diagnostics().target_nodes =
+            std::max<uint64_t>(sink.diagnostics().target_nodes, static_cast<uint64_t>(count));
+        sink.diagnostics().cell_list_sources += count;
+
+        DenseSearchParams sp{};
+        std::copy(cell.begin(), cell.end(), sp.cell);
+        for (int i = 0; i < 9; ++i) {
+            sp.cell_f[i] = static_cast<float>(cell[i]);
+        }
+        sp.cutoff = options.cutoff;
+        sp.inv_bin_f = g.inv_bin_f;
+        sp.r_pad_f = r_pad_f;
+        for (int c = 0; c < 3; ++c) {
+            sp.grid_lo[c] = g.grid_lo[c];
+            sp.grid_dim[c] = g.grid_dim[c];
+        }
+        sp.structure_offset = offset;
+        sp.fast_reject_r2 = fast_reject_r2;
+        sp.fast_accept_r2 = fast_accept_r2;
+        sp.fast_fp32 = fast_fp32;
+        sp.periodic = false;
+        sp.half_list = options.half_list;
+        sp.include_self = options.include_self;
+        sp.need_vectors = options.vectors;
+        sp.need_distances = options.distances;
+
+        const uint64_t init_budget =
+            static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
+        constexpr uint64_t kMaxBatchEdges = 1ULL << 24;
+        const uint64_t desired_cap =
+            std::max<uint64_t>(uint64_t{1} << 19, std::min<uint64_t>(count * 6ULL, kMaxBatchEdges));
+        const int64_t out_cap = static_cast<int64_t>(std::min<uint64_t>(
+            std::max<uint64_t>(init_budget, 1ULL), std::min(desired_cap, kMaxBatchEdges)));
+        const int64_t ambig_cap = std::min<int64_t>(out_cap, 1 << 18);
+
+        // Nonperiodic shifts are identically (0, 0, 0): skip GPU d_out_shifts!
+        DeviceBuffer<int64_t> d_out_source(storage, static_cast<size_t>(out_cap));
+        DeviceBuffer<int64_t> d_out_target(storage, static_cast<size_t>(out_cap));
+        DeviceBuffer<int32_t> d_out_shifts(storage, 0);
+        DeviceBuffer<T> d_out_vectors(storage,
+                                      options.vectors ? 3 * static_cast<size_t>(out_cap) : 0);
+        DeviceBuffer<T> d_out_distances(storage,
+                                        options.distances ? static_cast<size_t>(out_cap) : 0);
+        DeviceBuffer<AmbiguousPair> d_ambig(storage, static_cast<size_t>(ambig_cap));
+        DeviceBuffer<unsigned long long> d_status(storage, 4);
+        DeviceBuffer<int> d_bad_shift(storage, 1);
+
+        size_t batch_size = std::min<size_t>(count, 4'194'304U);
+        size_t first = 0;
+        bool reserved_estimate = false;
+        while (first < count) {
+            step3_timer.begin(stream);
+            const size_t n = std::min(batch_size, count - first);
+            const uint64_t remaining_budget =
+                static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
+            check(cudaMemsetAsync(d_status.data(), 0, 4 * sizeof(unsigned long long), stream),
+                  "clear CUDA 0P search status");
+            check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
+                  "clear CUDA shift status");
+            const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
+            if (options.half_list) {
+                search_core_halfshell_kernel<T, false, true><<<blocks, kBlock, 0, stream>>>(
+                    d_pos_ptr, nullptr, d_sorted_fmid.data(), d_cell_start.data(),
+                    static_cast<int64_t>(first), static_cast<int64_t>(n), sp, d_out_source.data(),
+                    d_out_target.data(), nullptr, d_out_vectors.data(), d_out_distances.data(),
+                    out_cap, d_ambig.data(), ambig_cap, d_status.data(), d_bad_shift.data());
+            } else {
+                search_core_halfshell_kernel<T, false, false><<<blocks, kBlock, 0, stream>>>(
+                    d_pos_ptr, nullptr, d_sorted_fmid.data(), d_cell_start.data(),
+                    static_cast<int64_t>(first), static_cast<int64_t>(n), sp, d_out_source.data(),
+                    d_out_target.data(), nullptr, d_out_vectors.data(), d_out_distances.data(),
+                    out_cap, d_ambig.data(), ambig_cap, d_status.data(), d_bad_shift.data());
+            }
+            check(cudaGetLastError(), "launch CUDA 0P half-shell search");
+            unsigned long long status_host[4]{};
+            int shift_err = 0;
+            download(std::span<unsigned long long>(status_host, 4), d_status.data(), stream);
+            download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
+            finish(stream);
+
+            if (status_host[3] != 0ULL) {
+                if (status_host[2] > remaining_budget) {
+                    throw SearchError("resource limit exceeded: output edges");
+                }
+                if (n > 1) {
+                    batch_size = std::max<size_t>(1, n / 2U);
                     continue;
                 }
-                if (std::abs(x) >= 0x1p30 || std::abs(y) >= 0x1p30 || std::abs(z) >= 0x1p30) {
-                    return false;
-                }
-                const int64_t img[3] = {x, y, z};
-                std::array<Interval, 3> shift_pos{};
-                for (int c = 0; c < 3; ++c) {
-                    for (int a = 0; a < 3; ++a) {
-                        if (active[a] && img[a] != 0) {
-                            shift_pos[c] =
-                                shift_pos[c] + Interval(static_cast<long double>(img[a])) *
-                                                   Interval(cell[3 * a + c]);
-                        }
+                throw SearchError("resource limit exceeded: output edges");
+            }
+            if (status_host[1] > 0ULL) {
+                const int64_t ambig_n = static_cast<int64_t>(status_host[1]);
+                const unsigned rblocks = static_cast<unsigned>((ambig_n + kBlock - 1) / kBlock);
+                refine_dense_kernel<T><<<rblocks, kBlock, 0, stream>>>(
+                    d_pos_ptr, d_ambig.data(), ambig_n, sp, d_out_source.data(),
+                    d_out_target.data(), nullptr, d_out_vectors.data(), d_out_distances.data(),
+                    out_cap, d_status.data(), d_bad_shift.data());
+                check(cudaGetLastError(), "launch CUDA exact refinement");
+                download(std::span<unsigned long long>(status_host, 4), d_status.data(), stream);
+                download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
+                finish(stream);
+                if (status_host[3] != 0ULL) {
+                    if (status_host[2] > remaining_budget) {
+                        throw SearchError("resource limit exceeded: output edges");
                     }
+                    if (n > 1) {
+                        batch_size = std::max<size_t>(1, n / 2U);
+                        continue;
+                    }
+                    throw SearchError("resource limit exceeded: output edges");
                 }
-                bool possible = true;
-                GpuImage gi{
-                    {static_cast<int32_t>(x), static_cast<int32_t>(y), static_cast<int32_t>(z)},
-                    0,
-                    {},
-                    {},
-                    {},
-                    {}};
-                for (int c = 0; c < 3; ++c) {
-                    if (!detail::finite(shift_pos[c]) || std::abs(shift_pos[c].lo) > kSafeLimit ||
-                        std::abs(shift_pos[c].hi) > kSafeLimit) {
+            }
+            require_search(shift_err == 0,
+                           "a cell shift required by the neighbor list exceeds the int32 output "
+                           "range");
+            require_search(status_host[2] <= remaining_budget,
+                           "resource limit exceeded: output edges");
+            sink.diagnostics().candidates += status_host[0];
+            sink.diagnostics().exact_resolutions += status_host[1];
+            const int64_t edge_count = static_cast<int64_t>(status_host[2]);
+            const bool is_whole_single_batch = single_batch && first == 0 && first + n == count;
+            if (is_whole_single_batch && options.ordering != Ordering::unspecified) {
+                gpu_sorted = sort_soa_on_device<T>(
+                    edge_count, options.ordering, offset + static_cast<int64_t>(count), true,
+                    d_out_source, d_out_target, d_out_shifts, d_out_vectors, d_out_distances,
+                    options.vectors, options.distances, storage, stream);
+            }
+            if (!reserved_estimate && first + n < count && edge_count > 0) {
+                const uint64_t projected =
+                    sink.current_edges() +
+                    std::min<uint64_t>(remaining_budget,
+                                       static_cast<uint64_t>(
+                                           static_cast<double>(edge_count) *
+                                           (static_cast<double>(count) / static_cast<double>(n)) *
+                                           1.1));
+                sink.reserve_hint(projected, options.vectors, options.distances);
+                reserved_estimate = true;
+            }
+            step3_timer.end_before_d2h(stream);
+            sink.receive(edge_count, d_out_source.data(), d_out_target.data(), nullptr,
+                         options.vectors ? d_out_vectors.data() : nullptr,
+                         options.distances ? d_out_distances.data() : nullptr, storage, stream);
+            step3_timer.commit(sink.diagnostics().gpu_search_ns, edge_count == 0);
+            first += n;
+        }
+        return true;
+    }
+
+    // =========================================================================
+    // PERIODIC: Pre-prune active images on host (with 6-bit face req_mask)
+    // =========================================================================
+    std::vector<GpuImage> active_images;
+    std::vector<GpuImage> halo_images;
+    {
+        std::array<long double, 3> box_lo{};
+        std::array<long double, 3> box_hi{};
+        std::array<double, 3> d_box_lo{};
+        std::array<double, 3> d_box_hi{};
+        for (int c = 0; c < 3; ++c) {
+            box_lo[c] = (Interval(src_min[c]) - Interval(options.cutoff)).lo;
+            box_hi[c] = (Interval(src_max[c]) + Interval(options.cutoff)).hi;
+            if (!std::isfinite(box_lo[c]) || !std::isfinite(box_hi[c]) ||
+                std::abs(box_lo[c]) > kSafeLimit || std::abs(box_hi[c]) > kSafeLimit) {
+                return false;
+            }
+            const auto lo_d = static_cast<double>(box_lo[c]);
+            const auto hi_d = static_cast<double>(box_hi[c]);
+            d_box_lo[c] = lo_d - (0x1p-48 * std::abs(lo_d) + 0x1p-900);
+            d_box_hi[c] = hi_d + (0x1p-48 * std::abs(hi_d) + 0x1p-900);
+        }
+        active_images.push_back(GpuImage{{0, 0, 0}, 1, 0U, {}, {}, {}, {}});
+        const auto widen_lo = [](double a, double b) {
+            const double diff = a - b;
+            return diff - (0x1p-48 * (std::abs(a) + std::abs(b)) + 0x1p-900);
+        };
+        const auto widen_hi = [](double a, double b) {
+            const double diff = a - b;
+            return diff + (0x1p-48 * (std::abs(a) + std::abs(b)) + 0x1p-900);
+        };
+        for (int64_t x = lower[0]; x <= upper[0]; ++x) {
+            for (int64_t y = lower[1]; y <= upper[1]; ++y) {
+                for (int64_t z = lower[2]; z <= upper[2]; ++z) {
+                    if (x == 0 && y == 0 && z == 0) {
+                        continue;
+                    }
+                    if (std::abs(x) >= 0x1p29 || std::abs(y) >= 0x1p29 || std::abs(z) >= 0x1p29) {
                         return false;
                     }
-                    const Interval img_range =
-                        fast_add_interval(Interval(src_min[c], src_max[c]), shift_pos[c]);
-                    if (detail::finite(img_range) &&
-                        (img_range.hi < box_lo[c] || img_range.lo > box_hi[c])) {
-                        possible = false;
-                        break;
+                    const int64_t img[3] = {x, y, z};
+                    uint32_t req_mask = 0;
+                    for (int a = 0; a < 3; ++a) {
+                        if (active[a]) {
+                            if (img[a] > 0) {
+                                req_mask |= (1U << (2 * a));
+                            } else if (img[a] < 0) {
+                                req_mask |= (1U << (2 * a + 1));
+                            }
+                        }
                     }
-                    const auto lo_d = static_cast<double>(shift_pos[c].lo);
-                    const auto hi_d = static_cast<double>(shift_pos[c].hi);
-                    const double sh_lo = lo_d - (0x1p-50 * std::abs(lo_d) + 0x1p-950);
-                    const double sh_hi = hi_d + (0x1p-50 * std::abs(hi_d) + 0x1p-950);
-                    gi.sh_mid[c] = 0.5 * (sh_lo + sh_hi);
-                    gi.sh_err[c] =
-                        0.5 * (sh_hi - sh_lo) + 0x1p-48 * std::abs(gi.sh_mid[c]) + 0x1p-950;
-                    gi.cut_lo[c] = widen_lo(d_box_lo[c], sh_hi);
-                    gi.cut_hi[c] = widen_hi(d_box_hi[c], sh_lo);
-                }
-                if (possible) {
-                    active_images.push_back(gi);
+                    std::array<Interval, 3> shift_pos{};
+                    for (int c = 0; c < 3; ++c) {
+                        for (int a = 0; a < 3; ++a) {
+                            if (active[a] && img[a] != 0) {
+                                shift_pos[c] =
+                                    shift_pos[c] + Interval(static_cast<long double>(img[a])) *
+                                                       Interval(cell[3 * a + c]);
+                            }
+                        }
+                    }
+                    bool possible = true;
+                    GpuImage gi{
+                        {static_cast<int32_t>(x), static_cast<int32_t>(y), static_cast<int32_t>(z)},
+                        0,
+                        req_mask,
+                        {},
+                        {},
+                        {},
+                        {}};
+                    for (int c = 0; c < 3; ++c) {
+                        if (!detail::finite(shift_pos[c]) ||
+                            std::abs(shift_pos[c].lo) > kSafeLimit ||
+                            std::abs(shift_pos[c].hi) > kSafeLimit) {
+                            return false;
+                        }
+                        const Interval img_range =
+                            fast_add_interval(Interval(src_min[c], src_max[c]), shift_pos[c]);
+                        if (detail::finite(img_range) &&
+                            (img_range.hi < box_lo[c] || img_range.lo > box_hi[c])) {
+                            possible = false;
+                            break;
+                        }
+                        const auto lo_d = static_cast<double>(shift_pos[c].lo);
+                        const auto hi_d = static_cast<double>(shift_pos[c].hi);
+                        const double sh_lo = lo_d - (0x1p-50 * std::abs(lo_d) + 0x1p-950);
+                        const double sh_hi = hi_d + (0x1p-50 * std::abs(hi_d) + 0x1p-950);
+                        const double sh_mid = 0.5 * (sh_lo + sh_hi);
+                        const float sh_mid_f = static_cast<float>(sh_mid);
+                        const double sh_err = 0.5 * (sh_hi - sh_lo) +
+                                              std::abs(sh_mid - static_cast<double>(sh_mid_f)) +
+                                              0x1p-48 * std::abs(sh_mid) + 0x1p-950;
+                        if (!std::isfinite(sh_mid_f) || !std::isfinite(sh_err)) {
+                            return false;
+                        }
+                        gi.sh_mid_f[c] = sh_mid_f;
+                        gi.sh_err_f[c] = std::nextafter(static_cast<float>(sh_err),
+                                                        std::numeric_limits<float>::infinity());
+                        const double clo = widen_lo(d_box_lo[c], sh_hi);
+                        const double chi = widen_hi(d_box_hi[c], sh_lo);
+                        gi.cut_lo_f[c] = std::nextafter(static_cast<float>(clo),
+                                                        -std::numeric_limits<float>::infinity());
+                        gi.cut_hi_f[c] = std::nextafter(static_cast<float>(chi),
+                                                        std::numeric_limits<float>::infinity());
+                    }
+                    if (possible) {
+                        active_images.push_back(gi);
+                        halo_images.push_back(gi);
+                    }
                 }
             }
         }
-    }
-    if (active_images.size() > 4096U) {
-        return false;
+        if (active_images.size() > 4096U) {
+            return false;
+        }
     }
 
-    const bool multi_image = active_images.size() > 1U;
-    int64_t node_count = static_cast<int64_t>(count);
-    DeviceBuffer<GpuImage> d_images(storage, multi_image ? active_images.size() : 0);
-    DeviceBuffer<int64_t> d_halo_offsets(storage, multi_image ? count + 1 : 0);
-    if (multi_image) {
-        DeviceBuffer<int64_t> d_halo_counts(storage, count + 1);
+    const size_t boundary_count = static_cast<size_t>(std::max(0, wrap_summary.boundary_count));
+    const bool use_split_core_halo = split_ok && boundary_count <= count / 2U;
+
+    // =========================================================================
+    // FAST PATH 2: SPLIT CORE-HALO PERIODIC
+    // =========================================================================
+    if (use_split_core_halo) {
+        DeviceBuffer<int32_t> d_core_start(storage, total_cells + 1);
+        DeviceBuffer<SortedFmid> d_core_fmid(storage, count);
+        DeviceBuffer<int32_t> d_boundary_atoms(storage, boundary_count);
+        DeviceBuffer<int32_t> d_halo_start(
+            storage, boundary_count > 0 && !halo_images.empty() ? total_cells + 1 : 0);
+        DeviceBuffer<SortedFmid> d_halo_fmid(storage, 0);
+        DeviceBuffer<SortedPubImg> d_halo_pub_img(storage, 0);
+
+        int64_t halo_node_count = 0;
+        CountSummary halo_csum{double_to_ordered(0.0), double_to_ordered(0.0), 0};
+        {
+            DeviceBuffer<int32_t> d_cell_counts(storage, total_cells + 1);
+            DeviceBuffer<int32_t> d_cell_cursor(storage, total_cells + 1);
+            DeviceBuffer<int32_t> d_bcursor(storage, boundary_count > 0 ? 1 : 0);
+
+            check(cudaMemsetAsync(d_cell_counts.data(), 0, (total_cells + 1) * sizeof(int32_t),
+                                  stream),
+                  "clear CUDA core cell counts");
+            if (boundary_count > 0) {
+                check(cudaMemsetAsync(d_bcursor.data(), 0, sizeof(int32_t), stream),
+                      "clear CUDA boundary cursor");
+            }
+            count_core_and_boundary_kernel<<<atom_blocks, kBlock, 0, stream>>>(
+                d_w_f4.data(), d_wraps4.data(), static_cast<int64_t>(count), g,
+                d_cell_counts.data(), boundary_count > 0 ? d_boundary_atoms.data() : nullptr,
+                boundary_count > 0 ? d_bcursor.data() : nullptr);
+            check(cudaGetLastError(), "launch CUDA core count and boundary collect");
+
+            size_t scan_bytes = 0;
+            check(cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_cell_counts.data(),
+                                                d_core_start.data(),
+                                                static_cast<int64_t>(total_cells + 1), stream),
+                  "size CUDA core scan workspace");
+            DeviceBuffer<std::byte> scan_ws(storage, scan_bytes);
+            check(cub::DeviceScan::ExclusiveSum(scan_ws.data(), scan_bytes, d_cell_counts.data(),
+                                                d_core_start.data(),
+                                                static_cast<int64_t>(total_cells + 1), stream),
+                  "scan CUDA core cell offsets");
+            check(cudaMemcpyAsync(d_cell_cursor.data(), d_core_start.data(),
+                                  (total_cells + 1) * sizeof(int32_t), cudaMemcpyDeviceToDevice,
+                                  stream),
+                  "copy CUDA core scatter cursors");
+            scatter_core_kernel<<<atom_blocks, kBlock, 0, stream>>>(
+                d_w_f4.data(), static_cast<int64_t>(count), g, d_cell_cursor.data(),
+                d_core_fmid.data());
+            check(cudaGetLastError(), "launch CUDA core scatter");
+
+            if (boundary_count > 0 && !halo_images.empty()) {
+                DeviceBuffer<GpuImage> d_halo_images(storage, halo_images.size());
+                DeviceBuffer<CountSummary> d_csum(storage, 1);
+                upload(d_halo_images.data(), std::span<const GpuImage>(halo_images), stream);
+                upload(d_csum.data(), std::span<const CountSummary>(&halo_csum, 1), stream);
+                check(cudaMemsetAsync(d_cell_counts.data(), 0, (total_cells + 1) * sizeof(int32_t),
+                                      stream),
+                      "clear CUDA halo cell counts");
+                const unsigned bblocks =
+                    static_cast<unsigned>((boundary_count + kBlock - 1) / kBlock);
+                count_halo_only_kernel<<<bblocks, kBlock, 0, stream>>>(
+                    d_w_f4.data(), d_wraps4.data(), d_boundary_atoms.data(),
+                    static_cast<int64_t>(boundary_count), d_halo_images.data(),
+                    static_cast<int>(halo_images.size()), g, d_cell_counts.data(), d_csum.data());
+                check(cudaGetLastError(), "launch CUDA boundary halo count");
+                check(cub::DeviceScan::ExclusiveSum(scan_ws.data(), scan_bytes,
+                                                    d_cell_counts.data(), d_halo_start.data(),
+                                                    static_cast<int64_t>(total_cells + 1), stream),
+                      "scan CUDA halo cell offsets");
+                int32_t halo_n32 = 0;
+                download(std::span<CountSummary>(&halo_csum, 1), d_csum.data(), stream);
+                download(std::span<int32_t>(&halo_n32, 1), d_halo_start.data() + total_cells,
+                         stream);
+                finish(stream);
+                if (halo_csum.fallback != 0 || halo_n32 < 0) {
+                    return false;
+                }
+                halo_node_count = static_cast<int64_t>(halo_n32);
+                const int64_t total_nodes = static_cast<int64_t>(count) + halo_node_count;
+                require_search(total_nodes <= options.budget.nodes,
+                               "resource limit exceeded: target-image nodes");
+                if (!choose_cells(options, count, static_cast<size_t>(total_nodes))) {
+                    return false;
+                }
+                if (halo_node_count > 0) {
+                    DeviceBuffer<SortedFmid> built_hf(storage,
+                                                      static_cast<size_t>(halo_node_count));
+                    DeviceBuffer<SortedPubImg> built_hp(storage,
+                                                        static_cast<size_t>(halo_node_count));
+                    check(cudaMemcpyAsync(d_cell_cursor.data(), d_halo_start.data(),
+                                          (total_cells + 1) * sizeof(int32_t),
+                                          cudaMemcpyDeviceToDevice, stream),
+                          "copy CUDA halo scatter cursors");
+                    scatter_halo_only_kernel<<<bblocks, kBlock, 0, stream>>>(
+                        d_w_f4.data(), d_wraps4.data(), d_boundary_atoms.data(),
+                        static_cast<int64_t>(boundary_count), d_halo_images.data(),
+                        static_cast<int>(halo_images.size()), g, d_cell_cursor.data(),
+                        built_hf.data(), built_hp.data());
+                    check(cudaGetLastError(), "launch CUDA boundary halo scatter");
+                    d_halo_fmid.swap(built_hf);
+                    d_halo_pub_img.swap(built_hp);
+                }
+            } else {
+                require_search(static_cast<int64_t>(count) <= options.budget.nodes,
+                               "resource limit exceeded: target-image nodes");
+                if (!choose_cells(options, count, count)) {
+                    return false;
+                }
+            }
+        }
+
+        const double max_err = std::max(ordered_to_double(wrap_summary.max_err_ord),
+                                        ordered_to_double(halo_csum.max_err_ord));
+        const double max_mag =
+            std::max({options.cutoff, ordered_to_double(wrap_summary.max_mag_ord),
+                      ordered_to_double(halo_csum.max_mag_ord)});
+        float r_pad_f = 0.0f;
+        bool fast_fp32 = false;
+        float fast_reject_r2 = 0.0f;
+        float fast_accept_r2 = -1.0f;
+        if (!build_fp32_screen_params(max_err, max_mag, options.cutoff, r_pad_f, fast_fp32,
+                                      fast_reject_r2, fast_accept_r2)) {
+            return false;
+        }
+
+        const int64_t total_nodes = static_cast<int64_t>(count) + halo_node_count;
+        sink.diagnostics().images += static_cast<uint64_t>(image_count);
+        sink.diagnostics().target_nodes =
+            std::max<uint64_t>(sink.diagnostics().target_nodes, static_cast<uint64_t>(total_nodes));
+        sink.diagnostics().cell_list_sources += count;
+
+        DenseSearchParams sp{};
+        std::copy(cell.begin(), cell.end(), sp.cell);
+        for (int i = 0; i < 9; ++i) {
+            sp.cell_f[i] = static_cast<float>(cell[i]);
+        }
+        sp.cutoff = options.cutoff;
+        sp.inv_bin_f = g.inv_bin_f;
+        sp.r_pad_f = r_pad_f;
+        for (int c = 0; c < 3; ++c) {
+            sp.grid_lo[c] = g.grid_lo[c];
+            sp.grid_dim[c] = g.grid_dim[c];
+        }
+        sp.structure_offset = offset;
+        sp.fast_reject_r2 = fast_reject_r2;
+        sp.fast_accept_r2 = fast_accept_r2;
+        sp.fast_fp32 = fast_fp32;
+        sp.periodic = true;
+        sp.half_list = options.half_list;
+        sp.include_self = options.include_self;
+        sp.need_vectors = options.vectors;
+        sp.need_distances = options.distances;
+
+        const bool has_nonzero_wraps = wrap_summary.max_abs_wrap > 0;
+        const bool skip_core_shifts =
+            !has_nonzero_wraps && options.ordering == Ordering::unspecified;
+
+        const uint64_t init_budget =
+            static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
+        constexpr uint64_t kMaxBatchEdges = 1ULL << 24;
+        const uint64_t desired_cap =
+            std::max<uint64_t>(uint64_t{1} << 19, std::min<uint64_t>(count * 6ULL, kMaxBatchEdges));
+        const int64_t out_cap = static_cast<int64_t>(std::min<uint64_t>(
+            std::max<uint64_t>(init_budget, 1ULL), std::min(desired_cap, kMaxBatchEdges)));
+        const int64_t ambig_cap = std::min<int64_t>(out_cap, 1 << 18);
+
+        DeviceBuffer<int64_t> d_out_source(storage, static_cast<size_t>(out_cap));
+        DeviceBuffer<int64_t> d_out_target(storage, static_cast<size_t>(out_cap));
+        DeviceBuffer<int32_t> d_out_shifts(
+            storage,
+            skip_core_shifts
+                ? (halo_node_count > 0
+                       ? 3 * static_cast<size_t>(std::min<int64_t>(
+                                 out_cap, std::max<int64_t>(
+                                              1 << 20, static_cast<int64_t>(boundary_count) * 12)))
+                       : 0U)
+                : 3 * static_cast<size_t>(out_cap));
+        const int64_t halo_out_cap =
+            skip_core_shifts
+                ? static_cast<int64_t>(d_out_shifts.size_bytes() / (3 * sizeof(int32_t)))
+                : out_cap;
+        DeviceBuffer<T> d_out_vectors(storage,
+                                      options.vectors ? 3 * static_cast<size_t>(out_cap) : 0);
+        DeviceBuffer<T> d_out_distances(storage,
+                                        options.distances ? static_cast<size_t>(out_cap) : 0);
+        DeviceBuffer<AmbiguousPair> d_ambig(storage, static_cast<size_t>(ambig_cap));
+        DeviceBuffer<unsigned long long> d_status(storage, 4);
+        DeviceBuffer<int> d_bad_shift(storage, 1);
+
+        const int64_t max_shift_est = std::max({upper[0], upper[1], upper[2]}) +
+                                      2LL * static_cast<int64_t>(wrap_summary.max_abs_wrap);
+
+        auto launch_core = [&](size_t first, size_t n, int32_t* shifts_ptr) {
+            const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
+            if (has_nonzero_wraps) {
+                if (options.half_list) {
+                    search_core_halfshell_kernel<T, true, true><<<blocks, kBlock, 0, stream>>>(
+                        d_pos_ptr, d_wraps4.data(), d_core_fmid.data(), d_core_start.data(),
+                        static_cast<int64_t>(first), static_cast<int64_t>(n), sp,
+                        d_out_source.data(), d_out_target.data(), shifts_ptr, d_out_vectors.data(),
+                        d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
+                        d_bad_shift.data());
+                } else {
+                    search_core_halfshell_kernel<T, true, false><<<blocks, kBlock, 0, stream>>>(
+                        d_pos_ptr, d_wraps4.data(), d_core_fmid.data(), d_core_start.data(),
+                        static_cast<int64_t>(first), static_cast<int64_t>(n), sp,
+                        d_out_source.data(), d_out_target.data(), shifts_ptr, d_out_vectors.data(),
+                        d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
+                        d_bad_shift.data());
+                }
+            } else {
+                if (options.half_list) {
+                    search_core_halfshell_kernel<T, false, true><<<blocks, kBlock, 0, stream>>>(
+                        d_pos_ptr, nullptr, d_core_fmid.data(), d_core_start.data(),
+                        static_cast<int64_t>(first), static_cast<int64_t>(n), sp,
+                        d_out_source.data(), d_out_target.data(), shifts_ptr, d_out_vectors.data(),
+                        d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
+                        d_bad_shift.data());
+                } else {
+                    search_core_halfshell_kernel<T, false, false><<<blocks, kBlock, 0, stream>>>(
+                        d_pos_ptr, nullptr, d_core_fmid.data(), d_core_start.data(),
+                        static_cast<int64_t>(first), static_cast<int64_t>(n), sp,
+                        d_out_source.data(), d_out_target.data(), shifts_ptr, d_out_vectors.data(),
+                        d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
+                        d_bad_shift.data());
+                }
+            }
+            check(cudaGetLastError(), "launch CUDA split core half-shell search");
+        };
+
+        auto launch_halo = [&](size_t first, size_t n, int64_t cap) {
+            if (n == 0 || halo_node_count == 0) {
+                return;
+            }
+            const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
+            if (options.half_list) {
+                search_halo_only_kernel<T, true><<<blocks, kBlock, 0, stream>>>(
+                    d_pos_ptr, d_w_f4.data(), d_wraps4.data(), d_boundary_atoms.data(),
+                    d_halo_fmid.data(), d_halo_pub_img.data(), d_halo_start.data(),
+                    static_cast<int64_t>(first), static_cast<int64_t>(n), sp, d_out_source.data(),
+                    d_out_target.data(), d_out_shifts.data(), d_out_vectors.data(),
+                    d_out_distances.data(), cap, d_ambig.data(), ambig_cap, d_status.data(),
+                    d_bad_shift.data());
+            } else {
+                search_halo_only_kernel<T, false><<<blocks, kBlock, 0, stream>>>(
+                    d_pos_ptr, d_w_f4.data(), d_wraps4.data(), d_boundary_atoms.data(),
+                    d_halo_fmid.data(), d_halo_pub_img.data(), d_halo_start.data(),
+                    static_cast<int64_t>(first), static_cast<int64_t>(n), sp, d_out_source.data(),
+                    d_out_target.data(), d_out_shifts.data(), d_out_vectors.data(),
+                    d_out_distances.data(), cap, d_ambig.data(), ambig_cap, d_status.data(),
+                    d_bad_shift.data());
+            }
+            check(cudaGetLastError(), "launch CUDA split boundary halo search");
+        };
+
+        auto finish_search_batch = [&](int32_t* shifts_ptr, int64_t cap, bool is_whole_single_batch,
+                                       bool allow_reserve_hint, size_t done_fraction_num,
+                                       size_t done_fraction_den, double extra_halo_factor,
+                                       bool& reserved_est, bool& overflowed) {
+            overflowed = false;
+            const uint64_t remaining_budget =
+                static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
+            unsigned long long status_host[4]{};
+            int shift_err = 0;
+            download(std::span<unsigned long long>(status_host, 4), d_status.data(), stream);
+            download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
+            finish(stream);
+            if (status_host[3] != 0ULL) {
+                if (status_host[2] > remaining_budget) {
+                    throw SearchError("resource limit exceeded: output edges");
+                }
+                overflowed = true;
+                return;
+            }
+            if (status_host[1] > 0ULL) {
+                const int64_t ambig_n = static_cast<int64_t>(status_host[1]);
+                const unsigned rblocks = static_cast<unsigned>((ambig_n + kBlock - 1) / kBlock);
+                refine_dense_kernel<T><<<rblocks, kBlock, 0, stream>>>(
+                    d_pos_ptr, d_ambig.data(), ambig_n, sp, d_out_source.data(),
+                    d_out_target.data(), shifts_ptr, d_out_vectors.data(), d_out_distances.data(),
+                    cap, d_status.data(), d_bad_shift.data());
+                check(cudaGetLastError(), "launch CUDA exact refinement");
+                download(std::span<unsigned long long>(status_host, 4), d_status.data(), stream);
+                download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
+                finish(stream);
+                if (status_host[3] != 0ULL) {
+                    if (status_host[2] > remaining_budget) {
+                        throw SearchError("resource limit exceeded: output edges");
+                    }
+                    overflowed = true;
+                    return;
+                }
+            }
+            require_search(shift_err == 0,
+                           "a cell shift required by the neighbor list exceeds the int32 output "
+                           "range");
+            require_search(status_host[2] <= remaining_budget,
+                           "resource limit exceeded: output edges");
+            sink.diagnostics().candidates += status_host[0];
+            sink.diagnostics().exact_resolutions += status_host[1];
+            const int64_t edge_count = static_cast<int64_t>(status_host[2]);
+            if (is_whole_single_batch && options.ordering != Ordering::unspecified) {
+                gpu_sorted = sort_soa_on_device<T>(
+                    edge_count, options.ordering, offset + static_cast<int64_t>(count),
+                    max_shift_est <= 127LL, d_out_source, d_out_target, d_out_shifts, d_out_vectors,
+                    d_out_distances, options.vectors, options.distances, storage, stream);
+            }
+            if (allow_reserve_hint && !reserved_est && edge_count > 0 &&
+                (done_fraction_num < done_fraction_den || extra_halo_factor > 1.0)) {
+                const uint64_t projected =
+                    sink.current_edges() +
+                    std::min<uint64_t>(
+                        remaining_budget,
+                        static_cast<uint64_t>(static_cast<double>(edge_count) *
+                                              (static_cast<double>(done_fraction_den) /
+                                               static_cast<double>(done_fraction_num)) *
+                                              extra_halo_factor));
+                sink.reserve_hint(projected, options.vectors, options.distances);
+                reserved_est = true;
+            }
+            step3_timer.end_before_d2h(stream);
+            sink.receive(edge_count, d_out_source.data(), d_out_target.data(),
+                         shifts_ptr != nullptr ? d_out_shifts.data() : nullptr,
+                         options.vectors ? d_out_vectors.data() : nullptr,
+                         options.distances ? d_out_distances.data() : nullptr, storage, stream);
+            step3_timer.commit(sink.diagnostics().gpu_search_ns, edge_count == 0);
+        };
+
+        bool done_combined = false;
+        bool reserved_estimate = false;
+        // When ordering is requested or wraps are non-zero, combine Core + Halo in
+        // one GPU pass (so sort_soa_on_device sorts the full edge list in one shot).
+        if (!skip_core_shifts && count <= 4'194'304U) {
+            step3_timer.begin(stream);
+            check(cudaMemsetAsync(d_status.data(), 0, 4 * sizeof(unsigned long long), stream),
+                  "clear CUDA combined search status");
+            check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
+                  "clear CUDA shift status");
+            launch_core(0, count, d_out_shifts.data());
+            launch_halo(0, boundary_count, out_cap);
+            bool overflowed = false;
+            finish_search_batch(d_out_shifts.data(), out_cap, single_batch, false, count, count,
+                                1.0, reserved_estimate, overflowed);
+            if (!overflowed) {
+                done_combined = true;
+            }
+        }
+
+        if (!done_combined) {
+            int32_t* core_shifts_ptr = skip_core_shifts ? nullptr : d_out_shifts.data();
+            size_t batch_size = std::min<size_t>(count, 4'194'304U);
+            if (!skip_core_shifts && count <= 4'194'304U) {
+                batch_size = std::max<size_t>(1, count / 2U);
+            }
+            const double halo_headroom = halo_node_count > 0 ? 1.15 : 1.0;
+            for (size_t first = 0; first < count;) {
+                step3_timer.begin(stream);
+                const size_t n = std::min(batch_size, count - first);
+                check(cudaMemsetAsync(d_status.data(), 0, 4 * sizeof(unsigned long long), stream),
+                      "clear CUDA core search status");
+                check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
+                      "clear CUDA shift status");
+                launch_core(first, n, core_shifts_ptr);
+                bool overflowed = false;
+                finish_search_batch(core_shifts_ptr, out_cap, false, true, n, count, halo_headroom,
+                                    reserved_estimate, overflowed);
+                if (overflowed) {
+                    if (n > 1) {
+                        batch_size = std::max<size_t>(1, n / 2U);
+                        continue;
+                    }
+                    throw SearchError("resource limit exceeded: output edges");
+                }
+                first += n;
+            }
+            if (halo_node_count > 0 && boundary_count > 0) {
+                size_t hbatch = std::min<size_t>(boundary_count, 4'194'304U);
+                for (size_t first = 0; first < boundary_count;) {
+                    step3_timer.begin(stream);
+                    const size_t n = std::min(hbatch, boundary_count - first);
+                    check(
+                        cudaMemsetAsync(d_status.data(), 0, 4 * sizeof(unsigned long long), stream),
+                        "clear CUDA halo search status");
+                    check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
+                          "clear CUDA shift status");
+                    launch_halo(first, n, halo_out_cap);
+                    bool overflowed = false;
+                    finish_search_batch(d_out_shifts.data(), halo_out_cap, false, false, n,
+                                        boundary_count, 1.0, reserved_estimate, overflowed);
+                    if (overflowed) {
+                        if (n > 1) {
+                            hbatch = std::max<size_t>(1, n / 2U);
+                            continue;
+                        }
+                        throw SearchError("resource limit exceeded: output edges");
+                    }
+                    first += n;
+                }
+            }
+        }
+        return true;
+    }
+
+    // =========================================================================
+    // FAST PATH 3: UNIFIED PERIODIC (multi-image r_c > L, dense boundary, etc.)
+    // =========================================================================
+    DeviceBuffer<int32_t> d_cell_start(storage, total_cells + 1);
+    DeviceBuffer<SortedFmid> d_sorted_fmid(storage, 0);
+    DeviceBuffer<SortedPubImg> d_sorted_pub_img(storage, 0);
+    DeviceBuffer<int32_t> d_zero_ords(storage, count);
+    int64_t node_count = 0;
+    CountSummary count_summary{double_to_ordered(0.0), double_to_ordered(0.0), 0};
+    {
+        DeviceBuffer<int32_t> d_cell_counts(storage, total_cells + 1);
+        DeviceBuffer<int32_t> d_cell_cursor(storage, total_cells + 1);
+        DeviceBuffer<int32_t> d_zero_cursor(storage, 1);
+        DeviceBuffer<GpuImage> d_images(storage, active_images.size());
+        DeviceBuffer<CountSummary> d_csum(storage, 1);
+
+        upload(d_csum.data(), std::span<const CountSummary>(&count_summary, 1), stream);
         upload(d_images.data(), std::span<const GpuImage>(active_images), stream);
-        check(cudaMemsetAsync(d_halo_counts.data() + count, 0, sizeof(int64_t), stream),
-              "zero CUDA halo count sentinel");
-        count_halo_kernel<<<atom_blocks, kBlock, 0, stream>>>(
-            d_w_val.data(), d_w_err.data(), static_cast<int64_t>(count), d_images.data(),
-            static_cast<int>(active_images.size()), d_halo_counts.data());
-        check(cudaGetLastError(), "launch CUDA GPU halo count");
+        check(cudaMemsetAsync(d_cell_counts.data(), 0, (total_cells + 1) * sizeof(int32_t), stream),
+              "clear CUDA unified cell counts");
+        check(cudaMemsetAsync(d_zero_cursor.data(), 0, sizeof(int32_t), stream),
+              "clear CUDA zero-ord cursor");
+        count_unified_halo_kernel<<<atom_blocks, kBlock, 0, stream>>>(
+            d_w_f4.data(), static_cast<int64_t>(count), d_images.data(),
+            static_cast<int>(active_images.size()), g, d_cell_counts.data(), d_csum.data());
+        check(cudaGetLastError(), "launch CUDA unified halo count");
+
         size_t scan_bytes = 0;
-        check(cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_halo_counts.data(),
-                                            d_halo_offsets.data(), static_cast<int64_t>(count + 1),
-                                            stream),
-              "size CUDA halo scan workspace");
+        check(cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_cell_counts.data(),
+                                            d_cell_start.data(),
+                                            static_cast<int64_t>(total_cells + 1), stream),
+              "size CUDA unified scan workspace");
         DeviceBuffer<std::byte> scan_ws(storage, scan_bytes);
-        check(cub::DeviceScan::ExclusiveSum(scan_ws.data(), scan_bytes, d_halo_counts.data(),
-                                            d_halo_offsets.data(), static_cast<int64_t>(count + 1),
-                                            stream),
-              "scan CUDA halo offsets");
-        download(std::span<int64_t>(&node_count, 1), d_halo_offsets.data() + count, stream);
+        check(cub::DeviceScan::ExclusiveSum(scan_ws.data(), scan_bytes, d_cell_counts.data(),
+                                            d_cell_start.data(),
+                                            static_cast<int64_t>(total_cells + 1), stream),
+              "scan CUDA unified cell offsets");
+
+        int32_t node_count_32 = 0;
+        download(std::span<CountSummary>(&count_summary, 1), d_csum.data(), stream);
+        download(std::span<int32_t>(&node_count_32, 1), d_cell_start.data() + total_cells, stream);
         finish(stream);
+
+        if (count_summary.fallback != 0 || node_count_32 < 0) {
+            return false;
+        }
+        node_count = static_cast<int64_t>(node_count_32);
+        require_search(node_count <= options.budget.nodes,
+                       "resource limit exceeded: target-image nodes");
+        if (!choose_cells(options, count, static_cast<size_t>(node_count))) {
+            return false;
+        }
+
+        DeviceBuffer<SortedFmid> built_fmid(storage, static_cast<size_t>(node_count));
+        DeviceBuffer<SortedPubImg> built_pub(storage, static_cast<size_t>(node_count));
+        check(cudaMemcpyAsync(d_cell_cursor.data(), d_cell_start.data(),
+                              (total_cells + 1) * sizeof(int32_t), cudaMemcpyDeviceToDevice,
+                              stream),
+              "copy CUDA unified scatter cursors");
+        scatter_unified_halo_kernel<<<atom_blocks, kBlock, 0, stream>>>(
+            d_w_f4.data(), d_wraps4.data(), static_cast<int64_t>(count), d_images.data(),
+            static_cast<int>(active_images.size()), g, d_cell_cursor.data(), built_fmid.data(),
+            built_pub.data(), d_zero_ords.data(), d_zero_cursor.data());
+        check(cudaGetLastError(), "launch CUDA unified halo scatter");
+        d_sorted_fmid.swap(built_fmid);
+        d_sorted_pub_img.swap(built_pub);
     }
 
-    require_search(node_count <= options.budget.nodes,
-                   "resource limit exceeded: target-image nodes");
-    if (!choose_cells(options, count, static_cast<size_t>(node_count))) {
-        return false;
+    {
+        DeviceBuffer<float4> empty_wf(storage, 0);
+        DeviceBuffer<int4> empty_wr(storage, 0);
+        d_w_f4.swap(empty_wf);
+        d_wraps4.swap(empty_wr);
     }
 
-    const double origin[3] = {0.5 * (src_min[0] + src_max[0]), 0.5 * (src_min[1] + src_max[1]),
-                              0.5 * (src_min[2] + src_max[2])};
-
-    // Outputs of the build phase that stay alive for the search phase.
-    DeviceBuffer<Float3> d_source_fmid(storage, periodic ? count : 0);
-    DeviceBuffer<SortedFmid> d_sorted_fmid(storage, static_cast<size_t>(node_count));
-    DeviceBuffer<SortedPubImg> d_sorted_pub_img(storage,
-                                                periodic ? static_cast<size_t>(node_count) : 0);
-    DeviceBuffer<int32_t> d_sorted_sources(storage, periodic ? count : 0);
-    DeviceBuffer<int32_t> d_cell_start(storage, 0);
-
-    BinSummary bin_summary{};
-    int64_t grid_lo[3]{};
-    int32_t grid_dim[3]{};
+    const double max_err = ordered_to_double(count_summary.max_err_ord);
+    const double max_mag = std::max(options.cutoff, ordered_to_double(count_summary.max_mag_ord));
+    float r_pad_f = 0.0f;
     bool fast_fp32 = false;
     float fast_reject_r2 = 0.0f;
     float fast_accept_r2 = -1.0f;
-
-    {
-        // Emit halo nodes, origin-centered FP32 coords, and exact monotonic bin coords.
-        DeviceBuffer<SortedFmid> d_node_fmid(storage, static_cast<size_t>(node_count));
-        DeviceBuffer<SortedPubImg> d_node_pub_img(storage,
-                                                  periodic ? static_cast<size_t>(node_count) : 0);
-        DeviceBuffer<int64_t> d_src_bx(storage, multi_image ? count : 0);
-        DeviceBuffer<int64_t> d_src_by(storage, multi_image ? count : 0);
-        DeviceBuffer<int64_t> d_src_bz(storage, multi_image ? count : 0);
-        DeviceBuffer<int64_t> d_node_bx(storage, static_cast<size_t>(node_count));
-        DeviceBuffer<int64_t> d_node_by(storage, static_cast<size_t>(node_count));
-        DeviceBuffer<int64_t> d_node_bz(storage, static_cast<size_t>(node_count));
-        DeviceBuffer<BinSummary> d_bin_summary(storage, 1);
-
-        BinSummary init_bin{};
-        const uint64_t zero_ord = double_to_ordered(0.0);
-        for (int c = 0; c < 3; ++c) {
-            init_bin.min_bin[c] = LLONG_MAX;
-            init_bin.max_bin[c] = LLONG_MIN;
-            init_bin.max_unc_ord[c] = zero_ord;
-        }
-        init_bin.max_err_ord = zero_ord;
-        init_bin.max_mag_ord = zero_ord;
-        upload(d_bin_summary.data(), std::span<const BinSummary>(&init_bin, 1), stream);
-
-        if (multi_image) {
-            emit_halo_and_bin_kernel<<<atom_blocks, kBlock, 0, stream>>>(
-                d_w_val.data(), d_w_err.data(), d_wraps.data(), d_halo_offsets.data(),
-                static_cast<int64_t>(count), d_images.data(),
-                static_cast<int>(active_images.size()), origin[0], origin[1], origin[2],
-                options.cutoff, d_source_fmid.data(), d_node_fmid.data(), d_node_pub_img.data(),
-                d_src_bx.data(), d_src_by.data(), d_src_bz.data(), d_node_bx.data(),
-                d_node_by.data(), d_node_bz.data(), d_bin_summary.data());
-            check(cudaGetLastError(), "launch CUDA GPU halo emit and bin");
-        } else {
-            bin_single_image_kernel<T><<<atom_blocks, kBlock, 0, stream>>>(
-                d_pos_ptr, periodic ? d_w_val.data() : nullptr, periodic ? d_w_err.data() : nullptr,
-                periodic ? d_wraps.data() : nullptr, static_cast<int64_t>(count), origin[0],
-                origin[1], origin[2], options.cutoff, periodic ? d_source_fmid.data() : nullptr,
-                d_node_fmid.data(), periodic ? d_node_pub_img.data() : nullptr, d_node_bx.data(),
-                d_node_by.data(), d_node_bz.data(), d_bin_summary.data());
-            check(cudaGetLastError(), "launch CUDA GPU single-image bin");
-        }
-        download(std::span<BinSummary>(&bin_summary, 1), d_bin_summary.data(), stream);
-        finish(stream);
-
-        if (bin_summary.fallback != 0) {
-            return false;
-        }
-
-        uint64_t total_cells = 1;
-        const uint64_t cell_limit = std::min<uint64_t>(
-            kMaxDenseGridCells,
-            std::max<uint64_t>(4ULL * static_cast<uint64_t>(node_count), 4'194'304ULL));
-        for (int c = 0; c < 3; ++c) {
-            if (bin_summary.min_bin[c] > bin_summary.max_bin[c]) {
-                return false;
-            }
-            const int64_t span = bin_summary.max_bin[c] - bin_summary.min_bin[c] + 1;
-            if (span <= 0 || span > INT32_MAX ||
-                static_cast<uint64_t>(span) > cell_limit / total_cells) {
-                return false;
-            }
-            grid_lo[c] = bin_summary.min_bin[c];
-            grid_dim[c] = static_cast<int32_t>(span);
-            total_cells *= static_cast<uint64_t>(span);
-        }
-
-        // Build certified FP32 screen thresholds from GPU-reduced max_err and max_mag.
-        const double max_err = ordered_to_double(bin_summary.max_err_ord);
-        const double max_mag = std::max(options.cutoff, ordered_to_double(bin_summary.max_mag_ord));
-        const double err = 4.0 * max_err + 64.0 * 0x1p-23 * (max_mag + options.cutoff) + 0x1p-110;
-        if (std::isfinite(err) && err < 0.25 * options.cutoff) {
-            const double r_hi = options.cutoff + err;
-            const double r_lo = options.cutoff - err;
-            const double rej = r_hi * r_hi * (1.0 + 0x1p-18) + 0x1p-110;
-            const double acc = std::max(0.0, r_lo * r_lo * (1.0 - 0x1p-18) - 0x1p-110);
-            if (std::isfinite(rej) && std::isfinite(acc) && rej <= 1e35) {
-                const float f_rej =
-                    std::nextafter(static_cast<float>(rej), std::numeric_limits<float>::infinity());
-                const float f_acc = std::nextafter(static_cast<float>(acc),
-                                                   -std::numeric_limits<float>::infinity());
-                if (std::isfinite(f_rej) && std::isfinite(f_acc)) {
-                    fast_reject_r2 = f_rej;
-                    fast_accept_r2 = f_acc;
-                    fast_fp32 = true;
-                }
-            }
-        }
-
-        // Build dense 3D cell grid (count -> ExclusiveSum -> scatter contiguous nodes).
-        DeviceBuffer<int32_t> d_cell_start_built(storage, total_cells + 1);
-        DeviceBuffer<int32_t> d_cell_counts(storage, total_cells + 1);
-        DeviceBuffer<int32_t> d_cell_cursor(storage, total_cells + 1);
-
-        check(cudaMemsetAsync(d_cell_counts.data(), 0, (total_cells + 1) * sizeof(int32_t), stream),
-              "clear CUDA dense cell counts");
-        const unsigned node_blocks =
-            static_cast<unsigned>((static_cast<size_t>(node_count) + kBlock - 1) / kBlock);
-        count_cells_kernel<<<node_blocks, kBlock, 0, stream>>>(
-            d_node_bx.data(), d_node_by.data(), d_node_bz.data(), node_count, grid_lo[0],
-            grid_lo[1], grid_lo[2], grid_dim[1], grid_dim[2], d_cell_counts.data());
-        check(cudaGetLastError(), "count CUDA dense grid cells");
-
-        size_t cell_scan_bytes = 0;
-        check(cub::DeviceScan::ExclusiveSum(nullptr, cell_scan_bytes, d_cell_counts.data(),
-                                            d_cell_start_built.data(),
-                                            static_cast<int64_t>(total_cells + 1), stream),
-              "size CUDA cell scan workspace");
-        DeviceBuffer<std::byte> cell_scan_ws(storage, cell_scan_bytes);
-        check(cub::DeviceScan::ExclusiveSum(cell_scan_ws.data(), cell_scan_bytes,
-                                            d_cell_counts.data(), d_cell_start_built.data(),
-                                            static_cast<int64_t>(total_cells + 1), stream),
-              "scan CUDA cell offsets");
-        check(cudaMemcpyAsync(d_cell_cursor.data(), d_cell_start_built.data(),
-                              (total_cells + 1) * sizeof(int32_t), cudaMemcpyDeviceToDevice,
-                              stream),
-              "copy CUDA cell scatter cursors");
-        scatter_nodes_kernel<<<node_blocks, kBlock, 0, stream>>>(
-            d_node_bx.data(), d_node_by.data(), d_node_bz.data(), d_node_fmid.data(),
-            periodic ? d_node_pub_img.data() : nullptr, node_count, grid_lo[0], grid_lo[1],
-            grid_lo[2], grid_dim[1], grid_dim[2], d_cell_cursor.data(), d_sorted_fmid.data(),
-            periodic ? d_sorted_pub_img.data() : nullptr);
-        check(cudaGetLastError(), "scatter CUDA dense grid nodes");
-
-        if (periodic) {
-            const int64_t* sbx = multi_image ? d_src_bx.data() : d_node_bx.data();
-            const int64_t* sby = multi_image ? d_src_by.data() : d_node_by.data();
-            const int64_t* sbz = multi_image ? d_src_bz.data() : d_node_bz.data();
-            check(cudaMemsetAsync(d_cell_counts.data(), 0, (total_cells + 1) * sizeof(int32_t),
-                                  stream),
-                  "clear CUDA source cell counts");
-            count_cells_kernel<<<atom_blocks, kBlock, 0, stream>>>(
-                sbx, sby, sbz, static_cast<int64_t>(count), grid_lo[0], grid_lo[1], grid_lo[2],
-                grid_dim[1], grid_dim[2], d_cell_counts.data());
-            check(cudaGetLastError(), "count CUDA source cells");
-            check(cub::DeviceScan::ExclusiveSum(cell_scan_ws.data(), cell_scan_bytes,
-                                                d_cell_counts.data(), d_cell_cursor.data(),
-                                                static_cast<int64_t>(total_cells + 1), stream),
-                  "scan CUDA source cell offsets");
-            scatter_sources_kernel<<<atom_blocks, kBlock, 0, stream>>>(
-                sbx, sby, sbz, static_cast<int64_t>(count), grid_lo[0], grid_lo[1], grid_lo[2],
-                grid_dim[1], grid_dim[2], d_cell_cursor.data(), d_sorted_sources.data());
-            check(cudaGetLastError(), "scatter CUDA sorted sources");
-        }
-        d_cell_start.swap(d_cell_start_built);
+    if (!build_fp32_screen_params(max_err, max_mag, options.cutoff, r_pad_f, fast_fp32,
+                                  fast_reject_r2, fast_accept_r2)) {
+        return false;
     }
 
-    // Commit image/source/target_nodes diagnostics only now that GPU path owns execution.
     sink.diagnostics().images += static_cast<uint64_t>(image_count);
     sink.diagnostics().target_nodes =
         std::max<uint64_t>(sink.diagnostics().target_nodes, static_cast<uint64_t>(node_count));
@@ -1462,27 +3676,31 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
 
     DenseSearchParams sp{};
     std::copy(cell.begin(), cell.end(), sp.cell);
+    for (int i = 0; i < 9; ++i) {
+        sp.cell_f[i] = static_cast<float>(cell[i]);
+    }
     sp.cutoff = options.cutoff;
+    sp.inv_bin_f = g.inv_bin_f;
+    sp.r_pad_f = r_pad_f;
     for (int c = 0; c < 3; ++c) {
-        sp.unc[c] = ordered_to_double(bin_summary.max_unc_ord[c]);
-        sp.grid_lo[c] = grid_lo[c];
-        sp.grid_dim[c] = grid_dim[c];
+        sp.grid_lo[c] = g.grid_lo[c];
+        sp.grid_dim[c] = g.grid_dim[c];
     }
     sp.structure_offset = offset;
     sp.fast_reject_r2 = fast_reject_r2;
     sp.fast_accept_r2 = fast_accept_r2;
     sp.fast_fp32 = fast_fp32;
-    sp.periodic = periodic;
+    sp.periodic = true;
     sp.half_list = options.half_list;
     sp.include_self = options.include_self;
     sp.need_vectors = options.vectors;
     sp.need_distances = options.distances;
 
-    // Batched direct SoA output with automatic halving on dense-cluster overflow.
     const uint64_t init_budget = static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
-    constexpr uint64_t kMaxBatchEdges = 1ULL << 24; // 16M edges (~448 MB scratch)
-    const uint64_t desired_cap =
-        std::max<uint64_t>(uint64_t{1} << 19, std::min<uint64_t>(count * 4ULL, kMaxBatchEdges));
+    constexpr uint64_t kMaxBatchEdges = 1ULL << 24;
+    const uint64_t desired_cap = std::max<uint64_t>(
+        uint64_t{1} << 22,
+        std::min<uint64_t>(static_cast<uint64_t>(node_count) * 4ULL, kMaxBatchEdges));
     const int64_t out_cap = static_cast<int64_t>(std::min<uint64_t>(
         std::max<uint64_t>(init_budget, 1ULL), std::min(desired_cap, kMaxBatchEdges)));
     const int64_t ambig_cap = std::min<int64_t>(out_cap, 1 << 18);
@@ -1499,43 +3717,34 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
     size_t batch_size = std::min<size_t>(count, 4'194'304U);
     size_t first = 0;
     bool reserved_estimate = false;
+    const int64_t max_shift_est = std::max({upper[0], upper[1], upper[2]}) +
+                                  2LL * static_cast<int64_t>(wrap_summary.max_abs_wrap);
     while (first < count) {
+        step3_timer.begin(stream);
         const size_t n = std::min(batch_size, count - first);
         const uint64_t remaining_budget =
             static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
         check(cudaMemsetAsync(d_status.data(), 0, 4 * sizeof(unsigned long long), stream),
-              "clear CUDA dense search status");
+              "clear CUDA unified search status");
         check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
-              "clear CUDA shift error status");
+              "clear CUDA shift status");
         const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
-
-        auto launch = [&](auto half_tag, auto per_tag) {
-            constexpr bool H = decltype(half_tag)::value;
-            constexpr bool P = decltype(per_tag)::value;
-            search_dense_grid_kernel<T, H, P><<<blocks, kBlock, 0, stream>>>(
-                d_pos_ptr, P ? d_w_val.data() : nullptr, P ? d_w_err.data() : nullptr,
-                P ? d_wraps.data() : nullptr, P ? d_source_fmid.data() : nullptr,
-                P ? d_sorted_sources.data() : nullptr, d_sorted_fmid.data(),
-                P ? d_sorted_pub_img.data() : nullptr, d_cell_start.data(),
-                static_cast<int64_t>(first), static_cast<int64_t>(n), sp, d_out_source.data(),
-                d_out_target.data(), d_out_shifts.data(), d_out_vectors.data(),
+        if (options.half_list) {
+            search_unified_periodic_kernel<T, true><<<blocks, kBlock, 0, stream>>>(
+                d_pos_ptr, d_zero_ords.data(), d_sorted_fmid.data(), d_sorted_pub_img.data(),
+                d_cell_start.data(), static_cast<int64_t>(first), static_cast<int64_t>(n), sp,
+                d_out_source.data(), d_out_target.data(), d_out_shifts.data(), d_out_vectors.data(),
                 d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
                 d_bad_shift.data());
-        };
-        if (options.half_list) {
-            if (periodic) {
-                launch(std::true_type{}, std::true_type{});
-            } else {
-                launch(std::true_type{}, std::false_type{});
-            }
         } else {
-            if (periodic) {
-                launch(std::false_type{}, std::true_type{});
-            } else {
-                launch(std::false_type{}, std::false_type{});
-            }
+            search_unified_periodic_kernel<T, false><<<blocks, kBlock, 0, stream>>>(
+                d_pos_ptr, d_zero_ords.data(), d_sorted_fmid.data(), d_sorted_pub_img.data(),
+                d_cell_start.data(), static_cast<int64_t>(first), static_cast<int64_t>(n), sp,
+                d_out_source.data(), d_out_target.data(), d_out_shifts.data(), d_out_vectors.data(),
+                d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
+                d_bad_shift.data());
         }
-        check(cudaGetLastError(), "launch CUDA GPU dense grid search");
+        check(cudaGetLastError(), "launch CUDA unified periodic search");
 
         unsigned long long status_host[4]{};
         int shift_err = 0;
@@ -1548,7 +3757,7 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
                 throw SearchError("resource limit exceeded: output edges");
             }
             if (n > 1) {
-                batch_size = std::max<size_t>(1, n / 2);
+                batch_size = std::max<size_t>(1, n / 2U);
                 continue;
             }
             throw SearchError("resource limit exceeded: output edges");
@@ -1560,7 +3769,7 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
                 d_pos_ptr, d_ambig.data(), ambig_n, sp, d_out_source.data(), d_out_target.data(),
                 d_out_shifts.data(), d_out_vectors.data(), d_out_distances.data(), out_cap,
                 d_status.data(), d_bad_shift.data());
-            check(cudaGetLastError(), "launch CUDA GPU exact refinement");
+            check(cudaGetLastError(), "launch CUDA exact refinement");
             download(std::span<unsigned long long>(status_host, 4), d_status.data(), stream);
             download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
             finish(stream);
@@ -1569,33 +3778,42 @@ bool try_run_gpu_native(std::span<const T> positions, const std::array<double, 9
                     throw SearchError("resource limit exceeded: output edges");
                 }
                 if (n > 1) {
-                    batch_size = std::max<size_t>(1, n / 2);
+                    batch_size = std::max<size_t>(1, n / 2U);
                     continue;
                 }
                 throw SearchError("resource limit exceeded: output edges");
             }
         }
-
         require_search(shift_err == 0,
                        "a cell shift required by the neighbor list exceeds the int32 output range");
         require_search(status_host[2] <= remaining_budget, "resource limit exceeded: output edges");
-
         sink.diagnostics().candidates += status_host[0];
         sink.diagnostics().exact_resolutions += status_host[1];
-        if (!reserved_estimate && first + n < count && status_host[2] > 0) {
+
+        const int64_t edge_count = static_cast<int64_t>(status_host[2]);
+        const bool is_whole_single_batch = single_batch && first == 0 && first + n == count;
+        if (is_whole_single_batch && options.ordering != Ordering::unspecified) {
+            gpu_sorted = sort_soa_on_device<T>(
+                edge_count, options.ordering, offset + static_cast<int64_t>(count),
+                max_shift_est <= 127LL, d_out_source, d_out_target, d_out_shifts, d_out_vectors,
+                d_out_distances, options.vectors, options.distances, storage, stream);
+        }
+        if (!reserved_estimate && first + n < count && edge_count > 0) {
             const uint64_t projected =
                 sink.current_edges() +
                 std::min<uint64_t>(
                     remaining_budget,
-                    static_cast<uint64_t>(static_cast<double>(status_host[2]) *
+                    static_cast<uint64_t>(static_cast<double>(edge_count) *
                                           (static_cast<double>(count) / static_cast<double>(n)) *
                                           1.1));
             sink.reserve_hint(projected, options.vectors, options.distances);
             reserved_estimate = true;
         }
-        sink.receive(static_cast<int64_t>(status_host[2]), d_out_source.data(), d_out_target.data(),
-                     d_out_shifts.data(), options.vectors ? d_out_vectors.data() : nullptr,
+        step3_timer.end_before_d2h(stream);
+        sink.receive(edge_count, d_out_source.data(), d_out_target.data(), d_out_shifts.data(),
+                     options.vectors ? d_out_vectors.data() : nullptr,
                      options.distances ? d_out_distances.data() : nullptr, storage, stream);
+        step3_timer.commit(sink.diagnostics().gpu_search_ns, edge_count == 0);
         first += n;
     }
     return true;

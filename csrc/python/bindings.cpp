@@ -23,15 +23,16 @@ template <class T> std::span<const T> view(const Array<T>& array) {
 }
 
 #ifdef TONARI_PYTHON_CUDA
-template <class U, class Alloc>
-py::array_t<U> wrap_vector(std::vector<U, Alloc>&& vec, std::vector<py::ssize_t> shape) {
-    if (vec.empty()) {
+template <class U>
+py::array_t<U> wrap_host_buffer(tonari::cuda_detail::HostBuffer<U>&& buf,
+                                std::vector<py::ssize_t> shape) {
+    if (buf.empty()) {
         return py::array_t<U>(std::move(shape));
     }
-    using Vec = std::vector<U, Alloc>;
-    auto owned = std::make_unique<Vec>(std::move(vec));
+    using Buf = tonari::cuda_detail::HostBuffer<U>;
+    auto owned = std::make_unique<Buf>(std::move(buf));
     U* data = owned->data();
-    py::capsule owner(owned.get(), [](void* ptr) { delete static_cast<Vec*>(ptr); });
+    py::capsule owner(owned.get(), [](void* ptr) { delete static_cast<Buf*>(ptr); });
     owned.release();
     return py::array_t<U>(std::move(shape), data, owner);
 }
@@ -55,17 +56,17 @@ py::tuple search(const Array<T>& positions, const Array<std::int64_t>& offsets,
                                                          tonari::CudaExecution{cuda_device});
         }
         const auto count = static_cast<py::ssize_t>(soa.source.size());
-        auto structures = wrap_vector(std::move(soa.structure), {count});
-        auto sources = wrap_vector(std::move(soa.source), {count});
-        auto targets = wrap_vector(std::move(soa.target), {count});
-        auto shifts = wrap_vector(std::move(soa.shifts), {count, py::ssize_t{3}});
+        auto structures = wrap_host_buffer(std::move(soa.structure), {count});
+        auto sources = wrap_host_buffer(std::move(soa.source), {count});
+        auto targets = wrap_host_buffer(std::move(soa.target), {count});
+        auto shifts = wrap_host_buffer(std::move(soa.shifts), {count, py::ssize_t{3}});
         py::object output_vectors = py::none();
         if (vectors) {
-            output_vectors = wrap_vector(std::move(soa.vectors), {count, py::ssize_t{3}});
+            output_vectors = wrap_host_buffer(std::move(soa.vectors), {count, py::ssize_t{3}});
         }
         py::object output_distances = py::none();
         if (distances) {
-            output_distances = wrap_vector(std::move(soa.distances), {count});
+            output_distances = wrap_host_buffer(std::move(soa.distances), {count});
         }
         return py::make_tuple(std::move(structures), std::move(sources), std::move(targets),
                               std::move(shifts), std::move(output_vectors),
@@ -127,6 +128,8 @@ template <tonari::Coordinate T> void bind_search(py::module_& module) {
 PYBIND11_MODULE(_native, module) {
 #ifdef TONARI_PYTHON_CUDA
     module.attr("cuda_enabled") = true;
+    Py_AtExit([]() { tonari::cuda_detail::shutdown_pinned_host_pool(); });
+    module.def("clear_pinned_pool", &tonari::cuda_detail::clear_pinned_host_pool);
 #else
     module.attr("cuda_enabled") = false;
 #endif
@@ -160,7 +163,8 @@ PYBIND11_MODULE(_native, module) {
         .def_readonly("images", &tonari::Diagnostics::images)
         .def_readonly("target_nodes", &tonari::Diagnostics::target_nodes)
         .def_readonly("device_storage_bytes", &tonari::Diagnostics::device_storage_bytes)
-        .def_readonly("device_source_bytes", &tonari::Diagnostics::device_source_bytes);
+        .def_readonly("device_source_bytes", &tonari::Diagnostics::device_source_bytes)
+        .def_readonly("gpu_search_ns", &tonari::Diagnostics::gpu_search_ns);
 
     bind_search<float>(module);
     bind_search<double>(module);

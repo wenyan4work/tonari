@@ -5,6 +5,8 @@
 #include "exact.cuh"
 #include "geometry.hpp"
 #include "pair_policy.hpp"
+#include "parallel.hpp"
+#include "pinned_pool.hpp"
 #include "tensor_core.cuh"
 #include "validation.hpp"
 
@@ -19,12 +21,16 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <exception>
 #include <limits>
+#include <mutex>
 #include <numeric>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <utility>
 
@@ -96,6 +102,52 @@ struct DeviceStorage {
     cudaStream_t stream = nullptr;
     bool use_async_pool = false;
 };
+
+bool device_supports_async_pool(int device) {
+    constexpr int kMaxCachedDevices = 64;
+    static std::array<std::atomic<int8_t>, kMaxCachedDevices> cache{};
+    if (device >= 0 && device < kMaxCachedDevices) {
+        const int8_t cached = cache[static_cast<size_t>(device)].load(std::memory_order_acquire);
+        if (cached != 0) {
+            return cached > 0;
+        }
+    }
+    int mem_pools = 0;
+    check(cudaDeviceGetAttribute(&mem_pools, cudaDevAttrMemoryPoolsSupported, device),
+          "query CUDA stream-ordered memory pool support");
+    if (mem_pools != 0) {
+        cudaMemPool_t pool = nullptr;
+        if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess && pool != nullptr) {
+            // Retain up to 384 MiB in the default stream-ordered pool to avoid
+            // repeated OS page-table unmap/remap stalls between search calls.
+            uint64_t threshold = 384ULL * 1024ULL * 1024ULL;
+            cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
+        }
+        cudaGetLastError();
+    }
+    if (device >= 0 && device < kMaxCachedDevices) {
+        cache[static_cast<size_t>(device)].store(mem_pools != 0 ? int8_t{1} : int8_t{-1},
+                                                 std::memory_order_release);
+    }
+    return mem_pools != 0;
+}
+
+void trim_default_device_pool() noexcept {
+    int dev = 0;
+    if (cudaGetDevice(&dev) != cudaSuccess) {
+        cudaGetLastError();
+        return;
+    }
+    int mem_pools = 0;
+    if (cudaDeviceGetAttribute(&mem_pools, cudaDevAttrMemoryPoolsSupported, dev) == cudaSuccess &&
+        mem_pools != 0) {
+        cudaMemPool_t pool = nullptr;
+        if (cudaDeviceGetDefaultMemPool(&pool, dev) == cudaSuccess && pool != nullptr) {
+            cudaMemPoolTrimTo(pool, 0);
+        }
+    }
+    cudaGetLastError();
+}
 
 template <class T> class DeviceBuffer {
     DeviceStorage& storage_;
@@ -171,6 +223,62 @@ public:
         if (std::uncaught_exceptions() > exception_count_) {
             cudaStreamSynchronize(stream_);
         }
+    }
+};
+
+// Measures Step 3 (GPU neighbor search on device, excluding H2D input upload
+// and D2H output copy) using CUDA stream events with zero extra sync.
+class GpuStep3Timer {
+    cudaEvent_t start_ = nullptr;
+    cudaEvent_t stop_ = nullptr;
+    bool active_ = false;
+    bool stopped_ = false;
+
+public:
+    GpuStep3Timer() {
+        check(cudaEventCreate(&start_), "create CUDA Step 3 start event");
+        check(cudaEventCreate(&stop_), "create CUDA Step 3 stop event");
+    }
+    GpuStep3Timer(const GpuStep3Timer&) = delete;
+    GpuStep3Timer& operator=(const GpuStep3Timer&) = delete;
+    ~GpuStep3Timer() {
+        if (stop_ != nullptr) {
+            cudaEventDestroy(stop_);
+        }
+        if (start_ != nullptr) {
+            cudaEventDestroy(start_);
+        }
+    }
+
+    void begin(cudaStream_t stream) {
+        if (!active_) {
+            check(cudaEventRecord(start_, stream), "record CUDA Step 3 start");
+            active_ = true;
+            stopped_ = false;
+        }
+    }
+
+    void end_before_d2h(cudaStream_t stream) {
+        if (active_ && !stopped_) {
+            check(cudaEventRecord(stop_, stream), "record CUDA Step 3 stop");
+            stopped_ = true;
+        }
+    }
+
+    void commit(uint64_t& target_ns, bool sync_if_needed = false) {
+        if (!active_ || !stopped_) {
+            return;
+        }
+        if (sync_if_needed) {
+            check(cudaEventSynchronize(stop_), "sync CUDA Step 3 stop event");
+        }
+        float ms = 0.0f;
+        check(cudaEventElapsedTime(&ms, start_, stop_), "measure CUDA Step 3 elapsed time");
+        if (ms > 0.0f) {
+            target_ns += static_cast<uint64_t>(std::llround(static_cast<double>(ms) * 1.0e6));
+        }
+        active_ = false;
+        stopped_ = false;
     }
 };
 
@@ -1280,13 +1388,10 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
     const size_t hash_size = cell_list ? std::max<size_t>(16U, std::bit_ceil(2U * node_count)) : 0;
     const uint32_t hash_mask = cell_list ? static_cast<uint32_t>(hash_size - 1U) : 0U;
 
-    int mem_pools = 0;
     int current_device = 0;
     check(cudaGetDevice(&current_device), "get active CUDA device");
-    check(cudaDeviceGetAttribute(&mem_pools, cudaDevAttrMemoryPoolsSupported, current_device),
-          "query CUDA stream-ordered memory pool support");
-
-    DeviceStorage storage{0, result.diagnostics.device_storage_bytes, stream, mem_pools != 0};
+    DeviceStorage storage{0, result.diagnostics.device_storage_bytes, stream,
+                          device_supports_async_pool(current_device)};
     DeviceBuffer<Atom> sources(storage, source_count);
     result.diagnostics.device_source_bytes =
         std::max<uint64_t>(result.diagnostics.device_source_bytes, sources.size_bytes());
@@ -1308,6 +1413,8 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
     upload(source_fmid.data(), std::span<const Float3>(prepared.source_fmid), stream);
     upload(node_fmid.data(), std::span<const Float3>(prepared.node_fmid), stream);
     upload(queries.data(), std::span<const Query>(prepared.queries), stream);
+    GpuStep3Timer step3_timer;
+    step3_timer.begin(stream);
     if (cell_list) {
         build_device_spatial_index(prepared, sorted_bins.data(), sorted_nodes.data(),
                                    unique_bins.data(), run_offsets.data(), run_lengths.data(),
@@ -1316,7 +1423,9 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
     if (source_count >= 131072U) {
         // Release large host staging buffers once uploads have finished so host
         // memory is available for output edges on multi-million-atom inputs.
+        step3_timer.end_before_d2h(stream);
         finish(stream);
+        step3_timer.commit(result.diagnostics.gpu_search_ns);
         prepared.sources.clear();
         prepared.sources.shrink_to_fit();
         prepared.separate_targets.clear();
@@ -1378,6 +1487,7 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
         std::vector<double> batch_vectors, batch_distances;
 
         for (; first_unprocessed < source_count;) {
+            step3_timer.begin(stream);
             const size_t batch_n = std::min(kDirectSourceBatch, source_count - first_unprocessed);
             const uint64_t remaining_budget =
                 static_cast<uint64_t>(options.budget.edges) - result.edges.size();
@@ -1422,6 +1532,7 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
                               stream>>>(search, accepted_buf.data(), count_i, out_edges.data(),
                                         out_vec.data(), out_dist.data(), bad_shift.data());
                 check(cudaGetLastError(), "launch CUDA direct neighbor output");
+                step3_timer.end_before_d2h(stream);
                 batch_edges.resize(count);
                 if (options.vectors) {
                     batch_vectors.resize(3 * count);
@@ -1435,10 +1546,14 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
                 download(std::span<double>(batch_distances), out_dist.data(), stream);
                 download(std::span<int>(&shift_error, 1), bad_shift.data(), stream);
                 finish(stream);
+                step3_timer.commit(result.diagnostics.gpu_search_ns);
                 require_search(shift_error == 0,
                                "a cell shift required by the neighbor list exceeds the int32 "
                                "output range");
                 append(result, structure, batch_edges, batch_vectors, batch_distances);
+            } else {
+                step3_timer.end_before_d2h(stream);
+                step3_timer.commit(result.diagnostics.gpu_search_ns, true);
             }
             first_unprocessed += batch_n;
         }
@@ -1499,6 +1614,8 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
         result.diagnostics.exact_resolutions += counts_host[1];
         const int count = counts_host[2];
         if (count == 0) {
+            step3_timer.end_before_d2h(stream);
+            step3_timer.commit(result.diagnostics.gpu_search_ns, true);
             return;
         }
         require_search(static_cast<uint64_t>(count) <=
@@ -1510,6 +1627,7 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
             search, slots.data(), compacted.data(), count, output.data(), output_vectors.data(),
             output_distances.data(), bad_shift.data());
         check(cudaGetLastError(), "launch CUDA neighbor output");
+        step3_timer.end_before_d2h(stream);
         edges.resize(count);
         if (options.vectors) {
             vectors.resize(3 * count);
@@ -1522,6 +1640,7 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
         download(std::span<double>(distances), output_distances.data(), stream);
         download(std::span<int>(&shift_error, 1), bad_shift.data(), stream);
         finish(stream);
+        step3_timer.commit(result.diagnostics.gpu_search_ns);
         require_search(shift_error == 0,
                        "a cell shift required by the neighbor list exceeds the int32 output range");
         append(result, structure, edges, vectors, distances);
@@ -1534,6 +1653,7 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
         for (size_t s0 = 0; s0 < source_count; s0 += source_step) {
             const size_t s_rows = std::min(source_step, source_count - s0);
             for (size_t n0 = 0; n0 < node_count; n0 += node_step) {
+                step3_timer.begin(stream);
                 const size_t n_cols = std::min(node_step, node_count - n0);
                 const int n = static_cast<int>(s_rows * n_cols);
                 check(cudaMemsetAsync(candidate_count.data(), 0, sizeof(int), stream),
@@ -1556,6 +1676,7 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
         if (n == 0) {
             return;
         }
+        step3_timer.begin(stream);
         const StreamOnError tile_guard(stream);
         check(cudaMemsetAsync(candidate_count.data(), 0, sizeof(int), stream),
               "initialize CUDA candidate count");
@@ -1570,6 +1691,7 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
     for (size_t first = first_unprocessed; first < source_count; first += row_batch) {
         const int rows = static_cast<int>(std::min<size_t>(row_batch, source_count - first));
         if (cell_list) {
+            step3_timer.begin(stream);
             count_slots<<<(rows + threads - 1) / threads, threads, 0, stream>>>(
                 search, static_cast<int64_t>(first), rows, device_counts.data());
             check(cudaGetLastError(), "launch CUDA cell-list counts");
@@ -1624,10 +1746,11 @@ template <Coordinate T>
 void append_aos_to_soa(SoaNeighborList<T>& dst, const NeighborList<T>& src) {
     const size_t old_n = dst.source.size();
     const size_t n = src.edges.size();
-    dst.structure.resize(old_n + n);
-    dst.source.resize(old_n + n);
-    dst.target.resize(old_n + n);
-    dst.shifts.resize(3 * (old_n + n));
+    const size_t total = old_n + n;
+    gpu_native::ensure_host_buffer_capacity(dst.structure, total);
+    gpu_native::ensure_host_buffer_capacity(dst.source, total);
+    gpu_native::ensure_host_buffer_capacity(dst.target, total);
+    gpu_native::ensure_host_buffer_capacity(dst.shifts, 3 * total);
     for (size_t i = 0; i < n; ++i) {
         const auto& e = src.edges[i];
         dst.structure[old_n + i] = e.structure;
@@ -1637,16 +1760,23 @@ void append_aos_to_soa(SoaNeighborList<T>& dst, const NeighborList<T>& src) {
         dst.shifts[3 * (old_n + i) + 1] = e.shift[1];
         dst.shifts[3 * (old_n + i) + 2] = e.shift[2];
     }
+    dst.structure.set_size(total);
+    dst.source.set_size(total);
+    dst.target.set_size(total);
+    dst.shifts.set_size(3 * total);
     if (!src.vectors.empty()) {
-        dst.vectors.resize(3 * (old_n + n));
+        gpu_native::ensure_host_buffer_capacity(dst.vectors, 3 * total);
         for (size_t i = 0; i < n; ++i) {
             dst.vectors[3 * (old_n + i)] = src.vectors[i][0];
             dst.vectors[3 * (old_n + i) + 1] = src.vectors[i][1];
             dst.vectors[3 * (old_n + i) + 2] = src.vectors[i][2];
         }
+        dst.vectors.set_size(3 * total);
     }
     if (!src.distances.empty()) {
-        dst.distances.insert(dst.distances.end(), src.distances.begin(), src.distances.end());
+        gpu_native::ensure_host_buffer_capacity(dst.distances, total);
+        std::copy(src.distances.begin(), src.distances.end(), dst.distances.data() + old_n);
+        dst.distances.set_size(total);
     }
 }
 
@@ -1671,15 +1801,21 @@ template <Coordinate T> void order_soa_result(SoaNeighborList<T>& result, Orderi
     });
     SoaNeighborList<T> ordered;
     ordered.diagnostics = result.diagnostics;
-    ordered.structure.resize(n);
-    ordered.source.resize(n);
-    ordered.target.resize(n);
-    ordered.shifts.resize(3 * n);
+    gpu_native::ensure_host_buffer_capacity(ordered.structure, n);
+    gpu_native::ensure_host_buffer_capacity(ordered.source, n);
+    gpu_native::ensure_host_buffer_capacity(ordered.target, n);
+    gpu_native::ensure_host_buffer_capacity(ordered.shifts, 3 * n);
+    ordered.structure.set_size(n);
+    ordered.source.set_size(n);
+    ordered.target.set_size(n);
+    ordered.shifts.set_size(3 * n);
     if (!result.vectors.empty()) {
-        ordered.vectors.resize(3 * n);
+        gpu_native::ensure_host_buffer_capacity(ordered.vectors, 3 * n);
+        ordered.vectors.set_size(3 * n);
     }
     if (!result.distances.empty()) {
-        ordered.distances.resize(n);
+        gpu_native::ensure_host_buffer_capacity(ordered.distances, n);
+        ordered.distances.set_size(n);
     }
     for (size_t out = 0; out < n; ++out) {
         const size_t i = indices[out];
@@ -1703,6 +1839,20 @@ template <Coordinate T> void order_soa_result(SoaNeighborList<T>& result, Orderi
 
 } // namespace
 
+void release_host_slab(void* ptr, std::size_t bytes, bool pinned) noexcept {
+    PinnedHostPool::instance().release(PinnedHostPool::Slab{ptr, bytes, pinned});
+}
+
+void clear_pinned_host_pool() noexcept {
+    PinnedHostPool::instance().clear();
+    trim_default_device_pool();
+}
+
+void shutdown_pinned_host_pool() noexcept {
+    PinnedHostPool::instance().mark_shutdown();
+    trim_default_device_pool();
+}
+
 template <Coordinate T>
 SoaNeighborList<T> neighbor_list_soa(BatchView<T> input, const SearchOptions& options,
                                      CudaExecution execution) {
@@ -1721,6 +1871,7 @@ SoaNeighborList<T> neighbor_list_soa(BatchView<T> input, const SearchOptions& op
         std::vector<T> staged_host;
         std::span<const T> host_positions;
         bool host_ready = false;
+        bool all_gpu_sorted = count == 1U;
 
         for (size_t batch = 0; batch < count; ++batch) {
             const size_t first = input.offsets[batch], last = input.offsets[batch + 1];
@@ -1728,12 +1879,15 @@ SoaNeighborList<T> neighbor_list_soa(BatchView<T> input, const SearchOptions& op
             std::copy_n(input.cells.data() + 9 * batch, 9, cell.begin());
             const auto raw_coords = input.positions.subspan(3 * first, 3 * (last - first));
             gpu_native::SoaSink<T> sink{result, static_cast<int64_t>(batch)};
+            bool gpu_sorted = false;
             if (gpu_native::try_run_gpu_native<T>(
                     raw_coords, cell, input.pbc.data() + 3 * batch, static_cast<int64_t>(first),
                     options.budget.images - static_cast<int64_t>(result.diagnostics.images),
-                    options, execution, sink)) {
+                    options, execution, count == 1U, sink, gpu_sorted)) {
+                all_gpu_sorted = all_gpu_sorted && gpu_sorted;
                 continue;
             }
+            all_gpu_sorted = false;
             if (!host_ready) {
                 host_positions = stage_positions(input.positions, staged_host, execution);
                 host_ready = true;
@@ -1754,7 +1908,9 @@ SoaNeighborList<T> neighbor_list_soa(BatchView<T> input, const SearchOptions& op
             result.diagnostics = fallback_edges.diagnostics;
             append_aos_to_soa(result, fallback_edges);
         }
-        order_soa_result(result, options.ordering);
+        if (!all_gpu_sorted) {
+            order_soa_result(result, options.ordering);
+        }
         return result;
     } catch (const std::bad_alloc&) {
         throw SearchError("resource limit exceeded: CUDA host staging allocation");
@@ -1789,6 +1945,7 @@ NeighborList<T> neighbor_list(BatchView<T> input, const SearchOptions& options,
         std::vector<T> staged_host;
         std::span<const T> host_positions;
         bool host_ready = false;
+        bool all_gpu_sorted = count == 1U;
 
         for (size_t batch = 0; batch < count; ++batch) {
             const size_t first = input.offsets[batch], last = input.offsets[batch + 1];
@@ -1796,12 +1953,15 @@ NeighborList<T> neighbor_list(BatchView<T> input, const SearchOptions& options,
             std::copy_n(input.cells.data() + 9 * batch, 9, cell.begin());
             const auto raw_coords = input.positions.subspan(3 * first, 3 * (last - first));
             gpu_native::AosSink<T> sink{result, static_cast<int64_t>(batch)};
+            bool gpu_sorted = false;
             if (gpu_native::try_run_gpu_native<T>(
                     raw_coords, cell, input.pbc.data() + 3 * batch, static_cast<int64_t>(first),
                     options.budget.images - static_cast<int64_t>(result.diagnostics.images),
-                    options, execution, sink)) {
+                    options, execution, count == 1U, sink, gpu_sorted)) {
+                all_gpu_sorted = all_gpu_sorted && gpu_sorted;
                 continue;
             }
+            all_gpu_sorted = false;
             if (!host_ready) {
                 host_positions = stage_positions(input.positions, staged_host, execution);
                 host_ready = true;
@@ -1814,7 +1974,9 @@ NeighborList<T> neighbor_list(BatchView<T> input, const SearchOptions& options,
                 result.diagnostics);
             run(result, prepared, static_cast<int64_t>(batch), options, execution.stream);
         }
-        order_result(result, options.ordering);
+        if (!all_gpu_sorted) {
+            order_result(result, options.ordering);
+        }
         return result;
     } catch (const std::bad_alloc&) {
         throw SearchError("resource limit exceeded: CUDA host staging allocation");

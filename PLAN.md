@@ -4,7 +4,7 @@ Single living plan for Tonari. See [AGENTS.md](AGENTS.md) for non-negotiable gua
 
 ## Core Guarantee & Target Architecture
 
-Tonari returns every valid periodic atom-image pair strictly inside the Euclidean cutoff (`<` on represented FP32/FP64 inputs) exactly once, keyed by `(structure, source, target, shift)` in original user coordinates and basis, across general triclinic cells, 0P/1P/2P/3P periodicity, CPU, CUDA 13+, and MPI multi-GPU.
+Tonari returns every valid periodic atom-image pair strictly inside the Euclidean cutoff (`<` on represented FP32/FP64 inputs) exactly once, keyed by `(structure, source, target, shift)` in original user coordinates and basis, across general triclinic cells, 0P/1P/2P/3P periodicity, CPU, CUDA 13+, and MPI multi-GPU. FP32 mode takes FP32 inputs and returns FP32-accurate neighbor results; FP64 mode takes FP64 inputs and returns FP64-accurate neighbor results; internal operations may use arbitrary arithmetic or emulation backed by proven bounds and exact predicates.
 
 - **Production library** (`include/tonari/`, `csrc/{core,cuda,mpi,python}/`, `src/tonari/`): C++20 (`tonari::` / `tonari::detail::`), CUDA 13+, MPI 3.1+/4.x, Python 3.12+, zero runtime dependency on `pymatgen` or `scipy`.
 - **Verification & Benchmarks** (`tests/support/`, `tests/verification/`, `tests/native/`, `benchmarks/`, `tests/benchmarks/`): Set 1 verification suite (independent `exact_reference`, `pymatgen_reference`, and `ckdtree_reference` oracles plus shared `tests/data/geometry/cases.json` fixtures); Set 2 performance and scaling benchmark suite (`benchmarks/suite.py`, `benchmarks/compare.py`, optional CUDA Tensor Core microbenchmarks in `benchmarks/tensor_core/`).

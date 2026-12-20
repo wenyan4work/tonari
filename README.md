@@ -1,6 +1,6 @@
 # Tonari
 
-Tonari builds exact neighbor lists for Cartesian point clouds and periodic atomistic structures in C++20. Every valid periodic atom-image pair strictly inside the Euclidean cutoff (`<` on represented FP32 or FP64 inputs) is returned exactly once, keyed by `(structure, source, target, shift)` in the user's original coordinates and cell basis. General triclinic cells, 0P/1P/2P/3P periodicity, unwrapped coordinates, and arbitrary multi-image cutoffs are supported across CPU, CUDA 13+, and MPI.
+Tonari builds exact neighbor lists for Cartesian point clouds and periodic atomistic structures in C++20. Every valid periodic atom-image pair strictly inside the Euclidean cutoff (`<` on represented FP32 or FP64 inputs) is returned exactly once, keyed by `(structure, source, target, shift)` in the user's original coordinates and cell basis. FP32 mode accepts FP32 inputs and returns neighbors with FP32 accuracy; FP64 mode accepts FP64 inputs and returns neighbors with FP64 accuracy; internal operations may use arbitrary arithmetic or emulation while preserving exact cutoff membership. General triclinic cells, 0P/1P/2P/3P periodicity, unwrapped coordinates, and arbitrary multi-image cutoffs are supported across CPU, CUDA 13+, and MPI.
 
 ## Build and install
 

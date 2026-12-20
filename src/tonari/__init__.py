@@ -79,11 +79,14 @@ def neighbor_list(
 ) -> NeighborList:
     """Find every atom image strictly inside the binary64 cutoff.
 
-    Supply an (N, 3) array of Cartesian positions. Float32 and float64
-    retain their precision. Integral positions promote to float64 when
-    exactly representable. For one structure, cell and pbc have shapes
-    (3, 3) and (3,). For a batch, pass B+1 atom offsets and metadata with
-    a leading dimension B. Floating cell arrays must match the positions
+    Supply an (N, 3) array of Cartesian positions. Float32 selects FP32 mode
+    (FP32 inputs and FP32-accurate neighbor results) and float64 selects FP64
+    mode (FP64 inputs and FP64-accurate neighbor results); internal arithmetic
+    may use arbitrary precision or emulation while preserving exact ``<``
+    membership on the represented inputs. Integral positions promote to
+    float64 when exactly representable. For one structure, cell and pbc have
+    shapes (3, 3) and (3,). For a batch, pass B+1 atom offsets and metadata
+    with a leading dimension B. Floating cell arrays must match the positions
     dtype; integral cells must be exactly representable in that dtype.
     Periodicity defaults to off.
 

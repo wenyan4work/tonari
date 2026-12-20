@@ -9,10 +9,18 @@ Tonari returns every valid periodic atom-image pair strictly inside the Euclidea
 - Edge identity is the full key `(structure, source, target, shift)`. Shifts refer to the user's original coordinates and cell basis. Distinct periodic images of one atom pair are distinct edges.
 - Include every image within the cutoff. Never cap shifts to a fixed shell such as `[-1, 1]^3`, or require the cutoff to be below a cell edge, face spacing, or half box. Exceeding a resource budget raises a named error, never a truncated result.
 - Decide cutoff membership with `<` on the represented inputs. Low-precision or Tensor Core screens may only add candidates or certify decisions with proven bounds. Exact predicates resolve every undecided pair.
+- Precision modes:
+  - FP32 mode: input coordinates (and cell) are FP32, and returned neighbor results (edge set on the represented FP32 inputs, plus requested vectors and distances) have FP32 accuracy. Internal operations can be arbitrary (emulation, mixed precision, or Tensor Core screens are allowed) as long as proven bounds and exact predicates preserve the guarantee.
+  - FP64 mode: input coordinates (and cell) are FP64, and returned neighbor results (edge set on the represented FP64 inputs, plus requested vectors and distances) have FP64 accuracy. Internal operations can be arbitrary (emulation, mixed precision, or Tensor Core screens are allowed) as long as proven bounds and exact predicates preserve the guarantee.
+- Memory residency modes (API):
+  - Host mode: inputs and returned neighbor results reside in host memory.
+  - GPU-resident mode: inputs and returned neighbor results reside in CUDA device memory, with no H2D or D2H coordinate or result transfers.
+- MPI distributed ownership:
+  - When input points are distributed across MPI ranks, neighbor results are returned to the rank that supplied each source point (for example, if points 1, 2, 3 are provided on rank 1 and points 4, 5, 6 on rank 2, neighbors of points 1, 2, 3 are returned on rank 1 and neighbors of points 4, 5, 6 on rank 2).
 - Must-have features, on every backend unless noted:
   - general triclinic cells, including skewed and non-reduced bases;
   - 1P, 2P, and 3P partial periodicity on any combination of cell axes, plus nonperiodic point clouds;
-  - FP32 and FP64 inputs;
+  - FP32 and FP64 precision modes;
   - CPU-only builds that need no CUDA toolkit;
   - CUDA, and multi-GPU execution through the MPI adapter.
 - pymatgen and SciPy cKDTree are independent verification references for tests, benchmarks, and examples. Production code in `src/`, `csrc/`, and `include/` must not depend on them. Keep them out of the runtime dependencies.

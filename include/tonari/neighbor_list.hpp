@@ -9,6 +9,10 @@
 #include <vector>
 
 namespace tonari {
+// Precision modes: T = float (FP32 mode) takes FP32 inputs and returns FP32-accurate
+// neighbor results; T = double (FP64 mode) takes FP64 inputs and returns FP64-accurate
+// neighbor results. Internal arithmetic may be arbitrary (including mixed precision or
+// emulation) while preserving exact `<` cutoff membership on the represented inputs.
 template <class T>
 concept Coordinate = std::same_as<T, float> || std::same_as<T, double>;
 
@@ -65,10 +69,11 @@ struct Edge {
 };
 // Counts cover one search. Device storage reports peak requested bytes, including
 // a separate count for unique source records used in spatial capacity measurements.
+// gpu_search_ns reports pure GPU search time (Step 3 only, excluding H2D/D2H).
 struct Diagnostics {
     std::uint64_t candidates{}, exact_resolutions{}, brute_force_sources{}, cell_list_sources{},
         tensor_core_sources{}, images{}, target_nodes{}, device_storage_bytes{},
-        device_source_bytes{};
+        device_source_bytes{}, gpu_search_ns{};
 };
 template <Coordinate T> struct NeighborList {
     std::vector<Edge> edges;

@@ -41,7 +41,7 @@ def test_compare_replays_skew_periodic_fp32_with_both_references(skew_case, caps
     assert report["versions"]["scipy"]
     assert report["versions"]["pymatgen-core"]
     assert report["execution"]["half_list"] and report["execution"]["include_self"]
-    assert report["execution"]["topology_only"]
+    assert report["execution"]["vectors"]
     (row,) = report["rows"]
     assert row["case"]["dtype"] == "float32"
     assert row["case"]["pbc"] == [True, True, False]

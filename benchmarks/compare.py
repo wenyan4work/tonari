@@ -53,6 +53,7 @@ DIAGNOSTICS = (
     "target_nodes",
     "device_storage_bytes",
     "device_source_bytes",
+    "gpu_search_ns",
 )
 
 
@@ -199,7 +200,7 @@ def _native_search(
         case.cutoff,
         cell=case.cell,
         pbc=case.pbc,
-        vectors=False,
+        vectors=True,
         distances=False,
         budget=budget,
         **settings,
@@ -219,6 +220,10 @@ def _native_keys(output: NeighborList) -> np.ndarray:
 
 def _read_output(name: str, output) -> tuple[np.ndarray, dict]:
     if name == "tonari":
+        if output.vectors is None or output.vectors.shape != (len(output), 3):
+            raise ValueError(
+                f"expected vectors of shape {(len(output), 3)}, got {None if output.vectors is None else output.vectors.shape}"
+            )
         diagnostics = {
             field: getattr(output.diagnostics, field) for field in DIAGNOSTICS
         }
@@ -340,6 +345,22 @@ def _measure(
             if errors[name]
             else "passed",
         }
+        if name == "tonari":
+            step3_secs = [
+                m["diagnostics"]["gpu_search_ns"] / 1e9
+                for m in successful
+                if m["diagnostics"].get("gpu_search_ns", 0) > 0
+            ]
+            if step3_secs:
+                s3_med = median(step3_secs)
+                s3_q1, _, s3_q3 = (
+                    quantiles(step3_secs, n=4, method="inclusive")
+                    if len(step3_secs) > 1
+                    else [s3_med] * 3
+                )
+                reports[name]["step3_samples_seconds"] = step3_secs
+                reports[name]["step3_median_seconds"] = s3_med
+                reports[name]["step3_iqr_seconds"] = s3_q3 - s3_q1
     statuses = {report["status"] for report in reports.values()}
     statuses.update(
         check["status"] for checks in comparisons.values() for check in checks
@@ -369,6 +390,7 @@ def _estimate_compare_memory(
             points,
             estimated_nodes=est_nodes,
             estimated_edges=est_edges,
+            vectors=True,
             dtype=dtype,
         )
     else:
@@ -376,6 +398,7 @@ def _estimate_compare_memory(
             points,
             estimated_nodes=est_nodes,
             estimated_edges=est_edges,
+            vectors=True,
             dtype=dtype,
         )
         need_gpu = 0
@@ -548,7 +571,7 @@ def main(argv: list[str] | None = None) -> int:
             "cuda_enabled": cuda_enabled,
             "reference": args.reference,
             "ckdtree_workers": 1,
-            "topology_only": True,
+            "vectors": True,
             "warmups": args.warmup,
             "repeats": args.repeats,
             **policy,
