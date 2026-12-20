@@ -453,9 +453,11 @@ __global__ void tensor_core_brick_cell_kernel(
                             ++visited;
                             const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
                             if (pos < static_cast<unsigned long long>(out_cap)) {
-                                emit_soa_edge<T>(positions, params, s, s, shift, pos, out_source,
-                                                 out_target, Periodic ? out_shifts : nullptr,
-                                                 out_vectors, out_distances, bad_shift);
+                                const T zd[3] = {T{0}, T{0}, T{0}};
+                                write_soa_edge_vals<T>(params, s, s, shift, zd, T{0}, pos,
+                                                       out_source, out_target,
+                                                       Periodic ? out_shifts : nullptr, out_vectors,
+                                                       out_distances, bad_shift);
                             } else {
                                 atomicExch(&status[3], 1ULL);
                                 lane_aborted = true;
@@ -464,59 +466,53 @@ __global__ void tensor_core_brick_cell_kernel(
                         }
 
                         visited += HalfList ? 1 : 2;
-                        Decision dec = Decision::reject;
-                        bool tc_checked = false;
+                        bool defer_ambig = true;
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
                         if (s_ok_sh[warp][i] && t_ok_sh[warp][j]) {
-                            tc_checked = true;
                             const float d2 =
                                 (s_n2_sh[warp][i] + t_n2_sh[warp][j]) - 2.0f * c_sh[warp][idx];
                             if (d2 > tc_rej_r2) {
                                 continue;
                             }
                             if (d2 < tc_acc_r2) {
-                                dec = Decision::accept;
+                                defer_ambig = false;
                             }
                         }
 #endif
-                        (void)tc_checked;
-                        if (dec == Decision::reject) {
-                            if constexpr (Periodic) {
-                                if (!shift_loaded) {
-                                    const SortedPubImg pi = sorted_pub_img[t_ord_sh[warp][j]];
-                                    shift[0] = static_cast<int64_t>(pi.x) + s_wrap_sh[warp][i][0];
-                                    shift[1] = static_cast<int64_t>(pi.y) + s_wrap_sh[warp][i][1];
-                                    shift[2] = static_cast<int64_t>(pi.z) + s_wrap_sh[warp][i][2];
-                                    shift_loaded = true;
-                                }
+                        if constexpr (Periodic) {
+                            if (!shift_loaded) {
+                                const SortedPubImg pi = sorted_pub_img[t_ord_sh[warp][j]];
+                                shift[0] = static_cast<int64_t>(pi.x) + s_wrap_sh[warp][i][0];
+                                shift[1] = static_cast<int64_t>(pi.y) + s_wrap_sh[warp][i][1];
+                                shift[2] = static_cast<int64_t>(pi.z) + s_wrap_sh[warp][i][2];
+                                shift_loaded = true;
                             }
+                        }
+                        T d_out[3] = {T{0}, T{0}, T{0}};
+                        T dist_out = T{0};
+                        if (!defer_ambig && (params.need_vectors || params.need_distances)) {
                             const int64_t s64 = static_cast<int64_t>(s);
                             const int64_t t64 = static_cast<int64_t>(t);
-                            const double sp[3] = {static_cast<double>(positions[3 * s64]),
-                                                  static_cast<double>(positions[3 * s64 + 1]),
-                                                  static_cast<double>(positions[3 * s64 + 2])};
-                            const double tp[3] = {static_cast<double>(positions[3 * t64]),
-                                                  static_cast<double>(positions[3 * t64 + 1]),
-                                                  static_cast<double>(positions[3 * t64 + 2])};
-                            dec = filter(sp, tp, params.cell, shift, params.cutoff);
-                        }
-
-                        if (dec == Decision::accept) {
-                            if constexpr (Periodic) {
-                                if (!shift_loaded) {
-                                    const SortedPubImg pi = sorted_pub_img[t_ord_sh[warp][j]];
-                                    shift[0] = static_cast<int64_t>(pi.x) + s_wrap_sh[warp][i][0];
-                                    shift[1] = static_cast<int64_t>(pi.y) + s_wrap_sh[warp][i][1];
-                                    shift[2] = static_cast<int64_t>(pi.z) + s_wrap_sh[warp][i][2];
-                                }
+                            const T sp_l[3] = {positions[3 * s64], positions[3 * s64 + 1],
+                                               positions[3 * s64 + 2]};
+                            const T tp_l[3] = {positions[3 * t64], positions[3 * t64 + 1],
+                                               positions[3 * t64 + 2]};
+                            const bool zshift =
+                                !Periodic || ((shift[0] | shift[1] | shift[2]) == 0);
+                            if (!try_compute_fast_geometry<T>(sp_l, tp_l, params, shift, zshift,
+                                                              d_out, dist_out,
+                                                              params.need_distances)) {
+                                defer_ambig = true;
                             }
+                        }
+                        if (!defer_ambig) {
                             if constexpr (HalfList) {
                                 const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
                                 if (pos < static_cast<unsigned long long>(out_cap)) {
-                                    emit_soa_edge<T>(positions, params, s, t, shift, pos,
-                                                     out_source, out_target,
-                                                     Periodic ? out_shifts : nullptr, out_vectors,
-                                                     out_distances, bad_shift);
+                                    write_soa_edge_vals<T>(params, s, t, shift, d_out, dist_out,
+                                                           pos, out_source, out_target,
+                                                           Periodic ? out_shifts : nullptr,
+                                                           out_vectors, out_distances, bad_shift);
                                 } else {
                                     atomicExch(&status[3], 1ULL);
                                     lane_aborted = true;
@@ -524,16 +520,16 @@ __global__ void tensor_core_brick_cell_kernel(
                             } else {
                                 const unsigned long long pos = warp_atomic_add(&status[2], 2ULL);
                                 if (pos + 1ULL < static_cast<unsigned long long>(out_cap)) {
-                                    emit_soa_pair<T>(positions, params, s, t, shift, pos,
-                                                     out_source, out_target,
-                                                     Periodic ? out_shifts : nullptr, out_vectors,
-                                                     out_distances, bad_shift);
+                                    write_soa_pair_vals<T>(params, s, t, shift, d_out, dist_out,
+                                                           pos, out_source, out_target,
+                                                           Periodic ? out_shifts : nullptr,
+                                                           out_vectors, out_distances, bad_shift);
                                 } else {
                                     atomicExch(&status[3], 1ULL);
                                     lane_aborted = true;
                                 }
                             }
-                        } else if (dec == Decision::ambiguous) {
+                        } else {
                             const unsigned long long pos = warp_atomic_add(&status[1], 1ULL);
                             if (pos < static_cast<unsigned long long>(ambig_cap)) {
                                 ambig_out[pos] = AmbiguousPair{
@@ -693,7 +689,7 @@ bool try_run_tc_brick_cell_list(const T* d_pos_ptr, const SortedFmid* d_sorted_f
     DeviceBuffer<T> d_out_vectors(storage, options.vectors ? 3 * static_cast<size_t>(out_cap) : 0);
     DeviceBuffer<T> d_out_distances(storage, options.distances ? static_cast<size_t>(out_cap) : 0);
     DeviceBuffer<AmbiguousPair> d_ambig(storage, static_cast<size_t>(ambig_cap));
-    DeviceBuffer<unsigned long long> d_status(storage, 4);
+    DeviceBuffer<unsigned long long> d_status(storage, 6);
     DeviceBuffer<int> d_bad_shift(storage, 1);
 
     if (num_tiles == 0) {
@@ -716,7 +712,7 @@ bool try_run_tc_brick_cell_list(const T* d_pos_ptr, const SortedFmid* d_sorted_f
         const size_t n_tiles = std::min(tile_batch, static_cast<size_t>(num_tiles) - first_tile);
         const uint64_t remaining_budget =
             static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
-        check(cudaMemsetAsync(d_status.data(), 0, 4 * sizeof(unsigned long long), stream),
+        check(cudaMemsetAsync(d_status.data(), 0, 6 * sizeof(unsigned long long), stream),
               "clear CUDA TC brick search status");
         check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
               "clear CUDA shift status");
@@ -742,9 +738,9 @@ bool try_run_tc_brick_cell_list(const T* d_pos_ptr, const SortedFmid* d_sorted_f
         }
         check(cudaGetLastError(), "launch CUDA TC brick cell-list search");
 
-        unsigned long long status_host[4]{};
+        unsigned long long status_host[6]{};
         int shift_err = 0;
-        download(std::span<unsigned long long>(status_host, 4), d_status.data(), stream);
+        download(std::span<unsigned long long>(status_host, 6), d_status.data(), stream);
         download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
         finish(stream);
 
@@ -773,7 +769,7 @@ bool try_run_tc_brick_cell_list(const T* d_pos_ptr, const SortedFmid* d_sorted_f
                 Periodic ? d_out_shifts.data() : nullptr, d_out_vectors.data(),
                 d_out_distances.data(), out_cap, d_status.data(), d_bad_shift.data());
             check(cudaGetLastError(), "launch CUDA TC exact refinement");
-            download(std::span<unsigned long long>(status_host, 4), d_status.data(), stream);
+            download(std::span<unsigned long long>(status_host, 6), d_status.data(), stream);
             download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
             finish(stream);
             if (status_host[3] != 0ULL) {
@@ -792,7 +788,7 @@ bool try_run_tc_brick_cell_list(const T* d_pos_ptr, const SortedFmid* d_sorted_f
         require_search(status_host[2] <= remaining_budget, "resource limit exceeded: output edges");
 
         sink.diagnostics().candidates += status_host[0];
-        sink.diagnostics().exact_resolutions += status_host[1];
+        sink.diagnostics().exact_resolutions += status_host[4];
         const int64_t edge_count = static_cast<int64_t>(status_host[2]);
         const bool whole_single =
             single_batch && first_tile == 0 && n_tiles == static_cast<size_t>(num_tiles);
@@ -814,10 +810,16 @@ bool try_run_tc_brick_cell_list(const T* d_pos_ptr, const SortedFmid* d_sorted_f
             reserved_estimate = true;
         }
         if constexpr (Sink::kIsDeviceSink) {
-            sink.receive(edge_count, d_out_source.data(), d_out_target.data(),
-                         Periodic ? d_out_shifts.data() : nullptr,
-                         options.vectors ? d_out_vectors.data() : nullptr,
-                         options.distances ? d_out_distances.data() : nullptr, storage, stream);
+            const bool adopted =
+                whole_single && sink.try_adopt(edge_count, d_out_source, d_out_target, d_out_shifts,
+                                               Periodic, d_out_vectors, d_out_distances,
+                                               options.vectors, options.distances, storage, stream);
+            if (!adopted) {
+                sink.receive(edge_count, d_out_source.data(), d_out_target.data(),
+                             Periodic ? d_out_shifts.data() : nullptr,
+                             options.vectors ? d_out_vectors.data() : nullptr,
+                             options.distances ? d_out_distances.data() : nullptr, storage, stream);
+            }
             step3_timer.end_before_d2h(stream);
             finish(stream);
             step3_timer.commit(sink.diagnostics().gpu_search_ns);

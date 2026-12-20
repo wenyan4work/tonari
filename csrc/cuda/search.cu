@@ -106,9 +106,9 @@ bool device_supports_async_pool(int device) {
     if (mem_pools != 0) {
         cudaMemPool_t pool = nullptr;
         if (cudaDeviceGetDefaultMemPool(&pool, device) == cudaSuccess && pool != nullptr) {
-            // Retain up to 384 MiB in the default stream-ordered pool to avoid
+            // Retain up to 2 GiB in the default stream-ordered pool to avoid
             // repeated OS page-table unmap/remap stalls between search calls.
-            uint64_t threshold = 384ULL * 1024ULL * 1024ULL;
+            uint64_t threshold = 2ULL * 1024ULL * 1024ULL * 1024ULL;
             cudaMemPoolSetAttribute(pool, cudaMemPoolAttrReleaseThreshold, &threshold);
         }
         cudaGetLastError();
@@ -173,6 +173,15 @@ public:
     }
     T* data() const { return data_; }
     size_t size_bytes() const { return bytes_; }
+    size_t capacity_elements() const noexcept { return bytes_ / sizeof(T); }
+    DeviceArray<T> release_to_device_array(size_t logical_size, int device) noexcept {
+        T* ptr = std::exchange(data_, nullptr);
+        const size_t cap = bytes_ / sizeof(T);
+        storage_.active -= bytes_;
+        bytes_ = 0;
+        return DeviceArray<T>(ptr, logical_size, cap, device, storage_.stream,
+                              storage_.use_async_pool);
+    }
     void swap(DeviceBuffer& other) noexcept {
         std::swap(bytes_, other.bytes_);
         std::swap(data_, other.data_);

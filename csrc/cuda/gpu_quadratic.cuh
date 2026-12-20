@@ -54,14 +54,16 @@ emit_self_0p_kernel(const T* __restrict__ positions, int64_t count, DenseSearchP
                     int64_t* __restrict__ out_source, int64_t* __restrict__ out_target,
                     T* __restrict__ out_vectors, T* __restrict__ out_distances, int64_t out_cap,
                     unsigned long long* __restrict__ status, int* __restrict__ bad_shift) {
+    (void)positions;
+    const int64_t zshift[3] = {0, 0, 0};
+    const T zd[3] = {T{0}, T{0}, T{0}};
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
         const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
         if (pos < static_cast<unsigned long long>(out_cap)) {
-            const int64_t zshift[3] = {0, 0, 0};
-            emit_soa_edge<T>(positions, params, static_cast<int32_t>(i), static_cast<int32_t>(i),
-                             zshift, pos, out_source, out_target, nullptr, out_vectors,
-                             out_distances, bad_shift);
+            write_soa_edge_vals<T>(params, static_cast<int32_t>(i), static_cast<int32_t>(i), zshift,
+                                   zd, T{0}, pos, out_source, out_target, nullptr, out_vectors,
+                                   out_distances, bad_shift);
         } else {
             atomicExch(&status[3], 1ULL);
         }
@@ -69,7 +71,7 @@ emit_self_0p_kernel(const T* __restrict__ positions, int64_t count, DenseSearchP
 }
 
 // 2D upper-triangle shared-memory tiled brute-force kernel (visits every pair
-// 0 <= s < t < count exactly once, emits 1 or 2 edges directly to SoA output).
+// 0 <= s < t < count exactly once, stack-free with 0 B local stack).
 template <class T, bool HalfList>
 __global__ void brute_force_0p_tiled_kernel(
     const T* __restrict__ positions, const float4* __restrict__ fmid, int64_t count,
@@ -87,14 +89,22 @@ __global__ void brute_force_0p_tiled_kernel(
     const int tx = static_cast<int>(threadIdx.x);
     const int32_t s = s_tile * kBfTile + tx;
     const bool s_valid = s < count;
+    const bool need_geom = params.need_vectors || params.need_distances;
     float sx = 0.0f;
     float sy = 0.0f;
     float sz = 0.0f;
+    T sp_local[3] = {T{0}, T{0}, T{0}};
     if (s_valid) {
         const float4 sf = fmid[s];
         sx = sf.x;
         sy = sf.y;
         sz = sf.z;
+        if (need_geom) {
+            const int64_t s64 = static_cast<int64_t>(s);
+            sp_local[0] = positions[3 * s64];
+            sp_local[1] = positions[3 * s64 + 1];
+            sp_local[2] = positions[3 * s64 + 2];
+        }
     }
 
     __shared__ float tx_sh[kBfTile];
@@ -103,7 +113,6 @@ __global__ void brute_force_0p_tiled_kernel(
 
     const float rej_r2 = params.fast_reject_r2;
     const float acc_r2 = params.fast_accept_r2;
-    const bool use_fp32 = params.fast_fp32;
     const int64_t zshift[3] = {0, 0, 0};
 
     for (int32_t t_tile = t_tile_start; t_tile < t_tile_end; ++t_tile) {
@@ -120,39 +129,35 @@ __global__ void brute_force_0p_tiled_kernel(
 
         if (s_valid) {
             const int j_start = (t_tile == s_tile) ? (tx + 1) : 0;
+#pragma unroll 4
             for (int j = j_start; j < t_len; ++j) {
-                Decision dec = Decision::reject;
-                if (use_fp32) {
-                    const float dx = tx_sh[j] - sx;
-                    const float dy = ty_sh[j] - sy;
-                    const float dz = tz_sh[j] - sz;
-                    const float d2 = dx * dx + dy * dy + dz * dz;
-                    if (d2 > rej_r2) {
-                        continue;
-                    }
-                    if (d2 < acc_r2) {
-                        dec = Decision::accept;
-                    }
+                const float dx = tx_sh[j] - sx;
+                const float dy = ty_sh[j] - sy;
+                const float dz = tz_sh[j] - sz;
+                const float d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 > rej_r2) {
+                    continue;
                 }
                 const int32_t t = t_base + j;
-                if (dec == Decision::reject) {
-                    const int64_t s64 = static_cast<int64_t>(s);
+                bool defer_ambig = !(d2 < acc_r2);
+                T d_out[3] = {T{0}, T{0}, T{0}};
+                T dist_out = T{0};
+                if (!defer_ambig && need_geom) {
                     const int64_t t64 = static_cast<int64_t>(t);
-                    const double sp[3] = {static_cast<double>(positions[3 * s64]),
-                                          static_cast<double>(positions[3 * s64 + 1]),
-                                          static_cast<double>(positions[3 * s64 + 2])};
-                    const double tp[3] = {static_cast<double>(positions[3 * t64]),
-                                          static_cast<double>(positions[3 * t64 + 1]),
-                                          static_cast<double>(positions[3 * t64 + 2])};
-                    dec = filter(sp, tp, params.cell, zshift, params.cutoff);
+                    const T tp_local[3] = {positions[3 * t64], positions[3 * t64 + 1],
+                                           positions[3 * t64 + 2]};
+                    if (!try_compute_fast_geometry<T>(sp_local, tp_local, params, zshift, true,
+                                                      d_out, dist_out, params.need_distances)) {
+                        defer_ambig = true;
+                    }
                 }
-                if (dec == Decision::accept) {
+                if (!defer_ambig) {
                     if constexpr (HalfList) {
                         const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
                         if (pos < static_cast<unsigned long long>(out_cap)) {
-                            emit_soa_edge<T>(positions, params, s, t, zshift, pos, out_source,
-                                             out_target, nullptr, out_vectors, out_distances,
-                                             bad_shift);
+                            write_soa_edge_vals<T>(params, s, t, zshift, d_out, dist_out, pos,
+                                                   out_source, out_target, nullptr, out_vectors,
+                                                   out_distances, bad_shift);
                         } else {
                             atomicExch(&status[3], 1ULL);
                             break;
@@ -160,15 +165,15 @@ __global__ void brute_force_0p_tiled_kernel(
                     } else {
                         const unsigned long long pos = warp_atomic_add(&status[2], 2ULL);
                         if (pos + 1ULL < static_cast<unsigned long long>(out_cap)) {
-                            emit_soa_pair<T>(positions, params, s, t, zshift, pos, out_source,
-                                             out_target, nullptr, out_vectors, out_distances,
-                                             bad_shift);
+                            write_soa_pair_vals<T>(params, s, t, zshift, d_out, dist_out, pos,
+                                                   out_source, out_target, nullptr, out_vectors,
+                                                   out_distances, bad_shift);
                         } else {
                             atomicExch(&status[3], 1ULL);
                             break;
                         }
                     }
-                } else if (dec == Decision::ambiguous) {
+                } else {
                     const unsigned long long pos = warp_atomic_add(&status[1], 1ULL);
                     if (pos < static_cast<unsigned long long>(ambig_cap)) {
                         ambig_out[pos] = AmbiguousPair{s, t, {0, 0, 0}, HalfList ? 0U : 1U};
@@ -388,27 +393,28 @@ __global__ void tensor_core_0p_wmma_kernel(
                     if (d2 > tc_rej_r2) {
                         continue;
                     }
-                    Decision dec = Decision::reject;
-                    if (d2 < tc_acc_r2) {
-                        dec = Decision::accept;
-                    } else {
+                    bool defer_ambig = !(d2 < tc_acc_r2);
+                    T d_out[3] = {T{0}, T{0}, T{0}};
+                    T dist_out = T{0};
+                    if (!defer_ambig && (params.need_vectors || params.need_distances)) {
                         const int64_t s64 = static_cast<int64_t>(s);
                         const int64_t t64 = static_cast<int64_t>(t);
-                        const double sp[3] = {static_cast<double>(positions[3 * s64]),
-                                              static_cast<double>(positions[3 * s64 + 1]),
-                                              static_cast<double>(positions[3 * s64 + 2])};
-                        const double tp[3] = {static_cast<double>(positions[3 * t64]),
-                                              static_cast<double>(positions[3 * t64 + 1]),
-                                              static_cast<double>(positions[3 * t64 + 2])};
-                        dec = filter(sp, tp, params.cell, zshift, params.cutoff);
+                        const T sp_l[3] = {positions[3 * s64], positions[3 * s64 + 1],
+                                           positions[3 * s64 + 2]};
+                        const T tp_l[3] = {positions[3 * t64], positions[3 * t64 + 1],
+                                           positions[3 * t64 + 2]};
+                        if (!try_compute_fast_geometry<T>(sp_l, tp_l, params, zshift, true, d_out,
+                                                          dist_out, params.need_distances)) {
+                            defer_ambig = true;
+                        }
                     }
-                    if (dec == Decision::accept) {
+                    if (!defer_ambig) {
                         if constexpr (HalfList) {
                             const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
                             if (pos < static_cast<unsigned long long>(out_cap)) {
-                                emit_soa_edge<T>(positions, params, s, t, zshift, pos, out_source,
-                                                 out_target, nullptr, out_vectors, out_distances,
-                                                 bad_shift);
+                                write_soa_edge_vals<T>(params, s, t, zshift, d_out, dist_out, pos,
+                                                       out_source, out_target, nullptr, out_vectors,
+                                                       out_distances, bad_shift);
                             } else {
                                 atomicExch(&status[3], 1ULL);
                                 break;
@@ -416,15 +422,15 @@ __global__ void tensor_core_0p_wmma_kernel(
                         } else {
                             const unsigned long long pos = warp_atomic_add(&status[2], 2ULL);
                             if (pos + 1ULL < static_cast<unsigned long long>(out_cap)) {
-                                emit_soa_pair<T>(positions, params, s, t, zshift, pos, out_source,
-                                                 out_target, nullptr, out_vectors, out_distances,
-                                                 bad_shift);
+                                write_soa_pair_vals<T>(params, s, t, zshift, d_out, dist_out, pos,
+                                                       out_source, out_target, nullptr, out_vectors,
+                                                       out_distances, bad_shift);
                             } else {
                                 atomicExch(&status[3], 1ULL);
                                 break;
                             }
                         }
-                    } else if (dec == Decision::ambiguous) {
+                    } else {
                         const unsigned long long pos = warp_atomic_add(&status[1], 1ULL);
                         if (pos < static_cast<unsigned long long>(ambig_cap)) {
                             ambig_out[pos] = AmbiguousPair{s, t, {0, 0, 0}, HalfList ? 0U : 1U};
@@ -517,7 +523,8 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
         const double max_err = 0x1p-22 * max_abs + 0x1p-115;
         float r_pad_f = 0.0f;
         if (!build_fp32_screen_params(max_err, max_abs, options.cutoff, r_pad_f, sp.fast_fp32,
-                                      sp.fast_reject_r2, sp.fast_accept_r2)) {
+                                      sp.fast_reject_r2, sp.fast_accept_r2) ||
+            !sp.fast_fp32) {
             return false;
         }
         prepare_fmid_0p_kernel<T><<<atom_blocks, kBlock, 0, stream>>>(
@@ -582,10 +589,10 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
     DeviceBuffer<T> d_out_vectors(storage, options.vectors ? 3 * static_cast<size_t>(out_cap) : 0);
     DeviceBuffer<T> d_out_distances(storage, options.distances ? static_cast<size_t>(out_cap) : 0);
     DeviceBuffer<AmbiguousPair> d_ambig(storage, static_cast<size_t>(ambig_cap));
-    DeviceBuffer<unsigned long long> d_status(storage, 4);
+    DeviceBuffer<unsigned long long> d_status(storage, 6);
     DeviceBuffer<int> d_bad_shift(storage, 1);
 
-    check(cudaMemsetAsync(d_status.data(), 0, 4 * sizeof(unsigned long long), stream),
+    check(cudaMemsetAsync(d_status.data(), 0, 6 * sizeof(unsigned long long), stream),
           "clear CUDA quadratic search status");
     check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream), "clear CUDA shift status");
 
@@ -635,9 +642,9 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
         check(cudaGetLastError(), "launch CUDA shared-memory WMMA Tensor Core search");
     }
 
-    unsigned long long status_host[4]{};
+    unsigned long long status_host[6]{};
     int shift_err = 0;
-    download(std::span<unsigned long long>(status_host, 4), d_status.data(), stream);
+    download(std::span<unsigned long long>(status_host, 6), d_status.data(), stream);
     download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
     finish(stream);
 
@@ -655,7 +662,7 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
             nullptr, d_out_vectors.data(), d_out_distances.data(), out_cap, d_status.data(),
             d_bad_shift.data());
         check(cudaGetLastError(), "launch CUDA quadratic exact refinement");
-        download(std::span<unsigned long long>(status_host, 4), d_status.data(), stream);
+        download(std::span<unsigned long long>(status_host, 6), d_status.data(), stream);
         download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
         finish(stream);
         if (status_host[3] != 0ULL) {
@@ -679,7 +686,7 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
         sink.diagnostics().tensor_core_sources += n64;
     }
     sink.diagnostics().candidates += pair_cands + (options.include_self ? n64 : 0ULL);
-    sink.diagnostics().exact_resolutions += status_host[1];
+    sink.diagnostics().exact_resolutions += status_host[4];
 
     const int64_t edge_count = static_cast<int64_t>(status_host[2]);
     if (single_batch && options.ordering != Ordering::unspecified) {
@@ -689,9 +696,15 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
             options.distances, storage, stream);
     }
     if constexpr (Sink::kIsDeviceSink) {
-        sink.receive(edge_count, d_out_source.data(), d_out_target.data(), nullptr,
-                     options.vectors ? d_out_vectors.data() : nullptr,
-                     options.distances ? d_out_distances.data() : nullptr, storage, stream);
+        const bool adopted =
+            single_batch && sink.try_adopt(edge_count, d_out_source, d_out_target, d_out_shifts,
+                                           false, d_out_vectors, d_out_distances, options.vectors,
+                                           options.distances, storage, stream);
+        if (!adopted) {
+            sink.receive(edge_count, d_out_source.data(), d_out_target.data(), nullptr,
+                         options.vectors ? d_out_vectors.data() : nullptr,
+                         options.distances ? d_out_distances.data() : nullptr, storage, stream);
+        }
         step3_timer.end_before_d2h(stream);
         finish(stream);
         step3_timer.commit(sink.diagnostics().gpu_search_ns);
@@ -728,9 +741,6 @@ __global__ void brute_force_periodic_kernel(
         const int64_t s64 = static_cast<int64_t>(s);
         const float4 sf = w_f4[s64];
         const int4 sw = wraps4[s64];
-        const double sp[3] = {static_cast<double>(positions[3 * s64]),
-                              static_cast<double>(positions[3 * s64 + 1]),
-                              static_cast<double>(positions[3 * s64 + 2])};
 
         for (int32_t t = 0; t < static_cast<int32_t>(count); ++t) {
             const int64_t t64 = static_cast<int64_t>(t);
@@ -762,10 +772,11 @@ __global__ void brute_force_periodic_kernel(
                 }
             }
             ++visited;
-            Decision dec = Decision::reject;
-            if (s == t && zero_shift) {
-                dec = Decision::accept;
-            } else {
+            const bool need_geom = params.need_vectors || params.need_distances;
+            bool defer_ambig = false;
+            T d_out[3] = {T{0}, T{0}, T{0}};
+            T dist_out = T{0};
+            if (!(s == t && zero_shift)) {
                 if (use_fp32) {
                     const float4 tf = w_f4[t64];
                     const float dx = (tf.x + im.sh_mid_f[0]) - sf.x;
@@ -775,27 +786,32 @@ __global__ void brute_force_periodic_kernel(
                     if (d2 > rej_r2) {
                         continue;
                     }
-                    if (d2 < acc_r2) {
-                        dec = Decision::accept;
+                    defer_ambig = !(d2 < acc_r2);
+                } else {
+                    defer_ambig = true;
+                }
+                if (!defer_ambig && need_geom) {
+                    const T sp_l[3] = {positions[3 * s64], positions[3 * s64 + 1],
+                                       positions[3 * s64 + 2]};
+                    const T tp_l[3] = {positions[3 * t64], positions[3 * t64 + 1],
+                                       positions[3 * t64 + 2]};
+                    if (!try_compute_fast_geometry<T>(sp_l, tp_l, params, shift, zero_shift, d_out,
+                                                      dist_out, params.need_distances)) {
+                        defer_ambig = true;
                     }
                 }
-                if (dec == Decision::reject) {
-                    const double tp[3] = {static_cast<double>(positions[3 * t64]),
-                                          static_cast<double>(positions[3 * t64 + 1]),
-                                          static_cast<double>(positions[3 * t64 + 2])};
-                    dec = filter(sp, tp, params.cell, shift, params.cutoff);
-                }
             }
-            if (dec == Decision::accept) {
+            if (!defer_ambig) {
                 const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
                 if (pos < static_cast<unsigned long long>(out_cap)) {
-                    emit_soa_edge<T>(positions, params, s, t, shift, pos, out_source, out_target,
-                                     out_shifts, out_vectors, out_distances, bad_shift);
+                    write_soa_edge_vals<T>(params, s, t, shift, d_out, dist_out, pos, out_source,
+                                           out_target, out_shifts, out_vectors, out_distances,
+                                           bad_shift);
                 } else {
                     atomicExch(&status[3], 1ULL);
                     break;
                 }
-            } else if (dec == Decision::ambiguous) {
+            } else {
                 const unsigned long long pos = warp_atomic_add(&status[1], 1ULL);
                 if (pos < static_cast<unsigned long long>(ambig_cap)) {
                     ambig_out[pos] = AmbiguousPair{s, t, {shift[0], shift[1], shift[2]}, 0U};
@@ -848,9 +864,9 @@ bool try_run_gpu_brute_force_periodic(
     float fast_reject_r2 = 0.0f;
     float fast_accept_r2 = -1.0f;
     if (!build_fp32_screen_params(max_err, max_mag, options.cutoff, r_pad_f, fast_fp32,
-                                  fast_reject_r2, fast_accept_r2)) {
-        // Still exact on GPU using pure directed-FP64 filter + integer refinement!
-        fast_fp32 = false;
+                                  fast_reject_r2, fast_accept_r2) ||
+        !fast_fp32) {
+        return false;
     }
 
     DeviceBuffer<GpuImage> d_images(storage, active_images.size());
@@ -891,7 +907,7 @@ bool try_run_gpu_brute_force_periodic(
     DeviceBuffer<T> d_out_vectors(storage, options.vectors ? 3 * static_cast<size_t>(out_cap) : 0);
     DeviceBuffer<T> d_out_distances(storage, options.distances ? static_cast<size_t>(out_cap) : 0);
     DeviceBuffer<AmbiguousPair> d_ambig(storage, static_cast<size_t>(ambig_cap));
-    DeviceBuffer<unsigned long long> d_status(storage, 4);
+    DeviceBuffer<unsigned long long> d_status(storage, 6);
     DeviceBuffer<int> d_bad_shift(storage, 1);
 
     size_t batch_size = count;
@@ -901,7 +917,7 @@ bool try_run_gpu_brute_force_periodic(
         const size_t n = std::min(batch_size, count - first);
         const uint64_t remaining_budget =
             static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
-        check(cudaMemsetAsync(d_status.data(), 0, 4 * sizeof(unsigned long long), stream),
+        check(cudaMemsetAsync(d_status.data(), 0, 6 * sizeof(unsigned long long), stream),
               "clear CUDA periodic brute-force status");
         check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
               "clear CUDA shift status");
@@ -927,9 +943,9 @@ bool try_run_gpu_brute_force_periodic(
         }
         check(cudaGetLastError(), "launch CUDA periodic brute-force search");
 
-        unsigned long long status_host[4]{};
+        unsigned long long status_host[6]{};
         int shift_err = 0;
-        download(std::span<unsigned long long>(status_host, 4), d_status.data(), stream);
+        download(std::span<unsigned long long>(status_host, 6), d_status.data(), stream);
         download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
         finish(stream);
 
@@ -951,7 +967,7 @@ bool try_run_gpu_brute_force_periodic(
                 d_out_shifts.data(), d_out_vectors.data(), d_out_distances.data(), out_cap,
                 d_status.data(), d_bad_shift.data());
             check(cudaGetLastError(), "launch CUDA periodic brute-force refinement");
-            download(std::span<unsigned long long>(status_host, 4), d_status.data(), stream);
+            download(std::span<unsigned long long>(status_host, 6), d_status.data(), stream);
             download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
             finish(stream);
             if (status_host[3] != 0ULL) {
@@ -969,7 +985,7 @@ bool try_run_gpu_brute_force_periodic(
                        "a cell shift required by the neighbor list exceeds the int32 output range");
         require_search(status_host[2] <= remaining_budget, "resource limit exceeded: output edges");
         sink.diagnostics().candidates += status_host[0];
-        sink.diagnostics().exact_resolutions += status_host[1];
+        sink.diagnostics().exact_resolutions += status_host[4];
 
         const int64_t edge_count = static_cast<int64_t>(status_host[2]);
         const bool is_whole_single_batch = single_batch && first == 0 && first + n == count;
@@ -980,9 +996,16 @@ bool try_run_gpu_brute_force_periodic(
                 d_out_distances, options.vectors, options.distances, storage, stream);
         }
         if constexpr (Sink::kIsDeviceSink) {
-            sink.receive(edge_count, d_out_source.data(), d_out_target.data(), d_out_shifts.data(),
-                         options.vectors ? d_out_vectors.data() : nullptr,
-                         options.distances ? d_out_distances.data() : nullptr, storage, stream);
+            const bool adopted =
+                is_whole_single_batch &&
+                sink.try_adopt(edge_count, d_out_source, d_out_target, d_out_shifts, true,
+                               d_out_vectors, d_out_distances, options.vectors, options.distances,
+                               storage, stream);
+            if (!adopted) {
+                sink.receive(edge_count, d_out_source.data(), d_out_target.data(),
+                             d_out_shifts.data(), options.vectors ? d_out_vectors.data() : nullptr,
+                             options.distances ? d_out_distances.data() : nullptr, storage, stream);
+            }
             step3_timer.end_before_d2h(stream);
             finish(stream);
             step3_timer.commit(sink.diagnostics().gpu_search_ns);

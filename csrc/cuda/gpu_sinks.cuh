@@ -185,15 +185,19 @@ bool sort_soa_on_device(int64_t count, Ordering ordering, int64_t max_atom_id,
         iota32_kernel<<<blocks, kBlock, 0, stream>>>(d_perm_in.data(), count);
         check(cudaGetLastError(), "iota CUDA source sort indices");
         DeviceBuffer<int64_t> d_key_out(storage, n);
+        const int end_bit =
+            max_atom_id >= 0 ? std::min(64, std::max(1, static_cast<int>(std::bit_width(
+                                                            static_cast<uint64_t>(max_atom_id)))))
+                             : 64;
         size_t sort_bytes = 0;
         check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, d_source.data(),
                                               d_key_out.data(), d_perm_in.data(), d_perm_out.data(),
-                                              count, 0, 64, stream),
+                                              count, 0, end_bit, stream),
               "size CUDA source radix sort");
         DeviceBuffer<std::byte> ws(storage, sort_bytes);
         check(cub::DeviceRadixSort::SortPairs(ws.data(), sort_bytes, d_source.data(),
                                               d_key_out.data(), d_perm_in.data(), d_perm_out.data(),
-                                              count, 0, 64, stream),
+                                              count, 0, end_bit, stream),
               "run CUDA source radix sort");
     } else {
         bool used_fast64 = false;
@@ -216,15 +220,18 @@ bool sort_soa_on_device(int64_t count, Ordering ordering, int64_t max_atom_id,
                 finish(stream);
             }
             if (ovf == 0) {
+                const int end_bit = std::min(
+                    64, 44 + std::max(1, static_cast<int>(std::bit_width(static_cast<uint64_t>(
+                                             std::max<int64_t>(max_atom_id, 1))))));
                 size_t sort_bytes = 0;
                 check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, d_k_in.data(),
                                                       d_k_out.data(), d_perm_in.data(),
-                                                      d_perm_out.data(), count, 0, 64, stream),
+                                                      d_perm_out.data(), count, 0, end_bit, stream),
                       "size CUDA 64-bit lex radix sort");
                 DeviceBuffer<std::byte> ws(storage, sort_bytes);
                 check(cub::DeviceRadixSort::SortPairs(ws.data(), sort_bytes, d_k_in.data(),
                                                       d_k_out.data(), d_perm_in.data(),
-                                                      d_perm_out.data(), count, 0, 64, stream),
+                                                      d_perm_out.data(), count, 0, end_bit, stream),
                       "run CUDA 64-bit lex radix sort");
                 used_fast64 = true;
             }
@@ -936,6 +943,62 @@ template <Coordinate T> struct DeviceSink {
         result.target.set_size(total);
         result.shifts.set_size(3 * total);
         result.edge_count = total;
+    }
+
+    // Zero-copy adoption of single-batch output buffers directly into
+    // DeviceNeighborList, avoiding redundant D2D memcpys when buffer capacity
+    // is reasonably sized relative to edge_count.
+    bool try_adopt(int64_t count, DeviceBuffer<int64_t>& d_source, DeviceBuffer<int64_t>& d_target,
+                   DeviceBuffer<int32_t>& d_shifts, bool has_shifts, DeviceBuffer<T>& d_vectors,
+                   DeviceBuffer<T>& d_distances, bool need_vectors, bool need_distances,
+                   DeviceStorage& storage, cudaStream_t active_stream) {
+        if (result.edge_count != 0 || count <= 0) {
+            return false;
+        }
+        const size_t n = static_cast<size_t>(count);
+        const size_t cap = d_source.capacity_elements();
+        if (cap < n || (cap > 4U * std::max<size_t>(n, 65536U) && cap > (1U << 20))) {
+            return false;
+        }
+        if (has_shifts && d_shifts.capacity_elements() < 3 * n) {
+            return false;
+        }
+        if (need_vectors && d_vectors.capacity_elements() < 3 * n) {
+            return false;
+        }
+        if (need_distances && d_distances.capacity_elements() < n) {
+            return false;
+        }
+        result.source = d_source.release_to_device_array(n, device);
+        result.target = d_target.release_to_device_array(n, device);
+        if (has_shifts) {
+            result.shifts = d_shifts.release_to_device_array(3 * n, device);
+        } else {
+            ensure_device_array_capacity(result.shifts, 3 * n, device, active_stream);
+            check(cudaMemsetAsync(result.shifts.data(), 0, 3 * n * sizeof(int32_t), active_stream),
+                  "zero CUDA device shifts");
+            result.shifts.set_size(3 * n);
+        }
+        if (need_vectors) {
+            result.vectors = d_vectors.release_to_device_array(3 * n, device);
+        }
+        if (need_distances) {
+            result.distances = d_distances.release_to_device_array(n, device);
+        }
+        ensure_device_array_capacity(result.structure, n, device, active_stream);
+        if (structure == 0) {
+            check(cudaMemsetAsync(result.structure.data(), 0, n * sizeof(int64_t), active_stream),
+                  "zero CUDA device structure IDs");
+        } else {
+            const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
+            fill_i64_kernel<<<blocks, kBlock, 0, active_stream>>>(result.structure.data(), count,
+                                                                  structure);
+            check(cudaGetLastError(), "fill CUDA device structure IDs");
+        }
+        result.structure.set_size(n);
+        result.edge_count = n;
+        storage.peak = std::max(storage.peak, storage.active + resident_bytes());
+        return true;
     }
 };
 
