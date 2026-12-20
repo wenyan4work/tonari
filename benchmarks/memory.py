@@ -163,6 +163,57 @@ def available_gpu_memory_bytes(device: int = 0) -> int | None:
     return None
 
 
+def gpu_device_info(device: int = 0) -> dict[str, int | str | None]:
+    """Return best-effort GPU name, total VRAM bytes, and driver version."""
+    info: dict[str, int | str | None] = {
+        "name": None,
+        "total_memory_bytes": None,
+        "driver_version": None,
+    }
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi is not None and isinstance(device, int) and device >= 0:
+        try:
+            out = subprocess.check_output(  # noqa: S603
+                [
+                    nvidia_smi,
+                    f"--id={device}",
+                    "--query-gpu=name,memory.total,driver_version",
+                    "--format=csv,noheader,nounits",
+                ],
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+            ).strip()
+            if out:
+                parts = [part.strip() for part in out.splitlines()[0].split(",")]
+                if len(parts) >= 1 and parts[0]:
+                    info["name"] = parts[0]
+                if len(parts) >= 2 and parts[1]:
+                    info["total_memory_bytes"] = int(parts[1]) * 1024 * 1024
+                if len(parts) >= 3 and parts[2]:
+                    info["driver_version"] = parts[2]
+        except (OSError, ValueError, subprocess.SubprocessError):
+            pass
+
+    if info["total_memory_bytes"] is None:
+        cudart = _load_cudart()
+        if cudart is not None and isinstance(device, int) and device >= 0:
+            try:
+                if cudart.cudaSetDevice(ctypes.c_int(device)) == 0:
+                    free_bytes = ctypes.c_size_t(0)
+                    total_bytes = ctypes.c_size_t(0)
+                    if (
+                        cudart.cudaMemGetInfo(
+                            ctypes.byref(free_bytes), ctypes.byref(total_bytes)
+                        )
+                        == 0
+                    ):
+                        info["total_memory_bytes"] = int(total_bytes.value)
+            except (AttributeError, OSError):
+                pass
+    return info
+
+
 def is_oom_error(exc: BaseException) -> bool:
     """Return True when an exception indicates host or GPU memory exhaustion."""
     if isinstance(exc, MemoryError):

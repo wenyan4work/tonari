@@ -93,9 +93,10 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument(
         "--algorithm",
-        choices=("auto", "brute_force", "cell_list", "experimental_tensor_core"),
+        choices=("auto", "brute_force", "cell_list"),
         default="auto",
     )
+    parser.add_argument("--tensor-core", action="store_true")
     parser.add_argument("--half-list", action="store_true")
     parser.add_argument("--include-self", action="store_true")
     parser.add_argument("--warmup", type=int, default=1)
@@ -472,7 +473,13 @@ def _version(package: str) -> str | None:
 
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
-    settings = [{"device": args.device, "algorithm": args.algorithm}]
+    settings = [
+        {
+            "device": args.device,
+            "algorithm": args.algorithm,
+            "tensor_core": args.tensor_core,
+        }
+    ]
     policy = {"half_list": args.half_list, "include_self": args.include_self}
     host_limit = (
         int(args.host_memory_gib * (1024**3))

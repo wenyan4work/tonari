@@ -56,7 +56,6 @@ bool choose_cells(const SearchOptions& options, size_t sources, size_t nodes) {
     case Algorithm::automatic:
         return sources != 0 && nodes > 131072 / sources;
     case Algorithm::brute_force:
-    case Algorithm::experimental_tensor_core:
         return false;
     case Algorithm::cell_list:
         return true;

@@ -60,11 +60,11 @@ auto host_mpi = plan.search(local_positions, local_ids);
 auto dev_mpi = plan.search_device(d_local_positions, d_local_ids);
 ```
 
-- All neighbor search computation executes strictly on GPU in both non-resident and GPU-resident modes (including extreme exponents, large coordinate cancellations, and periodic `experimental_tensor_core`), with no host computation or host-staging fallback.
+- All neighbor search computation executes strictly on GPU in both non-resident and GPU-resident modes (including extreme exponents, large coordinate cancellations, and periodic `tensor_core` acceleration), with no host computation or host-staging fallback.
 - `FP32` mode (`float`) accepts FP32 inputs and returns FP32-accurate results; `FP64` mode (`double`) accepts FP64 inputs and returns FP64-accurate results.
 - Target shifts apply to original coordinates: displacement is `target - source + shift * cell`.
 - `half_list` keeps the lexicographically smaller forward/reverse edge key; `include_self` toggles only the zero-shift self edge.
-- `tonari::Algorithm::experimental_tensor_core` enables opt-in FP16 WMMA Tensor Core screening backed by proven bounds and exact GPU refinement.
+- `SearchOptions::tensor_core = true` (`tensor_core=True` in Python) enables optional Tensor Core acceleration in both `FP32` and `FP64` modes across `auto`, `cell_list`, and `brute_force`, combining 2-term FP16 Ozaki/Dekker Tensor Core screening/emulation with proven bounds and exact GPU refinement.
 - `<tonari/mpi.hpp>` returns all edges for each source point to its supplying rank (including canonical edges under `half_list=true`) via `Plan<T>` (`search`, `search_device`, optional `gather` / `gather_device`), one-shot `neighbor_list` / `neighbor_list_device`, and whole-batch `distribute_batch` / `gather_batch` / `distribute_batch_device` / `gather_batch_device`.
 
 ## Python (3.12+)
@@ -100,11 +100,11 @@ uv run --locked --no-sync pytest -q
 bash scripts/check_native.sh cuda
 ```
 
-Run the example, GPU-resident benchmark suite (mixed `half_list`, `vectors=True`, end-to-end and Step 3 `gpu_search_ns` timing), or single-case comparison:
+Run the example, GPU-resident benchmark suite (mixed `half_list`, `vectors=True`, end-to-end and Step 3 `gpu_search_ns` timing; `--output` writes both JSON and a sibling fixed-format Markdown report, overridable via `--markdown-output`), or single-case comparison:
 
 ```sh
 uv run --locked --no-sync python -m examples.point_cloud
-uv run --locked --no-sync python -m benchmarks.suite --profile standard
+uv run --locked --no-sync python -m benchmarks.suite --profile standard --output .artifacts/bench_standard.json
 uv run --locked --no-sync pytest -q -m benchmark
 uv run --locked --no-sync python -m benchmarks.compare --points 32 --reference both
 ```

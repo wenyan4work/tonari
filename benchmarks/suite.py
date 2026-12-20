@@ -20,6 +20,7 @@ import json
 import math
 import platform
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from statistics import median, quantiles
@@ -39,6 +40,8 @@ from benchmarks.memory import (
     estimate_ckdtree_host_bytes,
     estimate_cloud_host_bytes,
     estimate_cuda_memory_bytes,
+    format_bytes,
+    gpu_device_info,
     is_oom_error,
 )
 from tests.support.ckdtree_reference import ckdtree_reference
@@ -79,9 +82,8 @@ class Scenario:
     vectors: bool = True
     distances: bool = False
     ordering: Literal["unspecified", "source", "lexicographic"] = "unspecified"
-    algorithm: Literal[
-        "auto", "brute_force", "cell_list", "experimental_tensor_core"
-    ] = "auto"
+    algorithm: Literal["auto", "brute_force", "cell_list"] = "auto"
+    tensor_core: bool = False
     quadratic: bool = False
     seed: int = 42
 
@@ -344,18 +346,56 @@ def build_scenarios(
             )
         )
     if include_tensor_core:
-        scenarios.append(
-            Scenario(
-                "algorithms",
-                f"experimental-tc-N{algo_n}",
-                algo_n,
-                CUBIC_CELL,
-                (False, False, False),
-                algorithm="experimental_tensor_core",
-                half_list=True,
-                quadratic=True,
-            )
+        scenarios.extend(
+            [
+                Scenario(
+                    "algorithms",
+                    f"cell-list-tc-fp64-N{algo_n}",
+                    algo_n,
+                    SKEW_CELL,
+                    (True, True, True),
+                    dtype="float64",
+                    algorithm="cell_list",
+                    tensor_core=True,
+                    half_list=False,
+                ),
+                Scenario(
+                    "algorithms",
+                    f"cell-list-tc-fp32-half-N{algo_n}",
+                    algo_n,
+                    SKEW_CELL,
+                    (True, True, True),
+                    dtype="float32",
+                    algorithm="cell_list",
+                    tensor_core=True,
+                    half_list=True,
+                ),
+                Scenario(
+                    "algorithms",
+                    f"nonperiodic-tc-N{algo_n}",
+                    algo_n,
+                    CUBIC_CELL,
+                    (False, False, False),
+                    algorithm="auto",
+                    tensor_core=True,
+                    half_list=True,
+                ),
+            ]
         )
+        if include_brute_force:
+            scenarios.append(
+                Scenario(
+                    "algorithms",
+                    f"brute-force-tc-N{algo_n}",
+                    algo_n,
+                    CUBIC_CELL,
+                    (False, False, False),
+                    algorithm="brute_force",
+                    tensor_core=True,
+                    half_list=True,
+                    quadratic=True,
+                )
+            )
     return scenarios
 
 
@@ -477,8 +517,8 @@ def _summary(samples: list[float], atoms: int, edges: int) -> dict:
         "status": "passed",
         "median_ms": med * 1e3,
         "iqr_ms": (q3 - q1) * 1e3,
-        "atoms_per_second": atoms / med if med > 0 else math.inf,
-        "edges_per_second": edges / med if med > 0 else math.inf,
+        "atoms_per_second": atoms / med if med > 0 else None,
+        "edges_per_second": edges / med if med > 0 else None,
     }
 
 
@@ -491,6 +531,7 @@ def run_suite(
     profile: Literal["quick", "standard", "full"] = "standard",
     groups: tuple[str, ...] | None = None,
     dtype: Literal["float32", "float64"] | None = None,
+    tensor_core: bool | None = None,
     device: int = 0,
     warmup: int = 1,
     repeats: int = 5,
@@ -507,6 +548,20 @@ def run_suite(
         scenarios = [s for s in scenarios if s.group in allowed]
     if dtype is not None:
         scenarios = [replace(s, dtype=dtype) for s in scenarios]
+    if tensor_core is not None:
+        scenarios = [replace(s, tensor_core=tensor_core) for s in scenarios]
+
+    initial_host_bytes = (
+        available_host_memory_bytes()
+        if host_memory_limit_bytes is None
+        else host_memory_limit_bytes
+    )
+    initial_gpu_bytes = (
+        available_gpu_memory_bytes(device)
+        if gpu_memory_limit_bytes is None
+        else gpu_memory_limit_bytes
+    )
+    gpu_info = gpu_device_info(device)
 
     rows: list[dict] = []
     all_passed = True
@@ -527,7 +582,12 @@ def run_suite(
             "distribution": scenario.distribution,
             "wrapped": scenario.wrap_periodic,
             "half_list": scenario.half_list,
+            "include_self": scenario.include_self,
+            "vectors": scenario.vectors,
+            "distances": scenario.distances,
+            "ordering": scenario.ordering,
             "algorithm": scenario.algorithm,
+            "tensor_core": scenario.tensor_core,
             "edges": None,
             "ckdtree": None,
             "results": {},
@@ -681,6 +741,7 @@ def run_suite(
                     cell=c,
                     pbc=m,
                     algorithm=sc.algorithm,
+                    tensor_core=sc.tensor_core,
                     half_list=sc.half_list,
                     include_self=sc.include_self,
                     vectors=sc.vectors,
@@ -740,10 +801,10 @@ def run_suite(
                 stats["step3_median_ms"] = s3_med * 1e3
                 stats["step3_iqr_ms"] = (s3_q3 - s3_q1) * 1e3
                 stats["step3_atoms_per_second"] = (
-                    scenario.points / s3_med if s3_med > 0 else math.inf
+                    scenario.points / s3_med if s3_med > 0 else None
                 )
                 stats["step3_edges_per_second"] = (
-                    len(out) / s3_med if s3_med > 0 else math.inf
+                    len(out) / s3_med if s3_med > 0 else None
                 )
             stats["diagnostics"] = {
                 field: getattr(out.diagnostics, field) for field in DIAGNOSTICS
@@ -752,7 +813,7 @@ def run_suite(
                 stats["speedup_vs_ckdtree"] = (
                     ref_stats["median_ms"] / stats["median_ms"]
                     if stats["median_ms"] > 0
-                    else math.inf
+                    else None
                 )
             if ref_keys is not None:
                 try:
@@ -779,6 +840,8 @@ def run_suite(
                         raise
                     stats["verified"] = None
                     stats["verify_oom"] = str(exc)
+                    if row_verified is True:
+                        row_verified = None
                 else:
                     passed_verify = bool(cmp["passed"]) and vec_ok
                     stats["verified"] = passed_verify
@@ -819,20 +882,31 @@ def run_suite(
     return {
         "profile": profile,
         "points_range": [MIN_SCALE_POINTS, MAX_SCALE_POINTS],
+        "timestamp_utc": datetime.now(UTC).isoformat(timespec="seconds"),
         "passed": all_passed,
         "oom_skipped": oom_skipped,
+        "summary": _summarize_rows(rows),
+        "config": {
+            "groups": list(groups) if groups else None,
+            "dtype_override": dtype,
+            "tensor_core_override": tensor_core,
+            "device": device,
+            "warmup": warmup,
+            "repeats": repeats,
+            "verify": verify,
+            "max_verify_points": max_verify_points,
+            "residency": "device",
+            "vectors": True,
+        },
         "platform": platform.platform(),
+        "hardware": {
+            "gpu_name": gpu_info["name"],
+            "gpu_total_bytes": gpu_info["total_memory_bytes"],
+            "gpu_driver_version": gpu_info["driver_version"],
+        },
         "memory": {
-            "host_available_bytes": (
-                available_host_memory_bytes()
-                if host_memory_limit_bytes is None
-                else host_memory_limit_bytes
-            ),
-            "gpu_available_bytes": (
-                available_gpu_memory_bytes(device)
-                if gpu_memory_limit_bytes is None
-                else gpu_memory_limit_bytes
-            ),
+            "host_available_bytes": initial_host_bytes,
+            "gpu_available_bytes": initial_gpu_bytes,
             "safety_fraction": memory_safety_fraction,
         },
         "versions": {
@@ -845,81 +919,580 @@ def run_suite(
     }
 
 
-def _format_cell(entry: dict | None, *, step3: bool = False) -> str:
-    if entry is None:
+MARKDOWN_RESULT_COLUMNS: tuple[tuple[str, Literal["left", "right"]], ...] = (
+    ("Scenario", "left"),
+    ("Dtype", "left"),
+    ("N", "right"),
+    ("PBC", "left"),
+    ("Cutoff", "right"),
+    ("Distribution", "left"),
+    ("Half", "left"),
+    ("Options", "left"),
+    ("Algorithm", "left"),
+    ("TC", "left"),
+    ("Edges", "right"),
+    ("CUDA e2e (ms)", "right"),
+    ("CUDA Step 3 (ms)", "right"),
+    ("e2e (M atoms/s)", "right"),
+    ("Step 3 (M atoms/s)", "right"),
+    ("Step 3 (M edges/s)", "right"),
+    ("cKDTree (ms)", "right"),
+    ("Speedup (e2e)", "right"),
+    ("Status", "left"),
+)
+
+MARKDOWN_DETAIL_COLUMNS: tuple[tuple[str, Literal["left", "right"]], ...] = (
+    ("Group", "left"),
+    ("Scenario", "left"),
+    ("Dtype", "left"),
+    ("N", "right"),
+    ("Component", "left"),
+    ("Status", "left"),
+    ("Detail", "left"),
+)
+
+
+def _summarize_rows(rows: list[dict]) -> dict[str, int]:
+    total = len(rows)
+    passed = 0
+    verified = 0
+    unverified = 0
+    oom = 0
+    failed = 0
+    for row in rows:
+        status = row.get("status")
+        if status == "failed":
+            failed += 1
+        elif status == "oom":
+            oom += 1
+        else:
+            passed += 1
+            if row.get("verified") is True:
+                verified += 1
+            else:
+                unverified += 1
+    return {
+        "total": total,
+        "passed": passed,
+        "verified": verified,
+        "unverified": unverified,
+        "oom": oom,
+        "failed": failed,
+    }
+
+
+def _escape_md_cell(text: str) -> str:
+    return " ".join(text.replace("|", "\\|").splitlines()).strip() or "-"
+
+
+def _format_markdown_grid(
+    columns: tuple[tuple[str, Literal["left", "right"]], ...],
+    rows: list[list[str]],
+) -> list[str]:
+    headers = [title for title, _ in columns]
+    alignments = [align for _, align in columns]
+    cleaned_rows = [[_escape_md_cell(cell) for cell in row] for row in rows]
+    widths = [
+        max(len(headers[i]), 3, *(len(row[i]) for row in cleaned_rows))
+        for i in range(len(columns))
+    ]
+
+    def _pad(text: str, width: int, align: Literal["left", "right"]) -> str:
+        return text.rjust(width) if align == "right" else text.ljust(width)
+
+    header_line = (
+        "| "
+        + " | ".join(
+            _pad(headers[i], widths[i], alignments[i]) for i in range(len(columns))
+        )
+        + " |"
+    )
+    sep_line = (
+        "| "
+        + " | ".join(
+            ("-" * (widths[i] - 1) + ":")
+            if alignments[i] == "right"
+            else (":" + "-" * (widths[i] - 1))
+            for i in range(len(columns))
+        )
+        + " |"
+    )
+    lines = [header_line, sep_line]
+    for row in cleaned_rows:
+        lines.append(
+            "| "
+            + " | ".join(
+                _pad(row[i], widths[i], alignments[i]) for i in range(len(columns))
+            )
+            + " |"
+        )
+    return lines
+
+
+def _format_int(value: int | None) -> str:
+    return "-" if value is None else f"{int(value):,}"
+
+
+def _format_float(value: float | None, *, decimals: int, suffix: str = "") -> str:
+    if value is None:
         return "-"
-    if entry.get("status") == "oom":
-        kind = entry.get("oom_kind")
-        return f"OOM ({kind})" if kind else "OOM"
-    if step3:
-        s3 = entry.get("step3_median_ms")
-        return "-" if s3 is None else f"{s3:.2f} ms"
-    ms = entry["median_ms"]
-    mark = "" if entry.get("verified", True) is not False else " FAIL"
-    return f"{ms:.2f} ms{mark}"
+    num = float(value)
+    if not math.isfinite(num):
+        return f"inf{suffix}" if num > 0 else "-"
+    return f"{num:,.{decimals}f}{suffix}"
+
+
+def _format_millions(value: float | None) -> str:
+    if value is None:
+        return "-"
+    num = float(value)
+    if not math.isfinite(num):
+        return "inf" if num > 0 else "-"
+    return f"{num / 1e6:,.1f}"
+
+
+def _format_pbc(pbc: list[bool] | tuple[bool, ...] | None) -> str:
+    if pbc is None:
+        return "-"
+    flags = [bool(flag) for flag in pbc]
+    count = sum(flags)
+    if flags == [False, False, False]:
+        return "0P"
+    if flags == [True, False, False]:
+        return "1P"
+    if flags == [True, True, False]:
+        return "2P"
+    if flags == [True, True, True]:
+        return "3P"
+    axes = "".join(axis for axis, flag in zip("xyz", flags, strict=False) if flag)
+    return f"{count}P({axes})"
+
+
+def _format_distribution(row: dict) -> str:
+    dist = str(row.get("distribution", "-"))
+    if row.get("wrapped") is False:
+        return f"{dist} (unwrapped)"
+    return dist
+
+
+def _format_options(row: dict) -> str:
+    parts: list[str] = []
+    if row.get("vectors", True):
+        parts.append("vec")
+    if row.get("distances", False):
+        parts.append("dist")
+    if row.get("include_self", False):
+        parts.append("self")
+    ordering = row.get("ordering", "unspecified")
+    if ordering == "lexicographic":
+        parts.append("lex")
+    elif ordering == "source":
+        parts.append("src")
+    elif ordering not in (None, "unspecified"):
+        parts.append(str(ordering))
+    return ",".join(parts) if parts else "-"
+
+
+def _format_oom_status(entry: dict) -> str:
+    kind = entry.get("oom_kind")
+    return f"OOM ({kind})" if kind else "OOM"
+
+
+def _format_row_status(row: dict, cuda: dict | None) -> str:
+    if cuda is None:
+        return str(row.get("status", "-"))
+    if cuda.get("status") == "oom":
+        return _format_oom_status(cuda)
+    if (
+        cuda.get("status") == "failed"
+        or row.get("verified") is False
+        or cuda.get("verified") is False
+    ):
+        return "FAIL"
+    if row.get("verified") is True or cuda.get("verified") is True:
+        return "verified"
+    return "unverified"
+
+
+def _format_mismatch_detail(mismatch: object) -> str:
+    if not isinstance(mismatch, dict):
+        return "verification mismatch"
+    if "vector_max_error" in mismatch:
+        err = mismatch["vector_max_error"]
+        return f"vector_max_error={float(err):.3e}"
+    summary_parts: list[str] = []
+    for key in (
+        "missing",
+        "extra",
+        "duplicates",
+        "actual_count",
+        "expected_count",
+    ):
+        if key in mismatch:
+            value = mismatch[key]
+            if isinstance(value, list):
+                summary_parts.append(f"{key}={len(value)}")
+            else:
+                summary_parts.append(f"{key}={value}")
+    if summary_parts:
+        return ", ".join(summary_parts)
+    return str(mismatch)
+
+
+def _format_result_row(row: dict) -> list[str]:
+    cuda = row.get("results", {}).get("cuda")
+    ck = row.get("ckdtree")
+
+    cuda_ran = (
+        cuda is not None
+        and cuda.get("status") != "oom"
+        and cuda.get("median_ms") is not None
+    )
+    e2e_ms = _format_float(cuda.get("median_ms"), decimals=3) if cuda_ran else "-"
+    step3_ms = (
+        _format_float(cuda.get("step3_median_ms"), decimals=3) if cuda_ran else "-"
+    )
+    e2e_atoms = _format_millions(cuda.get("atoms_per_second")) if cuda_ran else "-"
+    step3_atoms = (
+        _format_millions(cuda.get("step3_atoms_per_second")) if cuda_ran else "-"
+    )
+    step3_edges = (
+        _format_millions(cuda.get("step3_edges_per_second")) if cuda_ran else "-"
+    )
+
+    if ck is None:
+        ck_text = "-"
+    elif ck.get("status") == "oom":
+        ck_text = _format_oom_status(ck)
+    else:
+        ck_text = _format_float(ck.get("median_ms"), decimals=2)
+
+    speedup = None
+    if cuda_ran:
+        speedup = cuda.get("speedup_vs_ckdtree")
+        if (
+            speedup is None
+            and ck is not None
+            and ck.get("status") != "oom"
+            and ck.get("median_ms") is not None
+            and cuda["median_ms"] > 0
+        ):
+            speedup = ck["median_ms"] / cuda["median_ms"]
+    speedup_text = _format_float(speedup, decimals=2, suffix="x")
+
+    return [
+        str(row.get("name", "-")),
+        str(row.get("dtype", "-")),
+        _format_int(row.get("points")),
+        _format_pbc(row.get("pbc")),
+        _format_float(row.get("cutoff"), decimals=2),
+        _format_distribution(row),
+        "yes" if row.get("half_list") else "no",
+        _format_options(row),
+        str(row.get("algorithm", "-")),
+        "yes" if row.get("tensor_core") else "no",
+        _format_int(row.get("edges")),
+        e2e_ms,
+        step3_ms,
+        e2e_atoms,
+        step3_atoms,
+        step3_edges,
+        ck_text,
+        speedup_text,
+        _format_row_status(row, cuda),
+    ]
+
+
+def _collect_detail_rows(report: dict) -> list[list[str]]:
+    details: list[list[str]] = []
+    for row in report.get("rows", []):
+        group = str(row.get("group", "-"))
+        name = str(row.get("name", "-"))
+        dtype = str(row.get("dtype", "-"))
+        points = _format_int(row.get("points"))
+        cuda = row.get("results", {}).get("cuda")
+        ck = row.get("ckdtree")
+
+        cuda_oom = cuda is not None and cuda.get("status") == "oom"
+        ck_oom = ck is not None and ck.get("status") == "oom"
+        same_oom = (
+            cuda_oom
+            and ck_oom
+            and cuda.get("oom_kind") == ck.get("oom_kind")
+            and cuda.get("oom_reason") == ck.get("oom_reason")
+        )
+
+        if same_oom:
+            details.append(
+                [
+                    group,
+                    name,
+                    dtype,
+                    points,
+                    "cuda, ckdtree",
+                    _format_oom_status(cuda),
+                    str(cuda.get("oom_reason") or "out of memory"),
+                ]
+            )
+            continue
+
+        if cuda_oom:
+            details.append(
+                [
+                    group,
+                    name,
+                    dtype,
+                    points,
+                    "cuda",
+                    _format_oom_status(cuda),
+                    str(cuda.get("oom_reason") or "out of memory"),
+                ]
+            )
+        elif cuda is not None and (
+            cuda.get("status") == "failed"
+            or row.get("verified") is False
+            or cuda.get("verified") is False
+        ):
+            details.append(
+                [
+                    group,
+                    name,
+                    dtype,
+                    points,
+                    "cuda",
+                    "FAIL",
+                    _format_mismatch_detail(cuda.get("mismatch")),
+                ]
+            )
+
+        if cuda is not None and cuda.get("verify_oom"):
+            details.append(
+                [
+                    group,
+                    name,
+                    dtype,
+                    points,
+                    "verify",
+                    "OOM (host)",
+                    str(cuda["verify_oom"]),
+                ]
+            )
+
+        if ck_oom:
+            details.append(
+                [
+                    group,
+                    name,
+                    dtype,
+                    points,
+                    "ckdtree",
+                    _format_oom_status(ck),
+                    str(ck.get("oom_reason") or "out of memory"),
+                ]
+            )
+    return details
 
 
 def format_markdown_table(report: dict) -> str:
-    """Format a suite report as compact Markdown tables grouped by dimension."""
-    lines: list[str] = []
-    seen_groups: list[str] = []
-    for row in report["rows"]:
-        if row["group"] not in seen_groups:
-            seen_groups.append(row["group"])
+    """Format benchmark result rows as fixed-column Markdown tables grouped by dimension."""
+    rows = report.get("rows", [])
+    if not rows:
+        return "No benchmark cases were run.\n"
 
-    for group in seen_groups:
-        group_rows = [r for r in report["rows"] if r["group"] == group]
-        labels: list[str] = []
-        for r in group_rows:
-            for k in r["results"]:
-                if k not in labels:
-                    labels.append(k)
-        has_cuda = "cuda" in labels
-        has_ck = any(r["ckdtree"] is not None for r in group_rows)
+    seen_groups: list[str] = []
+    for row in rows:
+        group = row["group"]
+        if group not in seen_groups:
+            seen_groups.append(group)
+
+    lines: list[str] = []
+    for idx, group in enumerate(seen_groups):
+        if idx > 0:
+            lines.append("")
+        group_rows = [r for r in rows if r["group"] == group]
         lines.append(f"### {group}")
-        col_headers: list[str] = []
-        for label in labels:
-            if label == "cuda":
-                col_headers.extend(["cuda (e2e)", "cuda (step3)"])
-            else:
-                col_headers.append(label)
-        header = ["Scenario", "N", "Half", "Edges", *col_headers]
-        if has_ck:
-            header.append("cKDTree (1T)")
-            header.append("Best speedup")
-        lines.append("| " + " | ".join(header) + " |")
-        lines.append("| " + " | ".join(["---"] * len(header)) + " |")
-        for r in group_rows:
-            edges_text = "-" if r["edges"] is None else str(r["edges"])
-            half_text = "yes" if r.get("half_list") else "no"
-            cells = [r["name"], str(r["points"]), half_text, edges_text]
-            best_ms = math.inf
-            for label in labels:
-                entry = r["results"].get(label)
-                cells.append(_format_cell(entry))
-                if label == "cuda" and has_cuda:
-                    cells.append(_format_cell(entry, step3=True))
-                if (
-                    entry is not None
-                    and entry.get("status") != "oom"
-                    and entry.get("median_ms") is not None
-                ):
-                    best_ms = min(best_ms, entry["median_ms"])
-            if has_ck:
-                ck = r["ckdtree"]
-                cells.append(_format_cell(ck))
-                if (
-                    ck is not None
-                    and ck.get("status") != "oom"
-                    and ck.get("median_ms") is not None
-                    and best_ms < math.inf
-                ):
-                    cells.append(f"{ck['median_ms'] / best_ms:.2f}x")
-                else:
-                    cells.append("-")
-            lines.append("| " + " | ".join(cells) + " |")
         lines.append("")
-    return "\n".join(lines)
+        table_rows = [_format_result_row(r) for r in group_rows]
+        lines.extend(_format_markdown_grid(MARKDOWN_RESULT_COLUMNS, table_rows))
+    return "\n".join(lines) + "\n"
+
+
+def format_markdown_report(report: dict) -> str:
+    """Format a complete, fixed-format human-readable Markdown benchmark report."""
+    config = report.get("config") or {}
+    memory = report.get("memory") or {}
+    versions = report.get("versions") or {}
+    hardware = report.get("hardware") or {}
+    summary = _summarize_rows(report.get("rows", []))
+
+    dtype_override = config.get("dtype_override")
+    precision_text = (
+        str(dtype_override) if dtype_override is not None else "scenario defaults"
+    )
+    tc_override = config.get("tensor_core_override")
+    tc_text = (
+        ("enabled" if tc_override else "disabled")
+        if tc_override is not None
+        else "scenario defaults"
+    )
+
+    if "verify" not in config:
+        verify_text = "-"
+    elif not config["verify"]:
+        verify_text = "disabled"
+    elif config.get("max_verify_points") is not None:
+        verify_text = f"enabled (max N = {_format_int(config['max_verify_points'])})"
+    else:
+        verify_text = "enabled (all N)"
+
+    if "warmup" in config and "repeats" in config:
+        timing_text = f"warmup={config['warmup']}, repeats={config['repeats']}"
+    else:
+        timing_text = "-"
+
+    points_range = report.get("points_range")
+    if isinstance(points_range, list | tuple) and len(points_range) == 2:
+        range_text = f"{_format_int(points_range[0])} .. {_format_int(points_range[1])}"
+    else:
+        range_text = "-"
+
+    device_idx = config.get("device", 0)
+    gpu_parts: list[str] = []
+    if hardware.get("gpu_name"):
+        gpu_parts.append(str(hardware["gpu_name"]))
+    if hardware.get("gpu_total_bytes") is not None:
+        gpu_parts.append(format_bytes(int(hardware["gpu_total_bytes"])))
+    if hardware.get("gpu_driver_version"):
+        gpu_parts.append(f"driver {hardware['gpu_driver_version']}")
+    device_text = (
+        f"{device_idx} ({', '.join(gpu_parts)})" if gpu_parts else str(device_idx)
+    )
+
+    host_avail = memory.get("host_available_bytes")
+    gpu_avail = memory.get("gpu_available_bytes")
+    safety = memory.get("safety_fraction")
+    host_str = format_bytes(int(host_avail)) if host_avail is not None else "unknown"
+    gpu_str = format_bytes(int(gpu_avail)) if gpu_avail is not None else "unknown"
+    safety_str = f"{round(float(safety) * 100)}%" if safety is not None else "-"
+    memory_text = f"host={host_str}, gpu={gpu_str} (safety={safety_str})"
+
+    version_parts = [
+        f"{pkg}={versions[pkg]}"
+        for pkg in ("tonari", "python", "numpy", "scipy")
+        if versions.get(pkg) is not None
+    ]
+    versions_text = ", ".join(version_parts) if version_parts else "-"
+
+    metadata_rows = [
+        ["Profile", str(report.get("profile", "-"))],
+        ["Overall Status", "PASSED" if report.get("passed") else "FAILED"],
+        ["Timestamp (UTC)", str(report.get("timestamp_utc") or "-")],
+        ["Precision Override", precision_text],
+        ["Tensor Core Override", tc_text],
+        [
+            "Residency",
+            "device (GPU-resident; e2e = H2D + search + D2H, Step 3 = gpu_search_ns)",
+        ],
+        ["Vectors", "enabled" if config.get("vectors", True) else "disabled"],
+        ["Timing", timing_text],
+        ["Verification", verify_text],
+        ["Points Range", range_text],
+        ["Device", device_text],
+        ["Platform", str(report.get("platform") or "-")],
+        ["Memory Headroom", memory_text],
+        ["Versions", versions_text],
+    ]
+
+    summary_columns: tuple[tuple[str, Literal["left", "right"]], ...] = (
+        ("Total Cases", "right"),
+        ("Passed", "right"),
+        ("Verified", "right"),
+        ("Unverified", "right"),
+        ("OOM Skipped", "right"),
+        ("Failed", "right"),
+    )
+    summary_rows = [
+        [
+            _format_int(summary["total"]),
+            _format_int(summary["passed"]),
+            _format_int(summary["verified"]),
+            _format_int(summary["unverified"]),
+            _format_int(summary["oom"]),
+            _format_int(summary["failed"]),
+        ]
+    ]
+
+    lines: list[str] = [
+        "# Tonari Benchmark Suite Report",
+        "",
+        "## Run Metadata",
+        "",
+        *_format_markdown_grid(
+            (("Field", "left"), ("Value", "left")),
+            metadata_rows,
+        ),
+        "",
+        "## Summary",
+        "",
+        *_format_markdown_grid(summary_columns, summary_rows),
+        "",
+        "## Benchmark Results",
+        "",
+        format_markdown_table(report).rstrip("\n"),
+        "",
+        "## OOM and Failure Details",
+        "",
+    ]
+
+    detail_rows = _collect_detail_rows(report)
+    if detail_rows:
+        lines.extend(_format_markdown_grid(MARKDOWN_DETAIL_COLUMNS, detail_rows))
+    else:
+        lines.append("None.")
+
+    return "\n".join(lines) + "\n"
+
+
+def default_markdown_output_path(json_path: Path) -> Path:
+    """Return the companion fixed-format Markdown path for a JSON report path."""
+    if json_path.suffix.lower() == ".md":
+        return json_path.with_name(f"{json_path.stem}.report.md")
+    return json_path.with_suffix(".md")
+
+
+def write_report_files(
+    report: dict,
+    *,
+    json_path: Path | None = None,
+    markdown_path: Path | None = None,
+) -> tuple[Path | None, Path | None]:
+    """Write JSON and/or fixed-format Markdown reports and return written paths.
+
+    When ``json_path`` is set without an explicit ``markdown_path``, a sibling
+    fixed-format Markdown file is written automatically.
+    """
+    resolved_md = (
+        markdown_path
+        if markdown_path is not None
+        else (
+            default_markdown_output_path(json_path) if json_path is not None else None
+        )
+    )
+    if (
+        json_path is not None
+        and resolved_md is not None
+        and json_path.resolve() == resolved_md.resolve()
+    ):
+        raise ValueError("markdown output path must differ from JSON output path")
+    if json_path is not None:
+        json_path.parent.mkdir(parents=True, exist_ok=True)
+        json_path.write_text(
+            json.dumps(report, indent=2, allow_nan=False) + "\n", encoding="utf-8"
+        )
+    if resolved_md is not None:
+        resolved_md.parent.mkdir(parents=True, exist_ok=True)
+        resolved_md.write_text(format_markdown_report(report), encoding="utf-8")
+    return json_path, resolved_md
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -932,6 +1505,11 @@ def main(argv: list[str] | None = None) -> int:
         "--dtype",
         choices=("float32", "float64"),
         help="override dtype for all scenarios (default: scenario defaults)",
+    )
+    parser.add_argument(
+        "--tensor-core",
+        action="store_true",
+        help="enable Tensor Core mode across all scenarios",
     )
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--warmup", type=int, default=1)
@@ -952,8 +1530,27 @@ def main(argv: list[str] | None = None) -> int:
         type=float,
         help="override detected GPU memory limit in GiB (for OOM testing)",
     )
-    parser.add_argument("--output", type=Path, help="write JSON report to file")
+    parser.add_argument(
+        "--output",
+        type=Path,
+        help=(
+            "write JSON report to file and automatically write a sibling "
+            "fixed-format Markdown report (override path with --markdown-output)"
+        ),
+    )
+    parser.add_argument(
+        "--markdown-output",
+        type=Path,
+        help="write fixed-format Markdown report to file",
+    )
     args = parser.parse_args(argv)
+
+    if (
+        args.output is not None
+        and args.markdown_output is not None
+        and args.output.resolve() == args.markdown_output.resolve()
+    ):
+        parser.error("--markdown-output must differ from --output")
 
     host_limit = (
         int(args.host_memory_gib * (1024**3))
@@ -970,6 +1567,7 @@ def main(argv: list[str] | None = None) -> int:
         profile=args.profile,
         groups=tuple(args.groups) if args.groups else None,
         dtype=args.dtype,
+        tensor_core=True if args.tensor_core else None,
         device=args.device,
         warmup=args.warmup,
         repeats=args.repeats,
@@ -978,10 +1576,12 @@ def main(argv: list[str] | None = None) -> int:
         host_memory_limit_bytes=host_limit,
         gpu_memory_limit_bytes=gpu_limit,
     )
-    if args.output is not None:
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    print(format_markdown_table(report))
+    write_report_files(
+        report,
+        json_path=args.output,
+        markdown_path=args.markdown_output,
+    )
+    print(format_markdown_report(report), end="")
     return 0 if report["passed"] else 1
 
 

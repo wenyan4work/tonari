@@ -21,14 +21,16 @@ FROZEN = [
 
 
 @pytest.mark.parametrize("algorithm", ["brute_force", "cell_list"])
+@pytest.mark.parametrize("tensor_core", [False, True])
 @pytest.mark.parametrize("case", FROZEN, ids=lambda case: case.id)
-def test_frozen_atom_image_keys(case, algorithm):
+def test_frozen_atom_image_keys(case, algorithm, tensor_core):
     result = neighbor_list(
         case.positions,
         case.cutoff,
         cell=case.cell,
         pbc=case.pbc,
         algorithm=algorithm,
+        tensor_core=tensor_core,
         ordering="lexicographic",
     )
     rows = list(
@@ -117,6 +119,8 @@ def test_empty_batch_and_requested_empty_outputs(resident):
         ({"pbc": [True, False, False]}, "requires a cell"),
         ({"pbc": [256, 0, 0]}, "zero or one"),
         ({"algorithm": "bogus"}, "algorithm"),
+        ({"algorithm": "experimental_tensor_core"}, "algorithm"),
+        ({"tensor_core": "yes"}, "tensor_core"),
         ({"ordering": "bogus"}, "ordering"),
         ({"device": -1}, "nonnegative CUDA device"),
     ],

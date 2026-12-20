@@ -1937,6 +1937,7 @@ inline bool build_fp32_screen_params(double max_err, double max_mag, double cuto
 }
 
 #include "gpu_quadratic.cuh"
+#include "gpu_tensor_core.cuh"
 
 // Returns true if handled completely on GPU; sets gpu_sorted=true when the
 // requested ordering has already been applied on GPU.
@@ -1968,11 +1969,7 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         }
     }
     const bool periodic = active_mask != 0U;
-    const bool quadratic_algo = options.algorithm == Algorithm::brute_force ||
-                                options.algorithm == Algorithm::experimental_tensor_core;
-    if (options.algorithm == Algorithm::experimental_tensor_core && periodic) {
-        return false;
-    }
+    const bool quadratic_algo = options.algorithm == Algorithm::brute_force;
     for (int i = 0; i < 9; ++i) {
         if (std::abs(cell[i]) > kSafeLimit) {
             return false;
@@ -2248,6 +2245,13 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                 <<<atom_blocks, kBlock, 0, stream>>>(d_pos_ptr, static_cast<int64_t>(count), g,
                                                      d_cell_cursor.data(), d_sorted_fmid.data());
             check(cudaGetLastError(), "launch CUDA 0P cell scatter");
+        }
+
+        if (options.tensor_core) {
+            return try_run_tc_brick_cell_list<T, false>(
+                d_pos_ptr, d_sorted_fmid.data(), nullptr, nullptr, d_cell_start.data(), count,
+                static_cast<int64_t>(count), 1, 0, max_err_0p, r_pad_f, g, cell, offset, options,
+                single_batch, storage, stream, step3_timer, sink, gpu_sorted);
         }
 
         sink.diagnostics().images += 1ULL;
@@ -2534,6 +2538,9 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     if (options.algorithm == Algorithm::brute_force ||
         (options.algorithm == Algorithm::automatic &&
          !choose_cells(options, count, est_periodic_nodes))) {
+        if (options.tensor_core) {
+            return false;
+        }
         const int64_t bf_max_shift = std::max({upper[0], upper[1], upper[2]}) +
                                      2LL * static_cast<int64_t>(wrap_summary.max_abs_wrap);
         if (try_run_gpu_brute_force_periodic<T>(d_pos_ptr, d_w_f4.data(), d_wraps4.data(), count,
@@ -2548,7 +2555,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     }
 
     const size_t boundary_count = static_cast<size_t>(std::max(0, wrap_summary.boundary_count));
-    const bool use_split_core_halo = split_ok && boundary_count <= count / 2U;
+    const bool use_split_core_halo =
+        !options.tensor_core && split_ok && boundary_count <= count / 2U;
 
     // =========================================================================
     // FAST PATH 2: SPLIT CORE-HALO PERIODIC
@@ -3041,6 +3049,15 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         return false;
     }
 
+    const int64_t max_shift_est = std::max({upper[0], upper[1], upper[2]}) +
+                                  2LL * static_cast<int64_t>(wrap_summary.max_abs_wrap);
+    if (options.tensor_core) {
+        return try_run_tc_brick_cell_list<T, true>(
+            d_pos_ptr, d_sorted_fmid.data(), d_sorted_pub_img.data(), d_zero_ords.data(),
+            d_cell_start.data(), count, node_count, image_count, max_shift_est, max_err, r_pad_f, g,
+            cell, offset, options, single_batch, storage, stream, step3_timer, sink, gpu_sorted);
+    }
+
     sink.diagnostics().images += static_cast<uint64_t>(image_count);
     sink.diagnostics().target_nodes =
         std::max<uint64_t>(sink.diagnostics().target_nodes, static_cast<uint64_t>(node_count));
@@ -3089,8 +3106,6 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     size_t batch_size = std::min<size_t>(count, 4'194'304U);
     size_t first = 0;
     bool reserved_estimate = false;
-    const int64_t max_shift_est = std::max({upper[0], upper[1], upper[2]}) +
-                                  2LL * static_cast<int64_t>(wrap_summary.max_abs_wrap);
     while (first < count) {
         step3_timer.begin(stream);
         const size_t n = std::min(batch_size, count - first);

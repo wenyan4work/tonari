@@ -25,7 +25,7 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-enum class Algorithm : std::uint8_t { automatic, brute_force, cell_list, experimental_tensor_core };
+enum class Algorithm : std::uint8_t { automatic, brute_force, cell_list };
 enum class Ordering : std::uint8_t { unspecified, source, lexicographic };
 struct SearchBudget {
     std::int64_t images = 1LL << 24;
@@ -35,6 +35,7 @@ struct SearchBudget {
 struct SearchOptions {
     double cutoff{};
     Algorithm algorithm = Algorithm::automatic;
+    bool tensor_core{};
     bool half_list{}, include_self{}, vectors{}, distances{};
     Ordering ordering = Ordering::unspecified;
     SearchBudget budget{};

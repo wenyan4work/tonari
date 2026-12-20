@@ -130,9 +130,8 @@ def neighbor_list(
     pbc: ArrayLike | None = None,
     batch_ptr: ArrayLike | None = None,
     device: int | None = None,
-    algorithm: Literal[
-        "auto", "brute_force", "cell_list", "experimental_tensor_core"
-    ] = "auto",
+    algorithm: Literal["auto", "brute_force", "cell_list"] = "auto",
+    tensor_core: bool = False,
     ordering: Literal["unspecified", "source", "lexicographic"] = "unspecified",
     half_list: bool = False,
     include_self: bool = False,
@@ -145,8 +144,9 @@ def neighbor_list(
     Supply an (N, 3) array of Cartesian positions. Float32 selects FP32 mode
     (FP32 inputs and FP32-accurate neighbor results) and float64 selects FP64
     mode (FP64 inputs and FP64-accurate neighbor results); internal arithmetic
-    may use arbitrary precision or emulation while preserving exact ``<``
-    membership on the represented inputs. Integral host positions promote to
+    may use arbitrary precision, emulation, or optional Tensor Core
+    acceleration (``tensor_core=True``) while preserving exact ``<`` membership
+    on the represented inputs. Integral host positions promote to
     float64 when exactly representable. For one structure, cell and pbc have
     shapes (3, 3) and (3,). For a batch, pass B+1 atom offsets and metadata
     with a leading dimension B. Floating cell arrays must match the positions
@@ -241,10 +241,10 @@ def neighbor_list(
         raise InputError("device must be a nonnegative CUDA device index")
 
     if algorithm not in _ALGORITHMS:
-        raise InputError(
-            "algorithm must be 'auto', 'brute_force', 'cell_list', "
-            "or 'experimental_tensor_core'"
-        )
+        raise InputError("algorithm must be 'auto', 'brute_force', or 'cell_list'")
+    if not isinstance(tensor_core, bool | np.bool_):
+        raise InputError("tensor_core must be a boolean")
+    use_tensor_core = bool(tensor_core)
     if ordering not in _ORDERINGS:
         raise InputError("ordering must be 'unspecified', 'source', or 'lexicographic'")
 
@@ -258,6 +258,7 @@ def neighbor_list(
                 flags,
                 cutoff_value,
                 _ALGORITHMS[algorithm],
+                use_tensor_core,
                 half_list,
                 include_self,
                 vectors,
@@ -279,6 +280,7 @@ def neighbor_list(
             flags,
             cutoff_value,
             _ALGORITHMS[algorithm],
+            use_tensor_core,
             half_list,
             include_self,
             vectors,

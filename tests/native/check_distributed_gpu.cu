@@ -618,7 +618,8 @@ template <Coordinate T> void test_precision_suite(cudaStream_t stream) {
         }
     }
 
-    // Explicit check of all three Ordering modes with vectors/distances toggled off too.
+    // Explicit check of all three Ordering modes with vectors/distances toggled off too,
+    // plus optional Tensor Core acceleration across distributed shards.
     {
         std::vector<std::vector<T>> rpos;
         std::vector<std::vector<std::int64_t>> rids;
@@ -631,6 +632,18 @@ template <Coordinate T> void test_precision_suite(cudaStream_t stream) {
             opt.distances = false;
             opt.ordering = ord;
             verify_simulated_mpi_case<T>(rpos, rids, skew_cell, {1, 1, 1}, opt, false, stream,
+                                         false, true);
+        }
+        for (const bool half : {false, true}) {
+            SearchOptions tc_opt;
+            tc_opt.cutoff = 2.4;
+            tc_opt.algorithm = Algorithm::cell_list;
+            tc_opt.tensor_core = true;
+            tc_opt.half_list = half;
+            tc_opt.vectors = true;
+            tc_opt.distances = true;
+            tc_opt.ordering = Ordering::lexicographic;
+            verify_simulated_mpi_case<T>(rpos, rids, skew_cell, {1, 1, 1}, tc_opt, false, stream,
                                          false, true);
         }
     }

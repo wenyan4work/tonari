@@ -128,12 +128,12 @@ template <class U> PyDeviceArray upload_to_device(const Array<U>& array, int dev
 template <tonari::Coordinate T>
 py::tuple search_host(const Array<T>& positions, const Array<std::int64_t>& offsets,
                       const Array<T>& cells, const Array<std::uint8_t>& pbc, double cutoff,
-                      tonari::Algorithm algorithm, bool half_list, bool include_self, bool vectors,
-                      bool distances, tonari::Ordering ordering, tonari::SearchBudget budget,
-                      int cuda_device) {
+                      tonari::Algorithm algorithm, bool tensor_core, bool half_list,
+                      bool include_self, bool vectors, bool distances, tonari::Ordering ordering,
+                      tonari::SearchBudget budget, int cuda_device) {
     const tonari::BatchView<T> batch{view(positions), view(offsets), view(cells), view(pbc)};
-    const tonari::SearchOptions options{cutoff,  algorithm, half_list, include_self,
-                                        vectors, distances, ordering,  budget};
+    const tonari::SearchOptions options{cutoff,  algorithm, tensor_core, half_list, include_self,
+                                        vectors, distances, ordering,    budget};
     tonari::cuda_detail::SoaNeighborList<T> soa;
     {
         py::gil_scoped_release release;
@@ -162,14 +162,14 @@ template <tonari::Coordinate T>
 py::tuple search_device(std::uintptr_t pos_ptr, std::size_t n_atoms,
                         const Array<std::int64_t>& offsets, const Array<T>& cells,
                         const Array<std::uint8_t>& pbc, double cutoff, tonari::Algorithm algorithm,
-                        bool half_list, bool include_self, bool vectors, bool distances,
-                        tonari::Ordering ordering, tonari::SearchBudget budget, int cuda_device,
-                        std::uintptr_t stream_ptr) {
+                        bool tensor_core, bool half_list, bool include_self, bool vectors,
+                        bool distances, tonari::Ordering ordering, tonari::SearchBudget budget,
+                        int cuda_device, std::uintptr_t stream_ptr) {
     const auto* dev_pos = reinterpret_cast<const T*>(pos_ptr);
     const tonari::BatchView<T> batch{std::span<const T>(dev_pos, 3U * n_atoms), view(offsets),
                                      view(cells), view(pbc)};
-    const tonari::SearchOptions options{cutoff,  algorithm, half_list, include_self,
-                                        vectors, distances, ordering,  budget};
+    const tonari::SearchOptions options{cutoff,  algorithm, tensor_core, half_list, include_self,
+                                        vectors, distances, ordering,    budget};
     auto* stream = reinterpret_cast<cudaStream_t>(stream_ptr);
     tonari::DeviceNeighborList<T> res;
     {
@@ -197,17 +197,18 @@ py::tuple search_device(std::uintptr_t pos_ptr, std::size_t n_atoms,
 }
 
 template <tonari::Coordinate T> void bind_search(py::module_& module) {
-    module.def(
-        "search", &search_host<T>, py::arg("positions").noconvert(), py::arg("offsets").noconvert(),
-        py::arg("cells").noconvert(), py::arg("pbc").noconvert(), py::arg("cutoff"),
-        py::arg("algorithm"), py::arg("half_list"), py::arg("include_self"), py::arg("vectors"),
-        py::arg("distances"), py::arg("ordering"), py::arg("budget"), py::arg("cuda_device"));
+    module.def("search", &search_host<T>, py::arg("positions").noconvert(),
+               py::arg("offsets").noconvert(), py::arg("cells").noconvert(),
+               py::arg("pbc").noconvert(), py::arg("cutoff"), py::arg("algorithm"),
+               py::arg("tensor_core"), py::arg("half_list"), py::arg("include_self"),
+               py::arg("vectors"), py::arg("distances"), py::arg("ordering"), py::arg("budget"),
+               py::arg("cuda_device"));
     module.def("search_device", &search_device<T>, py::arg("pos_ptr"), py::arg("n_atoms"),
                py::arg("offsets").noconvert(), py::arg("cells").noconvert(),
                py::arg("pbc").noconvert(), py::arg("cutoff"), py::arg("algorithm"),
-               py::arg("half_list"), py::arg("include_self"), py::arg("vectors"),
-               py::arg("distances"), py::arg("ordering"), py::arg("budget"), py::arg("cuda_device"),
-               py::arg("stream_ptr") = std::uintptr_t{0});
+               py::arg("tensor_core"), py::arg("half_list"), py::arg("include_self"),
+               py::arg("vectors"), py::arg("distances"), py::arg("ordering"), py::arg("budget"),
+               py::arg("cuda_device"), py::arg("stream_ptr") = std::uintptr_t{0});
 }
 
 } // namespace
@@ -242,8 +243,7 @@ PYBIND11_MODULE(_native, module) {
     py::enum_<tonari::Algorithm>(module, "Algorithm")
         .value("auto", tonari::Algorithm::automatic)
         .value("brute_force", tonari::Algorithm::brute_force)
-        .value("cell_list", tonari::Algorithm::cell_list)
-        .value("experimental_tensor_core", tonari::Algorithm::experimental_tensor_core);
+        .value("cell_list", tonari::Algorithm::cell_list);
     py::enum_<tonari::Ordering>(module, "Ordering")
         .value("unspecified", tonari::Ordering::unspecified)
         .value("source", tonari::Ordering::source)

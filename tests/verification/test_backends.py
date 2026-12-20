@@ -61,11 +61,12 @@ def _check_geometry(case: FrozenCase, result: NeighborList) -> None:
         assert abs(float(result.distances[row]) - expected_dist) <= dist_tol
 
 
-@pytest.mark.parametrize(
-    "algorithm", ["brute_force", "cell_list", "auto", "experimental_tensor_core"]
-)
+@pytest.mark.parametrize("algorithm", ["brute_force", "cell_list", "auto"])
+@pytest.mark.parametrize("tensor_core", [False, True])
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case.id)
-def test_cuda_matches_all_frozen_cases(case: FrozenCase, algorithm: str) -> None:
+def test_cuda_matches_all_frozen_cases(
+    case: FrozenCase, algorithm: str, tensor_core: bool
+) -> None:
     request_geometry = case.id.startswith(("PIMG-005", "PIMG-006", "filter-"))
     result = neighbor_list(
         case.positions,
@@ -73,6 +74,7 @@ def test_cuda_matches_all_frozen_cases(case: FrozenCase, algorithm: str) -> None
         cell=case.cell,
         pbc=case.pbc,
         algorithm=algorithm,
+        tensor_core=tensor_core,
         ordering="lexicographic",
         vectors=request_geometry,
         distances=request_geometry,
@@ -80,8 +82,9 @@ def test_cuda_matches_all_frozen_cases(case: FrozenCase, algorithm: str) -> None
     observed = _rows(result)
     assert len(observed) == len(set(observed)), f"duplicate keys in {case.id}"
     assert observed == [(0, *key) for key in case.keys]
-    if algorithm == "experimental_tensor_core":
-        assert result.diagnostics.tensor_core_sources == len(case.positions)
+    assert result.diagnostics.tensor_core_sources == (
+        len(case.positions) if tensor_core else 0
+    )
     if request_geometry:
         _check_geometry(case, result)
 
@@ -205,13 +208,18 @@ def test_cuda_host_and_resident_match_pymatgen_and_ckdtree_on_skew_clouds(
     assert compare_keys(actual, pmg_keys)["passed"]
 
 
-@pytest.mark.parametrize("algorithm", ["brute_force", "experimental_tensor_core"])
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("algorithm", ["brute_force", "cell_list", "auto"])
+@pytest.mark.parametrize("tensor_core", [False, True])
 @pytest.mark.parametrize("half_list", [False, True])
-def test_cuda_gpu_resident_quadratic_0p(algorithm: str, half_list: bool) -> None:
-    cell = np.eye(3, dtype=np.float32) * 4.0
+def test_cuda_gpu_resident_0p_modes(
+    dtype: str, algorithm: str, tensor_core: bool, half_list: bool
+) -> None:
+    np_dtype = np.float32 if dtype == "float32" else np.float64
+    cell = np.eye(3, dtype=np_dtype) * 6.0
     flags = np.array([False, False, False], dtype=bool)
     positions = generate_cloud(
-        128, cell, flags, distribution="uniform", seed=99, dtype="float32"
+        300, cell, flags, distribution="uniform", seed=99, dtype=dtype
     )
     d_pos = to_device(positions, device=0)
     d_res = neighbor_list(
@@ -220,11 +228,16 @@ def test_cuda_gpu_resident_quadratic_0p(algorithm: str, half_list: bool) -> None
         cell=cell,
         pbc=flags,
         algorithm=algorithm,
+        tensor_core=tensor_core,
         half_list=half_list,
         vectors=True,
+        distances=True,
         ordering="lexicographic",
     )
     assert d_res.is_device
+    assert d_res.diagnostics.tensor_core_sources == (
+        len(positions) if tensor_core else 0
+    )
     res_dev = d_res.to_host()
     res_host = neighbor_list(
         positions,
@@ -232,20 +245,25 @@ def test_cuda_gpu_resident_quadratic_0p(algorithm: str, half_list: bool) -> None
         cell=cell,
         pbc=flags,
         algorithm="cell_list",
+        tensor_core=False,
         half_list=half_list,
         vectors=True,
+        distances=True,
         ordering="lexicographic",
     )
     assert _rows(res_dev) == _rows(res_host)
-    np.testing.assert_allclose(res_dev.vectors, res_host.vectors, atol=1e-4, rtol=1e-4)
+    tol = 1e-4 if np_dtype is np.float32 else 1e-11
+    np.testing.assert_allclose(res_dev.vectors, res_host.vectors, atol=tol, rtol=tol)
+    np.testing.assert_allclose(
+        res_dev.distances, res_host.distances, atol=tol, rtol=tol
+    )
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize(
-    "algorithm", ["auto", "brute_force", "cell_list", "experimental_tensor_core"]
-)
+@pytest.mark.parametrize("algorithm", ["auto", "brute_force", "cell_list"])
+@pytest.mark.parametrize("tensor_core", [False, True])
 def test_cuda_gpu_resident_extreme_exponents(
-    dtype: type[np.float32 | np.float64], algorithm: str
+    dtype: type[np.float32 | np.float64], algorithm: str, tensor_core: bool
 ) -> None:
     denorm_min = dtype(np.nextafter(dtype(0), dtype(1)))
     max_val = dtype(np.finfo(dtype).max)
@@ -259,6 +277,7 @@ def test_cuda_gpu_resident_extreme_exponents(
             d_boundary,
             cutoff,
             algorithm=algorithm,
+            tensor_core=tensor_core,
             vectors=True,
             distances=True,
             ordering="lexicographic",
@@ -267,6 +286,7 @@ def test_cuda_gpu_resident_extreme_exponents(
             boundary,
             cutoff,
             algorithm=algorithm,
+            tensor_core=tensor_core,
             vectors=True,
             distances=True,
             ordering="lexicographic",
@@ -281,6 +301,7 @@ def test_cuda_gpu_resident_extreme_exponents(
             d_inside,
             cutoff,
             algorithm=algorithm,
+            tensor_core=tensor_core,
             vectors=True,
             distances=True,
             ordering="lexicographic",
@@ -289,6 +310,7 @@ def test_cuda_gpu_resident_extreme_exponents(
             inside,
             cutoff,
             algorithm=algorithm,
+            tensor_core=tensor_core,
             vectors=True,
             distances=True,
             ordering="lexicographic",
@@ -309,11 +331,10 @@ def test_cuda_gpu_resident_extreme_exponents(
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
-@pytest.mark.parametrize(
-    "algorithm", ["auto", "brute_force", "cell_list", "experimental_tensor_core"]
-)
+@pytest.mark.parametrize("algorithm", ["auto", "brute_force", "cell_list"])
+@pytest.mark.parametrize("tensor_core", [False, True])
 def test_cuda_gpu_resident_cancellation_2p62(
-    dtype: type[np.float32 | np.float64], algorithm: str
+    dtype: type[np.float32 | np.float64], algorithm: str, tensor_core: bool
 ) -> None:
     width = dtype(2.0**62)
     positions = np.array([[0.25, 0.0, 0.0], [width, 0.0, 0.0]], dtype=dtype)
@@ -327,6 +348,7 @@ def test_cuda_gpu_resident_cancellation_2p62(
         cell=cell,
         pbc=pbc,
         algorithm=algorithm,
+        tensor_core=tensor_core,
         vectors=True,
         distances=True,
         ordering="lexicographic",
@@ -337,6 +359,7 @@ def test_cuda_gpu_resident_cancellation_2p62(
         cell=cell,
         pbc=pbc,
         algorithm=algorithm,
+        tensor_core=tensor_core,
         vectors=True,
         distances=True,
         ordering="lexicographic",
@@ -351,6 +374,7 @@ def test_cuda_gpu_resident_cancellation_2p62(
             cell=cell,
             pbc=pbc,
             algorithm=algorithm,
+            tensor_core=tensor_core,
             half_list=half_list,
             vectors=True,
             distances=True,
@@ -362,6 +386,7 @@ def test_cuda_gpu_resident_cancellation_2p62(
             cell=cell,
             pbc=pbc,
             algorithm=algorithm,
+            tensor_core=tensor_core,
             half_list=half_list,
             vectors=True,
             distances=True,
@@ -390,22 +415,29 @@ def test_cuda_gpu_resident_cancellation_2p62(
 
 
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
+@pytest.mark.parametrize("algorithm", ["auto", "cell_list", "brute_force"])
 @pytest.mark.parametrize(
     "pbc",
     [(True, False, False), (True, True, False), (True, True, True)],
 )
-@pytest.mark.parametrize("half_list", [False, True])
+@pytest.mark.parametrize(
+    ("half_list", "include_self"), list(product((False, True), repeat=2))
+)
 def test_cuda_gpu_resident_periodic_tensor_core(
     dtype: type[np.float32 | np.float64],
+    algorithm: str,
     pbc: tuple[bool, bool, bool],
     half_list: bool,
+    include_self: bool,
 ) -> None:
-    cell = np.array(
-        [[1.25, 0.0, 0.0], [2.25, 1.5, 0.0], [-0.75, 0.5, 1.75]], dtype=dtype
-    )
+    # Test both small multi-image unwrapped cells and >256-atom brick-tiled cell-list cells.
+    n_atoms = 16 if algorithm == "brute_force" else 300
+    base = np.array([[1.25, 0.0, 0.0], [2.25, 1.5, 0.0], [-0.75, 0.5, 1.75]])
+    scale_f = 1.0 if n_atoms == 16 else 2.5
+    cell = (base * scale_f).astype(dtype)
     flags = np.array(pbc, dtype=bool)
     positions = generate_cloud(
-        16,
+        n_atoms,
         cell,
         flags,
         distribution="normal",
@@ -414,7 +446,7 @@ def test_cuda_gpu_resident_periodic_tensor_core(
         seed=23,
         dtype=np.dtype(dtype).name,
     )
-    cutoff = 2.25
+    cutoff = 2.25 if n_atoms == 16 else 1.35
 
     d_pos = to_device(positions, device=0)
     d_res = neighbor_list(
@@ -422,8 +454,10 @@ def test_cuda_gpu_resident_periodic_tensor_core(
         cutoff,
         cell=cell,
         pbc=flags,
-        algorithm="experimental_tensor_core",
+        algorithm=algorithm,
+        tensor_core=True,
         half_list=half_list,
+        include_self=include_self,
         vectors=True,
         distances=True,
         ordering="lexicographic",
@@ -439,30 +473,34 @@ def test_cuda_gpu_resident_periodic_tensor_core(
         cutoff,
         cell=cell,
         pbc=flags,
-        algorithm="experimental_tensor_core",
+        algorithm=algorithm,
+        tensor_core=True,
         half_list=half_list,
+        include_self=include_self,
         vectors=True,
         distances=True,
         ordering="lexicographic",
     )
-    host_auto = neighbor_list(
+    host_ref = neighbor_list(
         positions,
         cutoff,
         cell=cell,
         pbc=flags,
         algorithm="auto",
+        tensor_core=False,
         half_list=half_list,
+        include_self=include_self,
         vectors=True,
         distances=True,
         ordering="lexicographic",
     )
     res_dev = d_res.to_host()
-    assert _rows(res_dev) == _rows(host_tc) == _rows(host_auto)
+    assert _rows(res_dev) == _rows(host_tc) == _rows(host_ref)
     assert len(res_dev) > 0
-    if all(pbc):
+    if all(pbc) and n_atoms == 16:
         assert int(np.max(np.abs(res_dev.shifts))) > 1
     tol = 1e-4 if dtype is np.float32 else 1e-11
-    np.testing.assert_allclose(res_dev.vectors, host_auto.vectors, atol=tol, rtol=tol)
+    np.testing.assert_allclose(res_dev.vectors, host_ref.vectors, atol=tol, rtol=tol)
     np.testing.assert_allclose(
-        res_dev.distances, host_auto.distances, atol=tol, rtol=tol
+        res_dev.distances, host_ref.distances, atol=tol, rtol=tol
     )

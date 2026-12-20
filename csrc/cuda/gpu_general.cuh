@@ -806,16 +806,6 @@ __global__ void encode_fmid_general_kernel(const DevBounds* __restrict__ bounds,
     }
 }
 
-__device__ __forceinline__ uint32_t hash_bin_u32(int64_t x, int64_t y, int64_t z) {
-    uint64_t h = static_cast<uint64_t>(x) * 0x9e3779b97f4a7c15ULL;
-    h ^= static_cast<uint64_t>(y) * 0xbf58476d1ce4e5b9ULL;
-    h ^= static_cast<uint64_t>(z) * 0x94d049bb133111ebULL;
-    h ^= h >> 30U;
-    h *= 0xbf58476d1ce4e5b9ULL;
-    h ^= h >> 27U;
-    return static_cast<uint32_t>(h);
-}
-
 __global__ void iota_nodes_kernel(int64_t* out, int64_t count) {
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
@@ -1414,14 +1404,15 @@ void run_gpu_general_core(const Atom* d_sources, size_t source_count, const Atom
     gpu_sorted = false;
     sink.diagnostics().target_nodes =
         std::max<uint64_t>(sink.diagnostics().target_nodes, static_cast<uint64_t>(node_count));
-    const bool tensor_core = options.algorithm == Algorithm::experimental_tensor_core;
+    const bool tensor_core = options.tensor_core;
     const bool cell_list = choose_cells(options, source_count, node_count);
-    if (tensor_core) {
-        sink.diagnostics().tensor_core_sources += source_count;
-    } else if (cell_list) {
+    if (cell_list) {
         sink.diagnostics().cell_list_sources += source_count;
     } else {
         sink.diagnostics().brute_force_sources += source_count;
+    }
+    if (tensor_core) {
+        sink.diagnostics().tensor_core_sources += source_count;
     }
     if (node_count == 0 || source_count == 0) {
         step3_timer.end_before_d2h(stream);
@@ -1546,10 +1537,10 @@ void run_gpu_general_core(const Atom* d_sources, size_t source_count, const Atom
                       options.include_self};
     std::copy(cell.begin(), cell.end(), search.cell);
 
-    // Direct 1-thread-per-source cell-list pass; any batch that overflows falls
-    // through cleanly to the exact bounded tiled path below.
+    // Direct cell-list pass (scalar or Tensor Core); any batch that overflows
+    // falls through cleanly to the exact bounded tiled path below.
     size_t first_unprocessed = 0;
-    if (cell_list && !tensor_core) {
+    if (cell_list) {
         constexpr size_t kDirectSourceBatch = 262144U;
         const uint64_t initial_remaining =
             static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
@@ -1571,12 +1562,25 @@ void run_gpu_general_core(const Atom* d_sources, size_t source_count, const Atom
                 static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
             check(cudaMemsetAsync(status_dev.data(), 0, 4 * sizeof(unsigned long long), stream),
                   "initialize CUDA direct-search status");
-            const unsigned blocks = static_cast<unsigned>((batch_n + kThreads - 1) / kThreads);
-            classify_cell_direct_kernel<<<blocks, kThreads, 0, stream>>>(
-                search, static_cast<int64_t>(first_unprocessed), static_cast<int64_t>(batch_n),
-                accepted_buf.data(), capped_direct, ambiguous_buf.data(), ambig_cap,
-                status_dev.data());
-            check(cudaGetLastError(), "launch CUDA direct cell-list search");
+            if (tensor_core) {
+                constexpr int kTcDirectBlock = 128;
+                constexpr int kWarpsPerBlock = kTcDirectBlock / 32;
+                const unsigned tc_blocks =
+                    static_cast<unsigned>((batch_n + kWarpsPerBlock - 1) / kWarpsPerBlock);
+                classify_cell_tensor_core_direct_kernel<kTcDirectBlock>
+                    <<<tc_blocks, kTcDirectBlock, 0, stream>>>(
+                        search, static_cast<int64_t>(first_unprocessed),
+                        static_cast<int64_t>(batch_n), accepted_buf.data(), capped_direct,
+                        ambiguous_buf.data(), ambig_cap, status_dev.data());
+                check(cudaGetLastError(), "launch CUDA direct Tensor Core cell-list search");
+            } else {
+                const unsigned blocks = static_cast<unsigned>((batch_n + kThreads - 1) / kThreads);
+                classify_cell_direct_kernel<<<blocks, kThreads, 0, stream>>>(
+                    search, static_cast<int64_t>(first_unprocessed), static_cast<int64_t>(batch_n),
+                    accepted_buf.data(), capped_direct, ambiguous_buf.data(), ambig_cap,
+                    status_dev.data());
+                check(cudaGetLastError(), "launch CUDA direct cell-list search");
+            }
             unsigned long long status_host[4]{};
             download(std::span<unsigned long long>(status_host, 4), status_dev.data(), stream);
             finish(stream);
@@ -1744,7 +1748,7 @@ void run_gpu_general_core(const Atom* d_sources, size_t source_count, const Atom
         }
     };
 
-    if (tensor_core) {
+    if (tensor_core && !cell_list) {
         const size_t node_step = std::min<size_t>(node_count, static_cast<size_t>(capacity));
         const size_t source_step = std::max<size_t>(
             1, std::min<size_t>(source_count, static_cast<size_t>(capacity) / node_step));
@@ -1762,7 +1766,7 @@ void run_gpu_general_core(const Atom* d_sources, size_t source_count, const Atom
                     search, static_cast<int64_t>(s0), static_cast<int64_t>(s_rows),
                     static_cast<int64_t>(n0), static_cast<int64_t>(n_cols), slots.data(),
                     decisions.data(), candidate_count.data());
-                check(cudaGetLastError(), "launch CUDA experimental Tensor Core screen");
+                check(cudaGetLastError(), "launch CUDA Tensor Core screen");
                 finish_tile(n);
             }
         }

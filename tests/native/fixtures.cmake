@@ -14,11 +14,11 @@ add_executable(tonari_check_fixtures_cuda "${CMAKE_CURRENT_LIST_DIR}/check_fixtu
 add_dependencies(tonari_check_fixtures_cuda tonari_geometry_fixtures)
 target_link_libraries(tonari_check_fixtures_cuda PRIVATE tonari::cuda)
 foreach(dtype IN ITEMS float32 float64)
-  foreach(algorithm IN ITEMS brute_force cell_list automatic experimental_tensor_core)
-    add_test(NAME tonari.cuda.${dtype}.${algorithm}.fixtures
+  foreach(mode IN ITEMS brute_force cell_list automatic brute_force_tc cell_list_tc automatic_tc)
+    add_test(NAME tonari.cuda.${dtype}.${mode}.fixtures
       COMMAND tonari_check_fixtures_cuda
-        "${_tonari_native_archive}" ${dtype} ${algorithm})
-    set_tests_properties(tonari.cuda.${dtype}.${algorithm}.fixtures
+        "${_tonari_native_archive}" ${dtype} ${mode})
+    set_tests_properties(tonari.cuda.${dtype}.${mode}.fixtures
       PROPERTIES LABELS "cuda;geometry" TIMEOUT 180 RESOURCE_LOCK tonari_cuda)
   endforeach()
 endforeach()

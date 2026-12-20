@@ -33,7 +33,6 @@ inline void validate_options(const SearchOptions& options) {
     case Algorithm::automatic:
     case Algorithm::brute_force:
     case Algorithm::cell_list:
-    case Algorithm::experimental_tensor_core:
         return;
     }
     throw InputError("invalid search algorithm");

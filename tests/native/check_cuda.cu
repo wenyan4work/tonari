@@ -31,13 +31,14 @@ void compare(const NeighborList<T>& result, const std::vector<Edge>& expected,
         check(result.diagnostics.exact_resolutions > 0, "CUDA device refinement did not run");
 }
 
-template <Coordinate T> void test(cudaStream_t stream, Algorithm algorithm) {
+template <Coordinate T> void test(cudaStream_t stream, Algorithm algorithm, bool tensor_core) {
     const std::array<int64_t, 2> offsets{0, 2};
     const std::array<T, 9> empty_cell{};
     const std::array<uint8_t, 3> nonperiodic{};
     const std::vector<Edge> zero_shift{{0, 0, 1, {}}, {0, 1, 0, {}}};
     SearchOptions options;
     options.algorithm = algorithm;
+    options.tensor_core = tensor_core;
     options.ordering = Ordering::lexicographic;
 
     const std::array<T, 6> point{0, 0, 0, 1, 0, 0};
@@ -71,8 +72,9 @@ template <Coordinate T> void test(cudaStream_t stream, Algorithm algorithm) {
     options.vectors = true;
     options.distances = true;
     auto result = neighbor_list(cancellation, options, CudaExecution{0, stream});
-    compare(result, {{0, 0, 1, {-1, 0, 0}}, {0, 1, 0, {1, 0, 0}}},
-            algorithm != Algorithm::experimental_tensor_core);
+    compare(result, {{0, 0, 1, {-1, 0, 0}}, {0, 1, 0, {1, 0, 0}}}, !tensor_core);
+    check(result.diagnostics.tensor_core_sources == (tensor_core ? 2U : 0U),
+          "unexpected tensor_core_sources count");
     check(result.vectors == std::vector<std::array<T, 3>>{{-T{0.25}, 0, 0}, {T{0.25}, 0, 0}},
           "incorrect reconstruction after CUDA cancellation");
     check(result.distances == std::vector<T>(2, T{0.25}), "incorrect CUDA distances");
@@ -242,21 +244,33 @@ template <Coordinate T> void test_device_resident(cudaStream_t stream) {
         check(e_res.edge_count == 2, "neighbor_list_device extreme-exponent edge count mismatch");
     }
 
-    // Periodic experimental Tensor Core runs completely on GPU in GPU-resident mode.
-    {
-        SearchOptions tc_opt;
-        tc_opt.cutoff = 1.0;
-        tc_opt.algorithm = Algorithm::experimental_tensor_core;
-        tc_opt.vectors = true;
-        tc_opt.ordering = Ordering::lexicographic;
-        const auto tc_ref = neighbor_list(BatchView<T>{host_pos, offsets, skew_cell, pbc3}, tc_opt,
-                                          CudaExecution{0, stream});
+    // Periodic Tensor Core runs completely on GPU in GPU-resident mode across algorithms.
+    for (const auto tc_algo :
+         {Algorithm::automatic, Algorithm::cell_list, Algorithm::brute_force}) {
+        SearchOptions ref_opt;
+        ref_opt.cutoff = 1.0;
+        ref_opt.algorithm = tc_algo;
+        ref_opt.vectors = true;
+        ref_opt.ordering = Ordering::lexicographic;
+        const auto host_ref = neighbor_list(BatchView<T>{host_pos, offsets, skew_cell, pbc3},
+                                            ref_opt, CudaExecution{0, stream});
+
+        SearchOptions tc_opt = ref_opt;
+        tc_opt.tensor_core = true;
+        const auto tc_host = neighbor_list(BatchView<T>{host_pos, offsets, skew_cell, pbc3}, tc_opt,
+                                           CudaExecution{0, stream});
+        check(tc_host.edges == host_ref.edges, "host periodic tensor_core edge mismatch");
+        check(tc_host.diagnostics.tensor_core_sources == 4U,
+              "host periodic tensor_core_sources mismatch");
+
         const auto tc_dev =
             neighbor_list_device(BatchView<T>{std::span<const T>(dev_pos.data(), dev_pos.size()),
                                               offsets, skew_cell, pbc3},
                                  tc_opt, CudaExecution{0, stream, PositionMemory::device});
-        check(tc_dev.edge_count == tc_ref.edges.size(),
+        check(tc_dev.edge_count == host_ref.edges.size(),
               "neighbor_list_device periodic tensor_core edge count mismatch");
+        check(tc_dev.diagnostics.tensor_core_sources == 4U,
+              "neighbor_list_device periodic tensor_core_sources mismatch");
     }
 
     // GPU-resident explicit-image search matches host explicit-image search.
@@ -335,12 +349,16 @@ void test_tiling(cudaStream_t stream) {
     options.cutoff = 0.5;
     options.ordering = Ordering::lexicographic;
     const std::vector<Edge> expected{{0, 0, 1, {}}, {0, 0, int64_t{count}, {}}};
-    for (const auto algorithm :
-         {Algorithm::brute_force, Algorithm::cell_list, Algorithm::experimental_tensor_core}) {
-        options.algorithm = algorithm;
-        const auto result = search_explicit_images(input, options, CudaExecution{0, stream});
-        compare(result, expected, false);
-        check(result.diagnostics.target_nodes == count, "CUDA image-node count differs");
+    for (const auto algorithm : {Algorithm::brute_force, Algorithm::cell_list}) {
+        for (const bool tensor_core : {false, true}) {
+            options.algorithm = algorithm;
+            options.tensor_core = tensor_core;
+            const auto result = search_explicit_images(input, options, CudaExecution{0, stream});
+            compare(result, expected, false);
+            check(result.diagnostics.target_nodes == count, "CUDA image-node count differs");
+            check(result.diagnostics.tensor_core_sources == (tensor_core ? 1U : 0U),
+                  "CUDA explicit-images tensor_core_sources differs");
+        }
     }
 }
 } // namespace
@@ -350,10 +368,11 @@ int main() {
     try {
         check(cudaSetDevice(0), "select CUDA test device");
         check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create caller stream");
-        for (const auto algorithm :
-             {Algorithm::brute_force, Algorithm::cell_list, Algorithm::experimental_tensor_core}) {
-            test<float>(stream, algorithm);
-            test<double>(stream, algorithm);
+        for (const auto algorithm : {Algorithm::brute_force, Algorithm::cell_list}) {
+            for (const bool tensor_core : {false, true}) {
+                test<float>(stream, algorithm, tensor_core);
+                test<double>(stream, algorithm, tensor_core);
+            }
         }
         test_device_resident<float>(stream);
         test_device_resident<double>(stream);

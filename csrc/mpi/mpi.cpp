@@ -57,7 +57,8 @@ void agree_options(const Runtime& rt, const SearchOptions& options, const CudaEx
         real_tag<T>, option_bits(options.cutoff), std::uint64_t(options.algorithm),
         std::uint64_t(options.ordering),
         options.half_list | (std::uint64_t(options.include_self) << 1) |
-            (std::uint64_t(options.vectors) << 2) | (std::uint64_t(options.distances) << 3),
+            (std::uint64_t(options.vectors) << 2) | (std::uint64_t(options.distances) << 3) |
+            (std::uint64_t(options.tensor_core) << 4),
         std::uint64_t(options.budget.images), std::uint64_t(options.budget.nodes),
         std::uint64_t(options.budget.edges)});
     rt.prepare([&] {

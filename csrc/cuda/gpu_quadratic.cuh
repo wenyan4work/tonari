@@ -186,7 +186,7 @@ __global__ void brute_force_0p_tiled_kernel(
 template <class T>
 __global__ void prepare_tc_0p_kernel(const T* __restrict__ positions, int64_t count, double origin0,
                                      double origin1, double origin2, double inv_scale,
-                                     __half* __restrict__ h4_out, float* __restrict__ norm2_out,
+                                     __half* __restrict__ h6_out, float* __restrict__ norm2_out,
                                      TcPrepSummary* __restrict__ summary) {
     TcPrepAcc acc{0.0, 0.0, 0};
     const double orig[3] = {origin0, origin1, origin2};
@@ -194,37 +194,47 @@ __global__ void prepare_tc_0p_kernel(const T* __restrict__ positions, int64_t co
          i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
         double err2 = 0.0;
         double norm2 = 0.0;
+        double abs_norm2 = 0.0;
         bool ok = true;
-        __half h[4] = {__float2half(0.0f), __float2half(0.0f), __float2half(0.0f),
-                       __float2half(0.0f)};
+        __half h0[3];
+        __half h1[3];
 #pragma unroll
         for (int c = 0; c < 3; ++c) {
             const double p = static_cast<double>(positions[3 * i + c]);
             const double ulo = __dmul_rd(__dsub_rd(p, orig[c]), inv_scale);
             const double uhi = __dmul_ru(__dsub_ru(p, orig[c]), inv_scale);
-            if (!isfinite(ulo) || !isfinite(uhi) || fabs(ulo) > 256.0 || fabs(uhi) > 256.0) {
+            if (!isfinite(ulo) || !isfinite(uhi) || fabs(ulo) > 64.0 || fabs(uhi) > 64.0) {
                 ok = false;
                 break;
             }
-            const __half hc = __float2half(static_cast<float>(0.5 * (ulo + uhi)));
-            const double q = static_cast<double>(__half2float(hc));
-            h[c] = hc;
+            const double mid = 0.5 * ulo + 0.5 * uhi;
+            const __half hc0 = __float2half(static_cast<float>(mid));
+            const double q0 = static_cast<double>(__half2float(hc0));
+            const __half hc1 = __float2half(static_cast<float>(mid - q0));
+            const double q1 = static_cast<double>(__half2float(hc1));
+            const double q = q0 + q1;
+            const double aq = fabs(q0) + fabs(q1);
+            h0[c] = hc0;
+            h1[c] = hc1;
             const double e = fmax(0.0, fmax(__dsub_ru(q, ulo), __dsub_ru(uhi, q)));
             err2 = __fma_ru(e, e, err2);
             norm2 = __fma_rn(q, q, norm2);
+            abs_norm2 = __fma_ru(aq, aq, abs_norm2);
         }
-        if (!ok || !isfinite(err2) || !isfinite(norm2)) {
+        if (!ok || !isfinite(err2) || !isfinite(norm2) || !isfinite(abs_norm2)) {
             acc.fallback = 1;
             continue;
         }
         const double delta = __dsqrt_ru(err2);
-        h4_out[4 * i] = h[0];
-        h4_out[4 * i + 1] = h[1];
-        h4_out[4 * i + 2] = h[2];
-        h4_out[4 * i + 3] = h[3];
+        h6_out[6 * i + 0] = h0[0];
+        h6_out[6 * i + 1] = h0[1];
+        h6_out[6 * i + 2] = h0[2];
+        h6_out[6 * i + 3] = h1[0];
+        h6_out[6 * i + 4] = h1[1];
+        h6_out[6 * i + 5] = h1[2];
         norm2_out[i] = static_cast<float>(norm2);
         acc.max_delta = fmax(acc.max_delta, delta);
-        acc.max_norm2 = fmax(acc.max_norm2, norm2);
+        acc.max_norm2 = fmax(acc.max_norm2, fmax(norm2, abs_norm2));
     }
     using BlockReduce = cub::BlockReduce<TcPrepAcc, kBlock>;
     __shared__ typename BlockReduce::TempStorage smem;
@@ -242,13 +252,14 @@ __global__ void prepare_tc_0p_kernel(const T* __restrict__ positions, int64_t co
     }
 }
 
-// 4-warp shared-memory FP16 WMMA Tensor Core upper-triangle direct-emit kernel.
-// Global power-of-two scaling pre-quantizes coordinates once in O(N); each warp
-// holds its 16x16 source fragment in Tensor Core registers across 1024 targets
-// and screens 256 pairs per wmma::mma_sync with proven conservative bounds.
+// 4-warp shared-memory 2-term FP16 Ozaki/Dekker WMMA Tensor Core upper-triangle
+// direct-emit kernel. Global power-of-two scaling pre-splits coordinates once in
+// O(N); each warp holds its 16x16 source fragment in Tensor Core registers
+// across 1024 targets and screens 256 pairs per wmma::mma_sync (~22-bit inner
+// product accuracy) with proven conservative bounds.
 template <class T, bool HalfList>
 __global__ void tensor_core_0p_wmma_kernel(
-    const T* __restrict__ positions, const __half* __restrict__ tc_h4,
+    const T* __restrict__ positions, const __half* __restrict__ tc_h6,
     const float* __restrict__ tc_norm2, int64_t count, int32_t num_tiles, float tc_rej_r2,
     float tc_acc_r2, DenseSearchParams params, int64_t* __restrict__ out_source,
     int64_t* __restrict__ out_target, T* __restrict__ out_vectors, T* __restrict__ out_distances,
@@ -282,9 +293,25 @@ __global__ void tensor_core_0p_wmma_kernel(
     if (lane < 16) {
         const int32_t s = s_warp_base + lane;
         if (s < count) {
-            a_sh[warp_id][lane * 16 + 0] = tc_h4[4 * static_cast<int64_t>(s) + 0];
-            a_sh[warp_id][lane * 16 + 1] = tc_h4[4 * static_cast<int64_t>(s) + 1];
-            a_sh[warp_id][lane * 16 + 2] = tc_h4[4 * static_cast<int64_t>(s) + 2];
+            const int64_t base = 6 * static_cast<int64_t>(s);
+            const __half sh0_0 = tc_h6[base + 0];
+            const __half sh0_1 = tc_h6[base + 1];
+            const __half sh0_2 = tc_h6[base + 2];
+            const __half sh1_0 = tc_h6[base + 3];
+            const __half sh1_1 = tc_h6[base + 4];
+            const __half sh1_2 = tc_h6[base + 5];
+            a_sh[warp_id][lane * 16 + 0] = sh0_0;
+            a_sh[warp_id][lane * 16 + 1] = sh0_1;
+            a_sh[warp_id][lane * 16 + 2] = sh0_2;
+            a_sh[warp_id][lane * 16 + 3] = sh0_0;
+            a_sh[warp_id][lane * 16 + 4] = sh0_1;
+            a_sh[warp_id][lane * 16 + 5] = sh0_2;
+            a_sh[warp_id][lane * 16 + 6] = sh1_0;
+            a_sh[warp_id][lane * 16 + 7] = sh1_1;
+            a_sh[warp_id][lane * 16 + 8] = sh1_2;
+            a_sh[warp_id][lane * 16 + 9] = sh1_0;
+            a_sh[warp_id][lane * 16 + 10] = sh1_1;
+            a_sh[warp_id][lane * 16 + 11] = sh1_2;
             s_n2_sh[warp_id][lane] = tc_norm2[s];
         } else {
             s_n2_sh[warp_id][lane] = 0.0f;
@@ -302,7 +329,6 @@ __global__ void tensor_core_0p_wmma_kernel(
 
     for (int32_t t_tile = t_tile_start; t_tile < t_tile_end; ++t_tile) {
         const int32_t t_block_base = t_tile * kTcS;
-        // Zero b_sh (64 * 16 = 1024 halves across 128 threads = 8 halves/thread).
         __half* b_flat = &b_sh[0][0];
         for (int idx = tid; idx < kTcS * 16; idx += 128) {
             b_flat[idx] = zero_h;
@@ -311,9 +337,25 @@ __global__ void tensor_core_0p_wmma_kernel(
         if (tid < kTcS) {
             const int32_t t = t_block_base + tid;
             if (t < count) {
-                b_sh[tid][0] = tc_h4[4 * static_cast<int64_t>(t) + 0];
-                b_sh[tid][1] = tc_h4[4 * static_cast<int64_t>(t) + 1];
-                b_sh[tid][2] = tc_h4[4 * static_cast<int64_t>(t) + 2];
+                const int64_t base = 6 * static_cast<int64_t>(t);
+                const __half th0_0 = tc_h6[base + 0];
+                const __half th0_1 = tc_h6[base + 1];
+                const __half th0_2 = tc_h6[base + 2];
+                const __half th1_0 = tc_h6[base + 3];
+                const __half th1_1 = tc_h6[base + 4];
+                const __half th1_2 = tc_h6[base + 5];
+                b_sh[tid][0] = th0_0;
+                b_sh[tid][1] = th0_1;
+                b_sh[tid][2] = th0_2;
+                b_sh[tid][3] = th1_0;
+                b_sh[tid][4] = th1_1;
+                b_sh[tid][5] = th1_2;
+                b_sh[tid][6] = th0_0;
+                b_sh[tid][7] = th0_1;
+                b_sh[tid][8] = th0_2;
+                b_sh[tid][9] = th1_0;
+                b_sh[tid][10] = th1_1;
+                b_sh[tid][11] = th1_2;
                 t_n2_sh[tid] = tc_norm2[t];
             } else {
                 t_n2_sh[tid] = 0.0f;
@@ -398,7 +440,7 @@ __global__ void tensor_core_0p_wmma_kernel(
     }
 #else
     (void)positions;
-    (void)tc_h4;
+    (void)tc_h6;
     (void)tc_norm2;
     (void)count;
     (void)num_tiles;
@@ -423,7 +465,7 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
                               const SearchOptions& options, bool single_batch,
                               DeviceStorage& storage, cudaStream_t stream,
                               GpuStep3Timer& step3_timer, Sink& sink, bool& gpu_sorted) {
-    const bool use_tc = options.algorithm == Algorithm::experimental_tensor_core;
+    const bool use_tc = options.tensor_core;
     require_search(static_cast<int64_t>(count) <= options.budget.nodes,
                    "resource limit exceeded: target-image nodes");
 
@@ -466,7 +508,7 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
     const unsigned atom_blocks = static_cast<unsigned>((count + kBlock - 1) / kBlock);
 
     DeviceBuffer<float4> d_fmid(storage, use_tc ? 0 : count);
-    DeviceBuffer<__half> d_tc_h4(storage, use_tc ? 4 * count : 0);
+    DeviceBuffer<__half> d_tc_h6(storage, use_tc ? 6 * count : 0);
     DeviceBuffer<float> d_tc_norm2(storage, use_tc ? count : 0);
     float tc_rej_r2 = 0.0f;
     float tc_acc_r2 = -1.0f;
@@ -483,7 +525,7 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
             origin_f[1], origin_f[2], d_fmid.data());
         check(cudaGetLastError(), "launch CUDA brute-force FP32 prep");
     } else {
-        const int exponent = std::ilogb(max_abs) - 6;
+        const int exponent = std::ilogb(max_abs) - 4;
         if (exponent < -100 || exponent > 100) {
             return false;
         }
@@ -498,7 +540,7 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
         upload(d_tc_sum.data(), std::span<const TcPrepSummary>(&init_sum, 1), stream);
         prepare_tc_0p_kernel<T><<<atom_blocks, kBlock, 0, stream>>>(
             d_pos_ptr, static_cast<int64_t>(count), origin[0], origin[1], origin[2], inv_scale,
-            d_tc_h4.data(), d_tc_norm2.data(), d_tc_sum.data());
+            d_tc_h6.data(), d_tc_norm2.data(), d_tc_sum.data());
         check(cudaGetLastError(), "launch CUDA Tensor Core FP16 prep");
         TcPrepSummary tc_sum{};
         download(std::span<TcPrepSummary>(&tc_sum, 1), d_tc_sum.data(), stream);
@@ -508,12 +550,12 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
         }
         const double max_delta = ordered_to_double(tc_sum.max_delta_ord);
         const double max_norm2 = ordered_to_double(tc_sum.max_norm2_ord);
-        if (!std::isfinite(max_delta) || !std::isfinite(max_norm2) || max_norm2 > 2.0e5) {
+        if (!std::isfinite(max_delta) || !std::isfinite(max_norm2) || max_norm2 > 2.0e4) {
             return false;
         }
         const double delta2 = 2.0 * max_delta * (1.0 + 0x1p-40) + 0x1p-40;
-        const double mma_err = 8.0 * 0x1p-24 * std::max(max_norm2, 1.0) + 1.0e-12;
-        const double d2_err = 2.0 * mma_err + 16.0 * 0x1p-23 * std::max(max_norm2, 1.0) + 1.0e-6;
+        const double mma_err = 64.0 * 0x1p-23 * std::max(max_norm2, 1.0) + 1.0e-12;
+        const double d2_err = 2.0 * mma_err + 32.0 * 0x1p-23 * std::max(max_norm2, 1.0) + 1.0e-6;
         const double r_hi = scaled_r + delta2;
         const double rej_d = r_hi * r_hi * (1.0 + 0x1p-20) + d2_err;
         if (!std::isfinite(rej_d) || rej_d > 1.0e35) {
@@ -579,13 +621,13 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
         const dim3 grid(static_cast<unsigned>(num_t_groups), static_cast<unsigned>(num_tiles));
         if (options.half_list) {
             tensor_core_0p_wmma_kernel<T, true><<<grid, 128, 0, stream>>>(
-                d_pos_ptr, d_tc_h4.data(), d_tc_norm2.data(), static_cast<int64_t>(count),
+                d_pos_ptr, d_tc_h6.data(), d_tc_norm2.data(), static_cast<int64_t>(count),
                 num_tiles, tc_rej_r2, tc_acc_r2, sp, d_out_source.data(), d_out_target.data(),
                 d_out_vectors.data(), d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap,
                 d_status.data(), d_bad_shift.data());
         } else {
             tensor_core_0p_wmma_kernel<T, false><<<grid, 128, 0, stream>>>(
-                d_pos_ptr, d_tc_h4.data(), d_tc_norm2.data(), static_cast<int64_t>(count),
+                d_pos_ptr, d_tc_h6.data(), d_tc_norm2.data(), static_cast<int64_t>(count),
                 num_tiles, tc_rej_r2, tc_acc_r2, sp, d_out_source.data(), d_out_target.data(),
                 d_out_vectors.data(), d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap,
                 d_status.data(), d_bad_shift.data());
@@ -632,10 +674,9 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
         options.half_list ? (n64 * (n64 - 1ULL)) / 2ULL : n64 * (n64 - 1ULL);
     sink.diagnostics().images += 1ULL;
     sink.diagnostics().target_nodes = std::max<uint64_t>(sink.diagnostics().target_nodes, n64);
+    sink.diagnostics().brute_force_sources += n64;
     if (use_tc) {
         sink.diagnostics().tensor_core_sources += n64;
-    } else {
-        sink.diagnostics().brute_force_sources += n64;
     }
     sink.diagnostics().candidates += pair_cands + (options.include_self ? n64 : 0ULL);
     sink.diagnostics().exact_resolutions += status_host[1];

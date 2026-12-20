@@ -205,8 +205,6 @@ std::string_view algorithm_name(tonari::Algorithm algorithm) {
         return "brute_force";
     case tonari::Algorithm::cell_list:
         return "cell_list";
-    case tonari::Algorithm::experimental_tensor_core:
-        return "experimental_tensor_core";
     }
     throw std::runtime_error("unknown algorithm");
 }
@@ -228,8 +226,10 @@ void report(const Fixture& fixture, const tonari::SearchOptions& options,
     std::cout << "case=" << fixture.name << " oracle=" << fixture.oracle
               << " backend=" << Execution::backend
               << " requested=" << algorithm_name(options.algorithm)
+              << " tensor_core=" << options.tensor_core
               << " brute_force_sources=" << diagnostics.brute_force_sources
               << " cell_list_sources=" << diagnostics.cell_list_sources
+              << " tensor_core_sources=" << diagnostics.tensor_core_sources
               << " rank_count=1 cutoff=" << std::hexfloat << fixture.cutoff << std::defaultfloat
               << " pbc=";
     for (auto bit : fixture.pbc) {
@@ -252,7 +252,8 @@ void report(const Fixture& fixture, const tonari::SearchOptions& options,
 }
 
 template <tonari::Coordinate T>
-void run_case(const Fixture& fixture, tonari::Algorithm algorithm, const Execution& execution,
+void run_case(const Fixture& fixture, tonari::Algorithm algorithm, bool tensor_core,
+              const Execution& execution,
               tonari::Algorithm automatic_path = tonari::Algorithm::automatic) {
     const auto atoms = static_cast<std::int64_t>(fixture.points.size() / 3);
     const std::array<std::int64_t, 2> offsets{0, atoms};
@@ -262,6 +263,7 @@ void run_case(const Fixture& fixture, tonari::Algorithm algorithm, const Executi
     tonari::SearchOptions options;
     options.cutoff = fixture.cutoff;
     options.algorithm = algorithm;
+    options.tensor_core = tensor_core;
     options.vectors = options.distances = true;
     options.ordering = tonari::Ordering::lexicographic;
     const bool check_pair_modes = fixture.name.starts_with("PIMG-");
@@ -293,10 +295,15 @@ void run_case(const Fixture& fixture, tonari::Algorithm algorithm, const Executi
             compare_geometry(fixture, result);
             const auto& diagnostics = result.diagnostics;
             const auto source_count = static_cast<std::uint64_t>(atoms);
-            require(diagnostics.brute_force_sources + diagnostics.cell_list_sources +
-                            diagnostics.tensor_core_sources ==
-                        source_count,
+            require(diagnostics.brute_force_sources + diagnostics.cell_list_sources == source_count,
                     "diagnostics did not account for every source");
+            if (tensor_core) {
+                require(diagnostics.tensor_core_sources == source_count,
+                        "expected tensor core path did not run");
+            } else {
+                require(diagnostics.tensor_core_sources == 0,
+                        "unexpected tensor core sources recorded");
+            }
             const auto expected_path =
                 algorithm == tonari::Algorithm::automatic ? automatic_path : algorithm;
             if (expected_path == tonari::Algorithm::brute_force) {
@@ -305,13 +312,9 @@ void run_case(const Fixture& fixture, tonari::Algorithm algorithm, const Executi
             } else if (expected_path == tonari::Algorithm::cell_list) {
                 require(diagnostics.cell_list_sources == source_count,
                         "expected cell list path did not run");
-            } else if (expected_path == tonari::Algorithm::experimental_tensor_core) {
-                require(diagnostics.tensor_core_sources == source_count,
-                        "expected experimental tensor core path did not run");
             }
             if (fixture.name.starts_with("filter-") &&
-                !(algorithm == tonari::Algorithm::experimental_tensor_core &&
-                  fixture.name.starts_with("filter-cancellation-inside-"))) {
+                !(tensor_core && fixture.name.starts_with("filter-cancellation-inside-"))) {
                 require(diagnostics.exact_resolutions > 0,
                         "ambiguous cutoff did not exercise GPU refinement");
             }
@@ -335,7 +338,7 @@ void run_case(const Fixture& fixture, tonari::Algorithm algorithm, const Executi
 
 template <tonari::Coordinate T>
 void run_periodic_dispatch(const Execution& execution, tonari::Algorithm algorithm,
-                           std::string_view dtype) {
+                           bool tensor_core, std::string_view dtype) {
     struct Scenario {
         std::int64_t atoms;
         std::int32_t max_shift;
@@ -372,7 +375,7 @@ void run_periodic_dispatch(const Execution& execution, tonari::Algorithm algorit
             }
         }
         try {
-            run_case<T>(fixture, algorithm, execution, automatic_path);
+            run_case<T>(fixture, algorithm, tensor_core, execution, automatic_path);
         } catch (const std::exception& error) {
             throw std::runtime_error(fixture.name + ": " + error.what());
         }
@@ -380,7 +383,8 @@ void run_periodic_dispatch(const Execution& execution, tonari::Algorithm algorit
 }
 
 template <tonari::Coordinate T>
-void run_budget_and_batch(const Execution& execution, tonari::Algorithm algorithm) {
+void run_budget_and_batch(const Execution& execution, tonari::Algorithm algorithm,
+                          bool tensor_core) {
     const std::array<T, 6> points{};
     const std::array<T, 9> cube{1, 0, 0, 0, 1, 0, 0, 0, 1};
     const std::array<std::uint8_t, 3> periodic{1, 1, 1};
@@ -389,6 +393,7 @@ void run_budget_and_batch(const Execution& execution, tonari::Algorithm algorith
     tonari::SearchOptions options;
     options.cutoff = 2.5;
     options.algorithm = algorithm;
+    options.tensor_core = tensor_core;
     options.ordering = tonari::Ordering::lexicographic;
 
     constexpr std::array limits{std::pair{&tonari::SearchBudget::images, "image"},
@@ -449,13 +454,15 @@ template <class Expected, class Function> void require_error(Function&& call, co
 }
 
 template <tonari::Coordinate T>
-void check_public_limits(const Execution& execution, tonari::Algorithm algorithm) {
+void check_public_limits(const Execution& execution, tonari::Algorithm algorithm,
+                         bool tensor_core) {
     std::array<T, 6> points{};
     std::array<T, 9> cell{};
     std::array<std::uint8_t, 3> pbc{1, 0, 0};
     std::array<std::int64_t, 2> offsets{0, 2};
     tonari::BatchView<T> batch{points, offsets, cell, pbc};
-    tonari::SearchOptions options{.cutoff = 0.25, .algorithm = algorithm};
+    tonari::SearchOptions options{
+        .cutoff = 0.25, .algorithm = algorithm, .tensor_core = tensor_core};
     const auto search = [&] { return execution.search(batch, options); };
     require_error<tonari::InputError>(search, "dependent active rows accepted");
     cell[0] = 1;
@@ -475,7 +482,7 @@ void check_public_limits(const Execution& execution, tonari::Algorithm algorithm
 }
 
 template <tonari::Coordinate T>
-void run_archive(const char* path, const char* dtype, tonari::Algorithm algorithm,
+void run_archive(const char* path, const char* dtype, tonari::Algorithm algorithm, bool tensor_core,
                  const Execution& execution) {
     std::ifstream stream(path);
     std::string format;
@@ -488,7 +495,7 @@ void run_archive(const char* path, const char* dtype, tonari::Algorithm algorith
             continue;
         }
         try {
-            run_case<T>(fixture, algorithm, execution);
+            run_case<T>(fixture, algorithm, tensor_core, execution);
         } catch (const std::exception& error) {
             throw std::runtime_error(fixture.name + ": " + error.what());
         }
@@ -498,7 +505,7 @@ void run_archive(const char* path, const char* dtype, tonari::Algorithm algorith
 }
 
 template <tonari::Coordinate T>
-void run_sparse_clouds(const Execution& execution, tonari::Algorithm algorithm,
+void run_sparse_clouds(const Execution& execution, tonari::Algorithm algorithm, bool tensor_core,
                        std::string_view dtype) {
     // Analytic sparse nonperiodic clouds: 3-atom clusters spaced by 4.0 along x
     // (0.25 within a cluster, 0.375 cutoff). Exact pairs are intra-cluster only.
@@ -526,7 +533,7 @@ void run_sparse_clouds(const Execution& execution, tonari::Algorithm algorithm,
             }
         }
         try {
-            run_case<T>(fixture, algorithm, execution);
+            run_case<T>(fixture, algorithm, tensor_core, execution);
         } catch (const std::exception& error) {
             throw std::runtime_error(fixture.name + ": " + error.what());
         }
@@ -534,20 +541,26 @@ void run_sparse_clouds(const Execution& execution, tonari::Algorithm algorithm,
 }
 
 template <tonari::Coordinate T>
-void run(const char* const* argv, tonari::Algorithm algorithm, const Execution& execution) {
-    run_archive<T>(argv[1], argv[2], algorithm, execution);
-    run_sparse_clouds<T>(execution, algorithm, argv[2]);
-    run_periodic_dispatch<T>(execution, algorithm, argv[2]);
-    run_budget_and_batch<T>(execution, algorithm);
-    check_public_limits<T>(execution, algorithm);
+void run(const char* const* argv, tonari::Algorithm algorithm, bool tensor_core,
+         const Execution& execution) {
+    run_archive<T>(argv[1], argv[2], algorithm, tensor_core, execution);
+    run_sparse_clouds<T>(execution, algorithm, tensor_core, argv[2]);
+    run_periodic_dispatch<T>(execution, algorithm, tensor_core, argv[2]);
+    run_budget_and_batch<T>(execution, algorithm, tensor_core);
+    check_public_limits<T>(execution, algorithm, tensor_core);
 }
 } // namespace
 
 int main(int argc, const char* argv[]) {
     try {
-        require(argc == 4, "expected primary archive, dtype and algorithm");
+        require(argc == 4, "expected primary archive, dtype and algorithm mode");
         const Execution execution;
-        const std::string_view name = argv[3];
+        std::string_view name = argv[3];
+        bool tensor_core = false;
+        if (name.ends_with("_tc")) {
+            tensor_core = true;
+            name.remove_suffix(3);
+        }
         tonari::Algorithm algorithm{};
         if (name == "automatic") {
             algorithm = tonari::Algorithm::automatic;
@@ -555,16 +568,14 @@ int main(int argc, const char* argv[]) {
             algorithm = tonari::Algorithm::brute_force;
         } else if (name == "cell_list") {
             algorithm = tonari::Algorithm::cell_list;
-        } else if (name == "experimental_tensor_core") {
-            algorithm = tonari::Algorithm::experimental_tensor_core;
         } else {
             throw std::runtime_error("unknown requested algorithm");
         }
         const std::string_view dtype = argv[2];
         if (dtype == "float32") {
-            run<float>(argv, algorithm, execution);
+            run<float>(argv, algorithm, tensor_core, execution);
         } else if (dtype == "float64") {
-            run<double>(argv, algorithm, execution);
+            run<double>(argv, algorithm, tensor_core, execution);
         } else {
             throw std::runtime_error("unknown fixture coordinate type");
         }
