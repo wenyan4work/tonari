@@ -167,7 +167,8 @@ struct MinMaxBoxFOp {
     }
 };
 
-__device__ __forceinline__ bool fp32_cell_id(const float f[3], const GridGeom& g, int32_t& cid) {
+__device__ __forceinline__ bool fp32_cell_id_3d(const float f[3], const GridGeom& g, int32_t& bx,
+                                                int32_t& by, int32_t& bz, int32_t& cid) {
     const float sx = __fmul_rn(f[0], g.inv_bin_f);
     const float sy = __fmul_rn(f[1], g.inv_bin_f);
     const float sz = __fmul_rn(f[2], g.inv_bin_f);
@@ -175,9 +176,9 @@ __device__ __forceinline__ bool fp32_cell_id(const float f[3], const GridGeom& g
         fabsf(sy) >= 0x1p22f || fabsf(sz) >= 0x1p22f) {
         return false;
     }
-    const int32_t bx = __float2int_rd(sx) - g.grid_lo[0];
-    const int32_t by = __float2int_rd(sy) - g.grid_lo[1];
-    const int32_t bz = __float2int_rd(sz) - g.grid_lo[2];
+    bx = __float2int_rd(sx) - g.grid_lo[0];
+    by = __float2int_rd(sy) - g.grid_lo[1];
+    bz = __float2int_rd(sz) - g.grid_lo[2];
     if (bx < 0 || bx >= g.grid_dim[0] || by < 0 || by >= g.grid_dim[1] || bz < 0 ||
         bz >= g.grid_dim[2]) {
         return false;
@@ -185,6 +186,13 @@ __device__ __forceinline__ bool fp32_cell_id(const float f[3], const GridGeom& g
     cid = (bx * g.grid_dim[1] + by) * g.grid_dim[2] + bz;
     return true;
 }
+
+__device__ __forceinline__ bool fp32_cell_id(const float f[3], const GridGeom& g, int32_t& cid) {
+    int32_t bx, by, bz;
+    return fp32_cell_id_3d(f, g, bx, by, bz, cid);
+}
+
+#include "gpu_tc_s8_common.cuh"
 
 // Pure-FP32 nonperiodic bounds kernel for float inputs (zero FP64 ops!).
 __global__ void bounds_0p_f32_kernel(const float* __restrict__ positions, int64_t count,
@@ -698,11 +706,12 @@ __global__ void count_cells_0p_kernel(const T* __restrict__ positions, int64_t c
     }
 }
 
-template <class T>
-__global__ void scatter_0p_kernel(const T* __restrict__ positions, int64_t count, GridGeom g,
-                                  int32_t* __restrict__ cell_cursor,
-                                  SortedFmid* __restrict__ sorted_fmid,
-                                  SortedPosD* __restrict__ sorted_pos_d) {
+template <class T, bool WriteTc = false>
+__global__ void
+scatter_0p_kernel(const T* __restrict__ positions, int64_t count, GridGeom g,
+                  int32_t* __restrict__ cell_cursor, SortedFmid* __restrict__ sorted_fmid,
+                  SortedPosD* __restrict__ sorted_pos_d, uint4* __restrict__ sorted_tc_b = nullptr,
+                  char4* __restrict__ sorted_tc_q = nullptr) {
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
         const T p0 = positions[3 * i];
@@ -718,13 +727,22 @@ __global__ void scatter_0p_kernel(const T* __restrict__ positions, int64_t count
             f[1] = static_cast<float>(p1 - g.origin[1]);
             f[2] = static_cast<float>(p2 - g.origin[2]);
         }
-        int32_t cid = 0;
-        if (fp32_cell_id(f, g, cid)) {
+        int32_t bx = 0, by = 0, bz = 0, cid = 0;
+        if (fp32_cell_id_3d(f, g, bx, by, bz, cid)) {
             const int32_t pos = atomicAdd(&cell_cursor[cid], 1);
             sorted_fmid[pos] = SortedFmid{f[0], f[1], f[2], static_cast<int32_t>(i)};
             if constexpr (std::is_same_v<T, double>) {
                 if (sorted_pos_d != nullptr) {
                     sorted_pos_d[pos] = SortedPosD{p0, p1, p2, 0.0};
+                }
+            }
+            if constexpr (WriteTc) {
+                const char4 q = quantize_cell_local_s8(f, g, bx, by, bz);
+                if (sorted_tc_b != nullptr) {
+                    sorted_tc_b[pos] = pack_tc_s8_b_col(q.x, q.y, q.z);
+                }
+                if (sorted_tc_q != nullptr) {
+                    sorted_tc_q[pos] = q;
                 }
             }
         }
@@ -751,23 +769,34 @@ __global__ void count_core_and_boundary_kernel(const float4* __restrict__ w_f4,
     }
 }
 
-template <class T>
+template <class T, bool WriteTc = false>
 __global__ void
 scatter_core_kernel(const T* __restrict__ positions, const float4* __restrict__ w_f4, int64_t count,
                     GridGeom g, int32_t* __restrict__ cell_cursor,
-                    SortedFmid* __restrict__ sorted_fmid, SortedPosD* __restrict__ sorted_pos_d) {
+                    SortedFmid* __restrict__ sorted_fmid, SortedPosD* __restrict__ sorted_pos_d,
+                    uint4* __restrict__ sorted_tc_b = nullptr,
+                    char4* __restrict__ sorted_tc_q = nullptr) {
     for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
          i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
         const float4 wf = w_f4[i];
         const float f[3] = {wf.x, wf.y, wf.z};
-        int32_t cid = 0;
-        if (fp32_cell_id(f, g, cid)) {
+        int32_t bx = 0, by = 0, bz = 0, cid = 0;
+        if (fp32_cell_id_3d(f, g, bx, by, bz, cid)) {
             const int32_t pos = atomicAdd(&cell_cursor[cid], 1);
             sorted_fmid[pos] = SortedFmid{wf.x, wf.y, wf.z, static_cast<int32_t>(i)};
             if constexpr (std::is_same_v<T, double>) {
                 if (sorted_pos_d != nullptr) {
                     sorted_pos_d[pos] = SortedPosD{positions[3 * i], positions[3 * i + 1],
                                                    positions[3 * i + 2], 0.0};
+                }
+            }
+            if constexpr (WriteTc) {
+                const char4 q = quantize_cell_local_s8(f, g, bx, by, bz);
+                if (sorted_tc_b != nullptr) {
+                    sorted_tc_b[pos] = pack_tc_s8_b_col(q.x, q.y, q.z);
+                }
+                if (sorted_tc_q != nullptr) {
+                    sorted_tc_q[pos] = q;
                 }
             }
         }
@@ -851,12 +880,14 @@ count_halo_only_kernel(const float4* __restrict__ w_f4, const int4* __restrict__
     }
 }
 
+template <bool WriteTc = false>
 __global__ void
 scatter_halo_only_kernel(const float4* __restrict__ w_f4, const int4* __restrict__ wraps4,
                          const int32_t* __restrict__ boundary_atoms, int64_t boundary_count,
                          const GpuImage* __restrict__ images, int num_images, GridGeom g,
                          int32_t* __restrict__ cell_cursor, SortedFmid* __restrict__ sorted_fmid,
-                         SortedPubImg* __restrict__ sorted_pub_img) {
+                         SortedPubImg* __restrict__ sorted_pub_img,
+                         uint4* __restrict__ sorted_tc_b = nullptr) {
     __shared__ GpuImage smem_images[kSmemImages];
     if (num_images <= kSmemImages) {
         for (int k = threadIdx.x; k < num_images; k += blockDim.x) {
@@ -891,14 +922,18 @@ scatter_halo_only_kernel(const float4* __restrict__ w_f4, const int4* __restrict
             }
             const float f[3] = {wf.x + im.sh_mid_f[0], wf.y + im.sh_mid_f[1],
                                 wf.z + im.sh_mid_f[2]};
-            int32_t cid = 0;
-            if (!fp32_cell_id(f, g, cid)) {
+            int32_t bx = 0, by = 0, bz = 0, cid = 0;
+            if (!fp32_cell_id_3d(f, g, bx, by, bz, cid)) {
                 continue;
             }
             const int32_t pos = atomicAdd(&cell_cursor[cid], 1);
             sorted_fmid[pos] = SortedFmid{f[0], f[1], f[2], i};
             sorted_pub_img[pos] =
                 SortedPubImg{im.img[0] - wr.x, im.img[1] - wr.y, im.img[2] - wr.z, 0};
+            if constexpr (WriteTc) {
+                const char4 q = quantize_cell_local_s8(f, g, bx, by, bz);
+                sorted_tc_b[pos] = pack_tc_s8_b_col(q.x, q.y, q.z);
+            }
         }
     }
 }
@@ -972,14 +1007,13 @@ __global__ void count_unified_halo_kernel(const float4* __restrict__ w_f4, int64
     }
 }
 
-__global__ void scatter_unified_halo_kernel(const float4* __restrict__ w_f4,
-                                            const int4* __restrict__ wraps4, int64_t count,
-                                            const GpuImage* __restrict__ images, int num_images,
-                                            GridGeom g, int32_t* __restrict__ cell_cursor,
-                                            SortedFmid* __restrict__ sorted_fmid,
-                                            SortedPubImg* __restrict__ sorted_pub_img,
-                                            int32_t* __restrict__ zero_ords,
-                                            int32_t* __restrict__ zero_cursor) {
+template <bool WriteTc = false>
+__global__ void scatter_unified_halo_kernel(
+    const float4* __restrict__ w_f4, const int4* __restrict__ wraps4, int64_t count,
+    const GpuImage* __restrict__ images, int num_images, GridGeom g,
+    int32_t* __restrict__ cell_cursor, SortedFmid* __restrict__ sorted_fmid,
+    SortedPubImg* __restrict__ sorted_pub_img, int32_t* __restrict__ zero_ords,
+    int32_t* __restrict__ zero_cursor, uint4* __restrict__ sorted_tc_b = nullptr) {
     __shared__ GpuImage smem_images[kSmemImages];
     if (num_images <= kSmemImages) {
         for (int k = threadIdx.x; k < num_images; k += blockDim.x) {
@@ -1011,14 +1045,18 @@ __global__ void scatter_unified_halo_kernel(const float4* __restrict__ w_f4,
             const float f[3] = {im.is_zero ? wf.x : (wf.x + im.sh_mid_f[0]),
                                 im.is_zero ? wf.y : (wf.y + im.sh_mid_f[1]),
                                 im.is_zero ? wf.z : (wf.z + im.sh_mid_f[2])};
-            int32_t cid = 0;
-            if (!fp32_cell_id(f, g, cid)) {
+            int32_t bx = 0, by = 0, bz = 0, cid = 0;
+            if (!fp32_cell_id_3d(f, g, bx, by, bz, cid)) {
                 continue;
             }
             const int32_t pos = atomicAdd(&cell_cursor[cid], 1);
             sorted_fmid[pos] = SortedFmid{f[0], f[1], f[2], static_cast<int32_t>(i)};
             sorted_pub_img[pos] = SortedPubImg{im.img[0] - wr.x, im.img[1] - wr.y, im.img[2] - wr.z,
                                                im.is_zero ? 1 : 0};
+            if constexpr (WriteTc) {
+                const char4 q = quantize_cell_local_s8(f, g, bx, by, bz);
+                sorted_tc_b[pos] = pack_tc_s8_b_col(q.x, q.y, q.z);
+            }
             if (im.is_zero) {
                 const int32_t zpos = warp_atomic_add_i32(zero_cursor);
                 zero_ords[zpos] = pos;
@@ -2250,7 +2288,7 @@ inline int64_t estimate_output_capacity(size_t count, double volume, double cuto
 
 inline bool build_grid_geom(const double src_min[3], const double src_max[3], double cutoff,
                             bool periodic, size_t count, const double approx_origin[3], GridGeom& g,
-                            uint64_t& total_cells) {
+                            uint64_t& total_cells, bool tensor_core = false, double dom_vol = 0.0) {
     const double pad = periodic ? 1.05 * cutoff : 0.05 * cutoff;
     double raw_cells = 1.0;
     for (int c = 0; c < 3; ++c) {
@@ -2275,9 +2313,10 @@ inline bool build_grid_geom(const double src_min[3], const double src_max[3], do
         raw_cells *= std::max(1.0, ext / cutoff + 4.0);
     }
 
-    // Keep bin_scale = 1.0 up to ~10M cells; gently scale up to 1.20 for
-    // 10M..64M cells so cell_start stays L2-resident without hurting search,
-    // and up to 2.0 above 64M cells on ultra-large N >= 32M clouds.
+    // Keep bin_scale = 1.0 up to ~10M cells for scalar search; for sm_80+ INT8
+    // Tensor Core search, size coarse cells adaptively toward ~16 atoms/cell
+    // (bin_scale in [1.005, 3.0]), shrinking cell_start 5x-27x into L1/L2 while
+    // m16n8k32.s8 screens 128 pairs per MMA instruction.
     double bin_scale = 1.0;
     constexpr double kL2Cells = 10'000'000.0;
     constexpr double kMaxIdealCells = 64'000'000.0;
@@ -2285,6 +2324,20 @@ inline bool build_grid_geom(const double src_min[3], const double src_max[3], do
         bin_scale = std::clamp(std::cbrt(raw_cells / kMaxIdealCells), 1.0, 2.0);
     } else if (raw_cells > kL2Cells) {
         bin_scale = std::clamp(std::cbrt(raw_cells / kL2Cells), 1.0, 1.20);
+    }
+    if (tensor_core && device_supports_tc_s8()) {
+        double vol = dom_vol;
+        if (!std::isfinite(vol) || vol <= 0.0) {
+            vol = 1.0;
+            for (int c = 0; c < 3; ++c) {
+                vol *= std::max(src_max[c] - src_min[c], 1.0e-6);
+            }
+        }
+        const double r3 = cutoff * cutoff * cutoff;
+        const double lambda =
+            (std::isfinite(r3) && r3 > 0.0) ? ((static_cast<double>(count) / vol) * r3) : 1.0;
+        const double tc_scale = std::clamp(std::cbrt(20.0 / std::max(lambda, 1.0e-12)), 1.005, 3.2);
+        bin_scale = std::max(bin_scale, tc_scale);
     }
     const float inv_bin_f = static_cast<float>(1.0 / (bin_scale * cutoff));
     if (!std::isfinite(inv_bin_f) || inv_bin_f <= 0.0f) {
@@ -2542,10 +2595,12 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     // For 3P periodic cell-list search, precompute the unit-cell GridGeom on
     // host and fuse core cell-counting + boundary-atom compaction directly into
     // wrap_periodic_kernel (saving an entire pass over w_f4/wraps4).
+    const bool want_tc_s8 = options.tensor_core && device_supports_tc_s8();
     GridGeom pre_g{};
     uint64_t pre_total_cells = 0;
     bool use_fused_3p_count = false;
-    if (active_mask == 7U && !quadratic_algo && !options.tensor_core && count >= 1024U) {
+    if (active_mask == 7U && !quadratic_algo && (!options.tensor_core || want_tc_s8) &&
+        count >= 1024U) {
         double u_min[3] = {std::numeric_limits<double>::infinity(),
                            std::numeric_limits<double>::infinity(),
                            std::numeric_limits<double>::infinity()};
@@ -2569,8 +2624,10 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             u_min[c] -= slack;
             u_max[c] += slack;
         }
-        use_fused_3p_count = build_grid_geom(u_min, u_max, options.cutoff, true, count,
-                                             approx_origin.data(), pre_g, pre_total_cells);
+        const double pre_vol = compute_domain_volume(u_min, u_max, cell, 7U);
+        use_fused_3p_count =
+            build_grid_geom(u_min, u_max, options.cutoff, true, count, approx_origin.data(), pre_g,
+                            pre_total_cells, want_tc_s8, pre_vol);
     }
     DeviceBuffer<int32_t> d_pre_counts(storage, use_fused_3p_count ? pre_total_cells + 1 : 0);
     DeviceBuffer<int32_t> d_pre_boundary(storage, use_fused_3p_count ? count : 0);
@@ -2670,10 +2727,11 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                                            sink, gpu_sorted);
     }
 
+    const double domain_vol = compute_domain_volume(src_min, src_max, cell, active_mask);
     GridGeom g{};
     uint64_t total_cells = 0;
     if (!build_grid_geom(src_min, src_max, options.cutoff, periodic, count, approx_origin.data(), g,
-                         total_cells)) {
+                         total_cells, want_tc_s8, domain_vol)) {
         return false;
     }
 
@@ -2706,6 +2764,10 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                                       fast_reject_r2, fast_accept_r2)) {
             return false;
         }
+        int32_t tc_s8_r_rej2 = 0;
+        const bool use_tc_s8_0p =
+            want_tc_s8 && fast_fp32 &&
+            build_tc_s8_cell_screen_params(max_err_0p, options.cutoff, r_pad_f, g, tc_s8_r_rej2);
         if (!options.tensor_core && !fast_fp32) {
             return false;
         }
@@ -2713,12 +2775,16 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         // Only allocate 32-byte SortedPosD for FP64 when positions exceed L2
         // capacity (~48 MiB on RTX 5070 Ti -> count >= 2M); below 2M direct L2
         // hits avoid extra scatter bandwidth.
-        const bool use_sorted_pos_d = std::is_same_v<T, double> && !options.tensor_core &&
-                                      (options.vectors || options.distances) &&
-                                      count >= (2ULL << 20);
+        const bool use_sorted_pos_d =
+            std::is_same_v<T, double> && (!options.tensor_core || use_tc_s8_0p) &&
+            (options.vectors || options.distances) && count >= (2ULL << 20);
         DeviceBuffer<int32_t> d_cell_start(storage, total_cells + 1);
         DeviceBuffer<SortedFmid> d_sorted_fmid(storage, count);
         DeviceBuffer<SortedPosD> d_sorted_pos_d(storage, use_sorted_pos_d ? count : 0);
+        DeviceBuffer<uint4> d_sorted_tc_b(storage, use_tc_s8_0p ? count : 0);
+        DeviceBuffer<int32_t> d_tile_offsets(storage, 0);
+        DeviceBuffer<TcCellTile> d_tiles(storage, 0);
+        size_t max_tc_tiles = 0;
         {
             DeviceBuffer<int32_t> d_cell_counts(storage, total_cells + 1);
             DeviceBuffer<int32_t> d_cell_cursor(storage, total_cells + 1);
@@ -2742,13 +2808,21 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                                   (total_cells + 1) * sizeof(int32_t), cudaMemcpyDeviceToDevice,
                                   stream),
                   "copy CUDA 0P cell cursors");
-            scatter_0p_kernel<T><<<atom_blocks, kBlock, 0, stream>>>(
+            scatter_0p_kernel<T, false><<<atom_blocks, kBlock, 0, stream>>>(
                 d_pos_ptr, static_cast<int64_t>(count), g, d_cell_cursor.data(),
                 d_sorted_fmid.data(), d_sorted_pos_d.data());
             check(cudaGetLastError(), "launch CUDA 0P cell scatter");
+            if (use_tc_s8_0p) {
+                pack_tc_b_linear_kernel<<<atom_blocks, kBlock, 0, stream>>>(
+                    d_sorted_fmid.data(), static_cast<int64_t>(count), g.inv_bin_f,
+                    d_sorted_tc_b.data());
+                check(cudaGetLastError(), "launch CUDA 0P linear TC pack");
+                max_tc_tiles = build_tc_cell_tiles_async(d_cell_start.data(), total_cells, count,
+                                                         d_tile_offsets, d_tiles, storage, stream);
+            }
         }
 
-        if (options.tensor_core) {
+        if (options.tensor_core && !use_tc_s8_0p) {
             return try_run_tc_brick_cell_list<T, false>(
                 d_pos_ptr, d_sorted_fmid.data(), nullptr, nullptr, d_cell_start.data(), count,
                 static_cast<int64_t>(count), 1, 0, max_err_0p, r_pad_f, g, cell, offset, options,
@@ -2759,6 +2833,9 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         sink.diagnostics().target_nodes =
             std::max<uint64_t>(sink.diagnostics().target_nodes, static_cast<uint64_t>(count));
         sink.diagnostics().cell_list_sources += count;
+        if (use_tc_s8_0p) {
+            sink.diagnostics().tensor_core_sources += count;
+        }
 
         DenseSearchParams sp{};
         std::copy(cell.begin(), cell.end(), sp.cell);
@@ -2788,9 +2865,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
         const uint64_t max_batch_edges =
             (Sink::kIsDeviceSink && count >= (8ULL << 20)) ? (48ULL << 20) : (16ULL << 20);
-        const double dom_vol = compute_domain_volume(src_min, src_max, cell, 0U);
         const int64_t out_cap =
-            estimate_output_capacity(count, dom_vol, options.cutoff, options.half_list,
+            estimate_output_capacity(count, domain_vol, options.cutoff, options.half_list,
                                      options.include_self, init_budget, max_batch_edges);
         const int64_t ambig_cap = std::min<int64_t>(std::max<int64_t>(out_cap, 1 << 14), 1 << 19);
 
@@ -2806,37 +2882,67 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         DeviceBuffer<unsigned long long> d_status(storage, 6);
         DeviceBuffer<int> d_bad_shift(storage, 1);
 
-        size_t batch_size = (Sink::kIsDeviceSink && count >= (8ULL << 20))
-                                ? count
-                                : std::min<size_t>(count, 4'194'304U);
+        size_t total_items = use_tc_s8_0p ? max_tc_tiles : count;
+        size_t batch_size = use_tc_s8_0p ? total_items
+                                         : ((Sink::kIsDeviceSink && count >= (8ULL << 20))
+                                                ? count
+                                                : std::min<size_t>(count, 4'194'304U));
+        bool tc_tiles_exact_known = false;
         size_t first = 0;
         bool reserved_estimate = false;
-        while (first < count) {
+        while (first < total_items) {
             step3_timer.begin(stream);
-            const size_t n = std::min(batch_size, count - first);
+            const size_t n = std::min(batch_size, total_items - first);
             const uint64_t remaining_budget =
                 static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
             check(cudaMemsetAsync(d_status.data(), 0, 6 * sizeof(unsigned long long), stream),
                   "clear CUDA 0P search status");
             check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
                   "clear CUDA shift status");
-            const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
-            if (options.half_list) {
-                search_core_halfshell_kernel<T, false, true><<<blocks, kBlock, 0, stream>>>(
-                    d_pos_ptr, nullptr, d_sorted_fmid.data(), d_sorted_pos_d.data(),
-                    d_cell_start.data(), static_cast<int64_t>(first), static_cast<int64_t>(n), sp,
-                    d_out_source.data(), d_out_target.data(), nullptr, d_out_vectors.data(),
-                    d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
-                    d_bad_shift.data());
+            if (use_tc_s8_0p) {
+                const unsigned blocks =
+                    static_cast<unsigned>((n + kTcCellWarps - 1) / kTcCellWarps);
+                if (options.half_list) {
+                    tc_s8_core_halfshell_kernel<T, false, true>
+                        <<<blocks, kTcCellThreads, 0, stream>>>(
+                            d_pos_ptr, nullptr, d_sorted_fmid.data(), d_sorted_pos_d.data(),
+                            d_sorted_tc_b.data(), d_cell_start.data(), d_tiles.data(),
+                            d_tile_offsets.data(), static_cast<int64_t>(total_cells),
+                            static_cast<int32_t>(first), static_cast<int32_t>(n), tc_s8_r_rej2, sp,
+                            d_out_source.data(), d_out_target.data(), nullptr, d_out_vectors.data(),
+                            d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap,
+                            d_status.data(), d_bad_shift.data());
+                } else {
+                    tc_s8_core_halfshell_kernel<T, false, false>
+                        <<<blocks, kTcCellThreads, 0, stream>>>(
+                            d_pos_ptr, nullptr, d_sorted_fmid.data(), d_sorted_pos_d.data(),
+                            d_sorted_tc_b.data(), d_cell_start.data(), d_tiles.data(),
+                            d_tile_offsets.data(), static_cast<int64_t>(total_cells),
+                            static_cast<int32_t>(first), static_cast<int32_t>(n), tc_s8_r_rej2, sp,
+                            d_out_source.data(), d_out_target.data(), nullptr, d_out_vectors.data(),
+                            d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap,
+                            d_status.data(), d_bad_shift.data());
+                }
+                check(cudaGetLastError(), "launch CUDA 0P INT8 TC half-shell search");
             } else {
-                search_core_halfshell_kernel<T, false, false><<<blocks, kBlock, 0, stream>>>(
-                    d_pos_ptr, nullptr, d_sorted_fmid.data(), d_sorted_pos_d.data(),
-                    d_cell_start.data(), static_cast<int64_t>(first), static_cast<int64_t>(n), sp,
-                    d_out_source.data(), d_out_target.data(), nullptr, d_out_vectors.data(),
-                    d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
-                    d_bad_shift.data());
+                const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
+                if (options.half_list) {
+                    search_core_halfshell_kernel<T, false, true><<<blocks, kBlock, 0, stream>>>(
+                        d_pos_ptr, nullptr, d_sorted_fmid.data(), d_sorted_pos_d.data(),
+                        d_cell_start.data(), static_cast<int64_t>(first), static_cast<int64_t>(n),
+                        sp, d_out_source.data(), d_out_target.data(), nullptr, d_out_vectors.data(),
+                        d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
+                        d_bad_shift.data());
+                } else {
+                    search_core_halfshell_kernel<T, false, false><<<blocks, kBlock, 0, stream>>>(
+                        d_pos_ptr, nullptr, d_sorted_fmid.data(), d_sorted_pos_d.data(),
+                        d_cell_start.data(), static_cast<int64_t>(first), static_cast<int64_t>(n),
+                        sp, d_out_source.data(), d_out_target.data(), nullptr, d_out_vectors.data(),
+                        d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
+                        d_bad_shift.data());
+                }
+                check(cudaGetLastError(), "launch CUDA 0P half-shell search");
             }
-            check(cudaGetLastError(), "launch CUDA 0P half-shell search");
             unsigned long long status_host[6]{};
             int shift_err = 0;
             download(std::span<unsigned long long>(status_host, 6), d_status.data(), stream);
@@ -2846,6 +2952,16 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             if (status_host[3] != 0ULL) {
                 if (status_host[2] > remaining_budget) {
                     throw SearchError("resource limit exceeded: output edges");
+                }
+                if (use_tc_s8_0p && !tc_tiles_exact_known) {
+                    int32_t exact_tiles = 0;
+                    download(std::span<int32_t>(&exact_tiles, 1),
+                             d_tile_offsets.data() + total_cells, stream);
+                    finish(stream);
+                    total_items = static_cast<size_t>(std::max(0, exact_tiles));
+                    tc_tiles_exact_known = true;
+                    batch_size = std::max<size_t>(1, total_items / 2U);
+                    continue;
                 }
                 if (n > 1) {
                     batch_size = std::max<size_t>(1, n / 2U);
@@ -2883,21 +2999,22 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             sink.diagnostics().candidates += status_host[0];
             sink.diagnostics().exact_resolutions += status_host[4];
             const int64_t edge_count = static_cast<int64_t>(status_host[2]);
-            const bool is_whole_single_batch = single_batch && first == 0 && first + n == count;
+            const bool is_whole_single_batch =
+                single_batch && first == 0 && first + n == total_items;
             if (is_whole_single_batch && options.ordering != Ordering::unspecified) {
                 gpu_sorted = sort_soa_on_device<T>(
                     edge_count, options.ordering, offset + static_cast<int64_t>(count), true,
                     d_out_source, d_out_target, d_out_shifts, d_out_vectors, d_out_distances,
                     options.vectors, options.distances, storage, stream);
             }
-            if (!reserved_estimate && first + n < count && edge_count > 0) {
+            if (!reserved_estimate && first + n < total_items && edge_count > 0) {
                 const uint64_t projected =
                     sink.current_edges() +
-                    std::min<uint64_t>(remaining_budget,
-                                       static_cast<uint64_t>(
-                                           static_cast<double>(edge_count) *
-                                           (static_cast<double>(count) / static_cast<double>(n)) *
-                                           1.1));
+                    std::min<uint64_t>(
+                        remaining_budget,
+                        static_cast<uint64_t>(
+                            static_cast<double>(edge_count) *
+                            (static_cast<double>(total_items) / static_cast<double>(n)) * 1.1));
                 sink.reserve_hint(projected, options.vectors, options.distances);
                 reserved_estimate = true;
             }
@@ -3072,12 +3189,13 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
 
     const size_t boundary_count = static_cast<size_t>(std::max(0, wrap_summary.boundary_count));
     const bool use_split_core_halo =
-        !options.tensor_core && split_ok && boundary_count <= count / 2U;
+        (!options.tensor_core || want_tc_s8) && split_ok && boundary_count <= count / 2U;
 
     // =========================================================================
     // FAST PATH 2: SPLIT CORE-HALO PERIODIC
     // =========================================================================
     if (use_split_core_halo) {
+        const bool use_tc_s8_split = want_tc_s8;
         const bool fused_ready = use_fused_3p_count && wrap_summary.pre_grid_miss == 0;
         if (fused_ready) {
             g = pre_g;
@@ -3089,6 +3207,13 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         DeviceBuffer<int32_t> d_core_start(storage, total_cells + 1);
         DeviceBuffer<SortedFmid> d_core_fmid(storage, count);
         DeviceBuffer<SortedPosD> d_core_pos_d(storage, use_sorted_pos_d ? count : 0);
+        DeviceBuffer<uint4> d_core_tc_b(storage, use_tc_s8_split ? count : 0);
+        DeviceBuffer<int32_t> d_core_tile_offsets(storage, 0);
+        DeviceBuffer<TcCellTile> d_core_tiles(storage, 0);
+        size_t max_core_tc_tiles = 0;
+        DeviceBuffer<int32_t> d_halo_q_tile_offsets(storage, 0);
+        DeviceBuffer<TcCellTile> d_halo_q_tiles(storage, 0);
+        size_t max_halo_q_tc_tiles = 0;
         DeviceBuffer<int32_t> d_boundary_atoms(storage, fused_ready ? 0 : boundary_count);
         if (fused_ready) {
             d_boundary_atoms.swap(d_pre_boundary);
@@ -3097,6 +3222,7 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             storage, boundary_count > 0 && !halo_images.empty() ? total_cells + 1 : 0);
         DeviceBuffer<SortedFmid> d_halo_fmid(storage, 0);
         DeviceBuffer<SortedPubImg> d_halo_pub_img(storage, 0);
+        DeviceBuffer<uint4> d_halo_tc_b(storage, 0);
 
         int64_t halo_node_count = 0;
         CountSummary halo_csum{double_to_ordered(0.0), double_to_ordered(0.0), 0};
@@ -3136,10 +3262,19 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                                   (total_cells + 1) * sizeof(int32_t), cudaMemcpyDeviceToDevice,
                                   stream),
                   "copy CUDA core scatter cursors");
-            scatter_core_kernel<T><<<atom_blocks, kBlock, 0, stream>>>(
+            scatter_core_kernel<T, false><<<atom_blocks, kBlock, 0, stream>>>(
                 d_pos_ptr, d_w_f4.data(), static_cast<int64_t>(count), g, d_cell_cursor.data(),
                 d_core_fmid.data(), d_core_pos_d.data());
             check(cudaGetLastError(), "launch CUDA core scatter");
+            if (use_tc_s8_split) {
+                pack_tc_b_linear_kernel<<<atom_blocks, kBlock, 0, stream>>>(
+                    d_core_fmid.data(), static_cast<int64_t>(count), g.inv_bin_f,
+                    d_core_tc_b.data());
+                check(cudaGetLastError(), "launch CUDA core linear TC pack");
+                max_core_tc_tiles =
+                    build_tc_cell_tiles_async(d_core_start.data(), total_cells, count,
+                                              d_core_tile_offsets, d_core_tiles, storage, stream);
+            }
 
             if (boundary_count > 0 && !halo_images.empty()) {
                 DeviceBuffer<GpuImage> d_halo_images(storage, halo_images.size());
@@ -3177,18 +3312,31 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                                                       static_cast<size_t>(halo_node_count));
                     DeviceBuffer<SortedPubImg> built_hp(storage,
                                                         static_cast<size_t>(halo_node_count));
+                    DeviceBuffer<uint4> built_hb(
+                        storage, use_tc_s8_split ? static_cast<size_t>(halo_node_count) : 0U);
                     check(cudaMemcpyAsync(d_cell_cursor.data(), d_halo_start.data(),
                                           (total_cells + 1) * sizeof(int32_t),
                                           cudaMemcpyDeviceToDevice, stream),
                           "copy CUDA halo scatter cursors");
-                    scatter_halo_only_kernel<<<bblocks, kBlock, 0, stream>>>(
+                    scatter_halo_only_kernel<false><<<bblocks, kBlock, 0, stream>>>(
                         d_w_f4.data(), d_wraps4.data(), d_boundary_atoms.data(),
                         static_cast<int64_t>(boundary_count), d_halo_images.data(),
                         static_cast<int>(halo_images.size()), g, d_cell_cursor.data(),
                         built_hf.data(), built_hp.data());
                     check(cudaGetLastError(), "launch CUDA boundary halo scatter");
+                    if (use_tc_s8_split) {
+                        const unsigned hblocks = static_cast<unsigned>(
+                            (static_cast<size_t>(halo_node_count) + kBlock - 1) / kBlock);
+                        pack_tc_b_linear_kernel<<<hblocks, kBlock, 0, stream>>>(
+                            built_hf.data(), halo_node_count, g.inv_bin_f, built_hb.data());
+                        check(cudaGetLastError(), "launch CUDA halo linear TC pack");
+                        max_halo_q_tc_tiles = build_tc_halo_query_tiles_async(
+                            d_core_start.data(), d_halo_start.data(), total_cells, g, count,
+                            d_halo_q_tile_offsets, d_halo_q_tiles, storage, stream);
+                    }
                     d_halo_fmid.swap(built_hf);
                     d_halo_pub_img.swap(built_hp);
+                    d_halo_tc_b.swap(built_hb);
                 }
             } else {
                 require_search(static_cast<int64_t>(count) <= options.budget.nodes,
@@ -3210,12 +3358,20 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             !fast_fp32) {
             return false;
         }
+        int32_t tc_s8_r_rej2 = 0;
+        if (use_tc_s8_split &&
+            !build_tc_s8_cell_screen_params(max_err, options.cutoff, r_pad_f, g, tc_s8_r_rej2)) {
+            return false;
+        }
 
         const int64_t total_nodes = static_cast<int64_t>(count) + halo_node_count;
         sink.diagnostics().images += static_cast<uint64_t>(image_count);
         sink.diagnostics().target_nodes =
             std::max<uint64_t>(sink.diagnostics().target_nodes, static_cast<uint64_t>(total_nodes));
         sink.diagnostics().cell_list_sources += count;
+        if (use_tc_s8_split) {
+            sink.diagnostics().tensor_core_sources += count;
+        }
 
         DenseSearchParams sp{};
         std::copy(cell.begin(), cell.end(), sp.cell);
@@ -3283,6 +3439,57 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                                       2LL * static_cast<int64_t>(wrap_summary.max_abs_wrap);
 
         auto launch_core = [&](size_t first, size_t n, int32_t* shifts_ptr) {
+            if (use_tc_s8_split) {
+                const unsigned blocks =
+                    static_cast<unsigned>((n + kTcCellWarps - 1) / kTcCellWarps);
+                if (has_nonzero_wraps) {
+                    if (options.half_list) {
+                        tc_s8_core_halfshell_kernel<T, true, true>
+                            <<<blocks, kTcCellThreads, 0, stream>>>(
+                                d_pos_ptr, d_wraps4.data(), d_core_fmid.data(), d_core_pos_d.data(),
+                                d_core_tc_b.data(), d_core_start.data(), d_core_tiles.data(),
+                                d_core_tile_offsets.data(), static_cast<int64_t>(total_cells),
+                                static_cast<int32_t>(first), static_cast<int32_t>(n), tc_s8_r_rej2,
+                                sp, d_out_source.data(), d_out_target.data(), shifts_ptr,
+                                d_out_vectors.data(), d_out_distances.data(), out_cap,
+                                d_ambig.data(), ambig_cap, d_status.data(), d_bad_shift.data());
+                    } else {
+                        tc_s8_core_halfshell_kernel<T, true, false>
+                            <<<blocks, kTcCellThreads, 0, stream>>>(
+                                d_pos_ptr, d_wraps4.data(), d_core_fmid.data(), d_core_pos_d.data(),
+                                d_core_tc_b.data(), d_core_start.data(), d_core_tiles.data(),
+                                d_core_tile_offsets.data(), static_cast<int64_t>(total_cells),
+                                static_cast<int32_t>(first), static_cast<int32_t>(n), tc_s8_r_rej2,
+                                sp, d_out_source.data(), d_out_target.data(), shifts_ptr,
+                                d_out_vectors.data(), d_out_distances.data(), out_cap,
+                                d_ambig.data(), ambig_cap, d_status.data(), d_bad_shift.data());
+                    }
+                } else {
+                    if (options.half_list) {
+                        tc_s8_core_halfshell_kernel<T, false, true>
+                            <<<blocks, kTcCellThreads, 0, stream>>>(
+                                d_pos_ptr, nullptr, d_core_fmid.data(), d_core_pos_d.data(),
+                                d_core_tc_b.data(), d_core_start.data(), d_core_tiles.data(),
+                                d_core_tile_offsets.data(), static_cast<int64_t>(total_cells),
+                                static_cast<int32_t>(first), static_cast<int32_t>(n), tc_s8_r_rej2,
+                                sp, d_out_source.data(), d_out_target.data(), shifts_ptr,
+                                d_out_vectors.data(), d_out_distances.data(), out_cap,
+                                d_ambig.data(), ambig_cap, d_status.data(), d_bad_shift.data());
+                    } else {
+                        tc_s8_core_halfshell_kernel<T, false, false>
+                            <<<blocks, kTcCellThreads, 0, stream>>>(
+                                d_pos_ptr, nullptr, d_core_fmid.data(), d_core_pos_d.data(),
+                                d_core_tc_b.data(), d_core_start.data(), d_core_tiles.data(),
+                                d_core_tile_offsets.data(), static_cast<int64_t>(total_cells),
+                                static_cast<int32_t>(first), static_cast<int32_t>(n), tc_s8_r_rej2,
+                                sp, d_out_source.data(), d_out_target.data(), shifts_ptr,
+                                d_out_vectors.data(), d_out_distances.data(), out_cap,
+                                d_ambig.data(), ambig_cap, d_status.data(), d_bad_shift.data());
+                    }
+                }
+                check(cudaGetLastError(), "launch CUDA split core INT8 TC half-shell search");
+                return;
+            }
             const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
             if (has_nonzero_wraps) {
                 if (options.half_list) {
@@ -3322,6 +3529,33 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
 
         auto launch_halo = [&](size_t first, size_t n, int64_t cap) {
             if (n == 0 || halo_node_count == 0) {
+                return;
+            }
+            if (use_tc_s8_split) {
+                const unsigned blocks =
+                    static_cast<unsigned>((n + kTcCellWarps - 1) / kTcCellWarps);
+                if (options.half_list) {
+                    tc_s8_periodic_27_kernel<T, false, true><<<blocks, kTcCellThreads, 0, stream>>>(
+                        d_pos_ptr, d_wraps4.data(), d_core_fmid.data(), d_halo_q_tiles.data(),
+                        d_halo_q_tile_offsets.data(), static_cast<int64_t>(total_cells),
+                        static_cast<int32_t>(first), static_cast<int32_t>(n), d_halo_fmid.data(),
+                        d_halo_pub_img.data(), d_halo_tc_b.data(), d_halo_start.data(),
+                        tc_s8_r_rej2, sp, d_out_source.data(), d_out_target.data(),
+                        d_out_shifts.data(), d_out_vectors.data(), d_out_distances.data(), cap,
+                        d_ambig.data(), ambig_cap, d_status.data(), d_bad_shift.data());
+                } else {
+                    tc_s8_periodic_27_kernel<T, false, false>
+                        <<<blocks, kTcCellThreads, 0, stream>>>(
+                            d_pos_ptr, d_wraps4.data(), d_core_fmid.data(), d_halo_q_tiles.data(),
+                            d_halo_q_tile_offsets.data(), static_cast<int64_t>(total_cells),
+                            static_cast<int32_t>(first), static_cast<int32_t>(n),
+                            d_halo_fmid.data(), d_halo_pub_img.data(), d_halo_tc_b.data(),
+                            d_halo_start.data(), tc_s8_r_rej2, sp, d_out_source.data(),
+                            d_out_target.data(), d_out_shifts.data(), d_out_vectors.data(),
+                            d_out_distances.data(), cap, d_ambig.data(), ambig_cap, d_status.data(),
+                            d_bad_shift.data());
+                }
+                check(cudaGetLastError(), "launch CUDA split boundary INT8 TC halo search");
                 return;
             }
             const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
@@ -3445,6 +3679,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
 
         bool done_combined = false;
         bool reserved_estimate = false;
+        const size_t core_total_init = use_tc_s8_split ? max_core_tc_tiles : count;
+        const size_t halo_total_init = use_tc_s8_split ? max_halo_q_tc_tiles : boundary_count;
         // Combine Core + Halo in ONE GPU pass whenever GPU-resident, ordered, or
         // non-zero wraps, avoiding extra host syncs and DeviceSink reallocations.
         if (!skip_core_shifts && (Sink::kIsDeviceSink || count <= 4'194'304U)) {
@@ -3454,12 +3690,12 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
                   "clear CUDA shift status");
             const bool defer_core_zero_shifts = !has_nonzero_wraps;
-            launch_core(0, count, defer_core_zero_shifts ? nullptr : d_out_shifts.data());
+            launch_core(0, core_total_init, defer_core_zero_shifts ? nullptr : d_out_shifts.data());
             if (defer_core_zero_shifts) {
                 snapshot_u64_kernel<<<1, 1, 0, stream>>>(&d_status.data()[2], &d_status.data()[5]);
                 check(cudaGetLastError(), "snapshot CUDA core edge count");
             }
-            launch_halo(0, boundary_count, out_cap);
+            launch_halo(0, halo_total_init, out_cap);
             bool overflowed = false;
             finish_search_batch(d_out_shifts.data(), out_cap, single_batch, defer_core_zero_shifts,
                                 false, count, count, 1.0, reserved_estimate, overflowed);
@@ -3469,22 +3705,37 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         }
 
         if (!done_combined) {
+            size_t core_items = core_total_init;
+            size_t halo_items = halo_total_init;
+            if (use_tc_s8_split) {
+                int32_t exact_core_tiles = 0;
+                download(std::span<int32_t>(&exact_core_tiles, 1),
+                         d_core_tile_offsets.data() + total_cells, stream);
+                int32_t exact_halo_tiles = 0;
+                if (halo_node_count > 0) {
+                    download(std::span<int32_t>(&exact_halo_tiles, 1),
+                             d_halo_q_tile_offsets.data() + total_cells, stream);
+                }
+                finish(stream);
+                core_items = static_cast<size_t>(std::max(0, exact_core_tiles));
+                halo_items = static_cast<size_t>(std::max(0, exact_halo_tiles));
+            }
             int32_t* core_shifts_ptr = skip_core_shifts ? nullptr : d_out_shifts.data();
-            size_t batch_size = std::min<size_t>(count, 4'194'304U);
+            size_t batch_size = std::min<size_t>(core_items, 4'194'304U);
             if (!skip_core_shifts && count <= 4'194'304U) {
-                batch_size = std::max<size_t>(1, count / 2U);
+                batch_size = std::max<size_t>(1, core_items / 2U);
             }
             const double halo_headroom = halo_node_count > 0 ? 1.15 : 1.0;
-            for (size_t first = 0; first < count;) {
+            for (size_t first = 0; first < core_items;) {
                 step3_timer.begin(stream);
-                const size_t n = std::min(batch_size, count - first);
+                const size_t n = std::min(batch_size, core_items - first);
                 check(cudaMemsetAsync(d_status.data(), 0, 6 * sizeof(unsigned long long), stream),
                       "clear CUDA core search status");
                 check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
                       "clear CUDA shift status");
                 launch_core(first, n, core_shifts_ptr);
                 bool overflowed = false;
-                finish_search_batch(core_shifts_ptr, out_cap, false, false, true, n, count,
+                finish_search_batch(core_shifts_ptr, out_cap, false, false, true, n, core_items,
                                     halo_headroom, reserved_estimate, overflowed);
                 if (overflowed) {
                     if (n > 1) {
@@ -3495,11 +3746,11 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                 }
                 first += n;
             }
-            if (halo_node_count > 0 && boundary_count > 0) {
-                size_t hbatch = std::min<size_t>(boundary_count, 4'194'304U);
-                for (size_t first = 0; first < boundary_count;) {
+            if (halo_node_count > 0 && halo_items > 0) {
+                size_t hbatch = std::min<size_t>(halo_items, 4'194'304U);
+                for (size_t first = 0; first < halo_items;) {
                     step3_timer.begin(stream);
-                    const size_t n = std::min(hbatch, boundary_count - first);
+                    const size_t n = std::min(hbatch, halo_items - first);
                     check(
                         cudaMemsetAsync(d_status.data(), 0, 6 * sizeof(unsigned long long), stream),
                         "clear CUDA halo search status");
@@ -3508,7 +3759,7 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                     launch_halo(first, n, halo_out_cap);
                     bool overflowed = false;
                     finish_search_batch(d_out_shifts.data(), halo_out_cap, false, false, false, n,
-                                        boundary_count, 1.0, reserved_estimate, overflowed);
+                                        halo_items, 1.0, reserved_estimate, overflowed);
                     if (overflowed) {
                         if (n > 1) {
                             hbatch = std::max<size_t>(1, n / 2U);
@@ -3529,6 +3780,7 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     DeviceBuffer<int32_t> d_cell_start(storage, total_cells + 1);
     DeviceBuffer<SortedFmid> d_sorted_fmid(storage, 0);
     DeviceBuffer<SortedPubImg> d_sorted_pub_img(storage, 0);
+    DeviceBuffer<uint4> d_sorted_tc_b(storage, 0);
     DeviceBuffer<int32_t> d_zero_ords(storage, count);
     int64_t node_count = 0;
     CountSummary count_summary{double_to_ordered(0.0), double_to_ordered(0.0), 0};
@@ -3575,24 +3827,26 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
 
         DeviceBuffer<SortedFmid> built_fmid(storage, static_cast<size_t>(node_count));
         DeviceBuffer<SortedPubImg> built_pub(storage, static_cast<size_t>(node_count));
+        DeviceBuffer<uint4> built_tc_b(storage, want_tc_s8 ? static_cast<size_t>(node_count) : 0U);
         check(cudaMemcpyAsync(d_cell_cursor.data(), d_cell_start.data(),
                               (total_cells + 1) * sizeof(int32_t), cudaMemcpyDeviceToDevice,
                               stream),
               "copy CUDA unified scatter cursors");
-        scatter_unified_halo_kernel<<<atom_blocks, kBlock, 0, stream>>>(
+        scatter_unified_halo_kernel<false><<<atom_blocks, kBlock, 0, stream>>>(
             d_w_f4.data(), d_wraps4.data(), static_cast<int64_t>(count), d_images.data(),
             static_cast<int>(active_images.size()), g, d_cell_cursor.data(), built_fmid.data(),
             built_pub.data(), d_zero_ords.data(), d_zero_cursor.data());
         check(cudaGetLastError(), "launch CUDA unified halo scatter");
+        if (want_tc_s8 && node_count > 0) {
+            const unsigned nblocks =
+                static_cast<unsigned>((static_cast<size_t>(node_count) + kBlock - 1) / kBlock);
+            pack_tc_b_linear_kernel<<<nblocks, kBlock, 0, stream>>>(built_fmid.data(), node_count,
+                                                                    g.inv_bin_f, built_tc_b.data());
+            check(cudaGetLastError(), "launch CUDA unified linear TC pack");
+        }
         d_sorted_fmid.swap(built_fmid);
         d_sorted_pub_img.swap(built_pub);
-    }
-
-    {
-        DeviceBuffer<float4> empty_wf(storage, 0);
-        DeviceBuffer<int4> empty_wr(storage, 0);
-        d_w_f4.swap(empty_wf);
-        d_wraps4.swap(empty_wr);
+        d_sorted_tc_b.swap(built_tc_b);
     }
 
     const double max_err = ordered_to_double(count_summary.max_err_ord);
@@ -3606,9 +3860,60 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         return false;
     }
 
+    int32_t tc_s8_r_rej2 = 0;
+    const bool use_tc_s8_uni =
+        want_tc_s8 && fast_fp32 &&
+        build_tc_s8_cell_screen_params(max_err, options.cutoff, r_pad_f, g, tc_s8_r_rej2);
+
+    DeviceBuffer<SortedFmid> d_src_fmid(storage, use_tc_s8_uni ? count : 0U);
+    DeviceBuffer<int32_t> d_src_tile_offsets(storage, 0);
+    DeviceBuffer<TcCellTile> d_src_tiles(storage, 0);
+    size_t max_uni_tc_tiles = 0;
+    if (use_tc_s8_uni) {
+        DeviceBuffer<int32_t> d_src_counts(storage, total_cells + 1);
+        DeviceBuffer<int32_t> d_src_start(storage, total_cells + 1);
+        DeviceBuffer<int32_t> d_src_cursor(storage, total_cells + 1);
+        check(cudaMemsetAsync(d_src_counts.data(), 0, (total_cells + 1) * sizeof(int32_t), stream),
+              "clear CUDA unified TC source counts");
+        count_core_and_boundary_kernel<<<atom_blocks, kBlock, 0, stream>>>(
+            d_w_f4.data(), d_wraps4.data(), static_cast<int64_t>(count), g, d_src_counts.data(),
+            nullptr, nullptr);
+        check(cudaGetLastError(), "launch CUDA unified TC source count");
+        size_t scan_bytes = 0;
+        check(cub::DeviceScan::ExclusiveSum(nullptr, scan_bytes, d_src_counts.data(),
+                                            d_src_start.data(),
+                                            static_cast<int64_t>(total_cells + 1), stream),
+              "size CUDA unified TC source scan");
+        DeviceBuffer<std::byte> scan_ws(storage, scan_bytes);
+        check(cub::DeviceScan::ExclusiveSum(scan_ws.data(), scan_bytes, d_src_counts.data(),
+                                            d_src_start.data(),
+                                            static_cast<int64_t>(total_cells + 1), stream),
+              "scan CUDA unified TC source offsets");
+        check(cudaMemcpyAsync(d_src_cursor.data(), d_src_start.data(),
+                              (total_cells + 1) * sizeof(int32_t), cudaMemcpyDeviceToDevice,
+                              stream),
+              "copy CUDA unified TC source cursors");
+        scatter_core_kernel<T, false><<<atom_blocks, kBlock, 0, stream>>>(
+            d_pos_ptr, d_w_f4.data(), static_cast<int64_t>(count), g, d_src_cursor.data(),
+            d_src_fmid.data(), nullptr);
+        check(cudaGetLastError(), "launch CUDA unified TC source scatter");
+        max_uni_tc_tiles =
+            build_tc_cell_tiles_async(d_src_start.data(), total_cells, count, d_src_tile_offsets,
+                                      d_src_tiles, storage, stream);
+    }
+
+    {
+        DeviceBuffer<float4> empty_wf(storage, 0);
+        d_w_f4.swap(empty_wf);
+        if (!use_tc_s8_uni) {
+            DeviceBuffer<int4> empty_wr(storage, 0);
+            d_wraps4.swap(empty_wr);
+        }
+    }
+
     const int64_t max_shift_est = std::max({upper[0], upper[1], upper[2]}) +
                                   2LL * static_cast<int64_t>(wrap_summary.max_abs_wrap);
-    if (options.tensor_core) {
+    if (options.tensor_core && !use_tc_s8_uni) {
         return try_run_tc_brick_cell_list<T, true>(
             d_pos_ptr, d_sorted_fmid.data(), d_sorted_pub_img.data(), d_zero_ords.data(),
             d_cell_start.data(), count, node_count, image_count, max_shift_est, max_err, r_pad_f, g,
@@ -3622,6 +3927,9 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     sink.diagnostics().target_nodes =
         std::max<uint64_t>(sink.diagnostics().target_nodes, static_cast<uint64_t>(node_count));
     sink.diagnostics().cell_list_sources += count;
+    if (use_tc_s8_uni) {
+        sink.diagnostics().tensor_core_sources += count;
+    }
 
     DenseSearchParams sp{};
     std::copy(cell.begin(), cell.end(), sp.cell);
@@ -3648,9 +3956,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     const uint64_t init_budget = static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
     const uint64_t max_batch_edges =
         (Sink::kIsDeviceSink && count >= (8ULL << 20)) ? (48ULL << 20) : (16ULL << 20);
-    const double dom_vol = compute_domain_volume(src_min, src_max, cell, active_mask);
     const int64_t out_cap =
-        estimate_output_capacity(count, dom_vol, options.cutoff, options.half_list,
+        estimate_output_capacity(count, domain_vol, options.cutoff, options.half_list,
                                  options.include_self, init_budget, max_batch_edges);
     const int64_t ambig_cap = std::min<int64_t>(std::max<int64_t>(out_cap, 1 << 14), 1 << 19);
 
@@ -3663,37 +3970,64 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     DeviceBuffer<unsigned long long> d_status(storage, 6);
     DeviceBuffer<int> d_bad_shift(storage, 1);
 
-    size_t batch_size = (Sink::kIsDeviceSink && count >= (8ULL << 20))
-                            ? count
-                            : std::min<size_t>(count, 4'194'304U);
+    size_t uni_total_items = use_tc_s8_uni ? max_uni_tc_tiles : count;
+    size_t batch_size = use_tc_s8_uni ? uni_total_items
+                                      : ((Sink::kIsDeviceSink && count >= (8ULL << 20))
+                                             ? count
+                                             : std::min<size_t>(count, 4'194'304U));
+    bool uni_tiles_exact_known = false;
     size_t first = 0;
     bool reserved_estimate = false;
-    while (first < count) {
+    while (first < uni_total_items) {
         step3_timer.begin(stream);
-        const size_t n = std::min(batch_size, count - first);
+        const size_t n = std::min(batch_size, uni_total_items - first);
         const uint64_t remaining_budget =
             static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
         check(cudaMemsetAsync(d_status.data(), 0, 6 * sizeof(unsigned long long), stream),
               "clear CUDA unified search status");
         check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
               "clear CUDA shift status");
-        const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
-        if (options.half_list) {
-            search_unified_periodic_kernel<T, true><<<blocks, kBlock, 0, stream>>>(
-                d_pos_ptr, d_zero_ords.data(), d_sorted_fmid.data(), d_sorted_pub_img.data(),
-                d_cell_start.data(), static_cast<int64_t>(first), static_cast<int64_t>(n), sp,
-                d_out_source.data(), d_out_target.data(), d_out_shifts.data(), d_out_vectors.data(),
-                d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
-                d_bad_shift.data());
+        if (use_tc_s8_uni) {
+            const unsigned blocks = static_cast<unsigned>((n + kTcCellWarps - 1) / kTcCellWarps);
+            if (options.half_list) {
+                tc_s8_periodic_27_kernel<T, true, true><<<blocks, kTcCellThreads, 0, stream>>>(
+                    d_pos_ptr, d_wraps4.data(), d_src_fmid.data(), d_src_tiles.data(),
+                    d_src_tile_offsets.data(), static_cast<int64_t>(total_cells),
+                    static_cast<int32_t>(first), static_cast<int32_t>(n), d_sorted_fmid.data(),
+                    d_sorted_pub_img.data(), d_sorted_tc_b.data(), d_cell_start.data(),
+                    tc_s8_r_rej2, sp, d_out_source.data(), d_out_target.data(), d_out_shifts.data(),
+                    d_out_vectors.data(), d_out_distances.data(), out_cap, d_ambig.data(),
+                    ambig_cap, d_status.data(), d_bad_shift.data());
+            } else {
+                tc_s8_periodic_27_kernel<T, true, false><<<blocks, kTcCellThreads, 0, stream>>>(
+                    d_pos_ptr, d_wraps4.data(), d_src_fmid.data(), d_src_tiles.data(),
+                    d_src_tile_offsets.data(), static_cast<int64_t>(total_cells),
+                    static_cast<int32_t>(first), static_cast<int32_t>(n), d_sorted_fmid.data(),
+                    d_sorted_pub_img.data(), d_sorted_tc_b.data(), d_cell_start.data(),
+                    tc_s8_r_rej2, sp, d_out_source.data(), d_out_target.data(), d_out_shifts.data(),
+                    d_out_vectors.data(), d_out_distances.data(), out_cap, d_ambig.data(),
+                    ambig_cap, d_status.data(), d_bad_shift.data());
+            }
+            check(cudaGetLastError(), "launch CUDA unified INT8 TC periodic search");
         } else {
-            search_unified_periodic_kernel<T, false><<<blocks, kBlock, 0, stream>>>(
-                d_pos_ptr, d_zero_ords.data(), d_sorted_fmid.data(), d_sorted_pub_img.data(),
-                d_cell_start.data(), static_cast<int64_t>(first), static_cast<int64_t>(n), sp,
-                d_out_source.data(), d_out_target.data(), d_out_shifts.data(), d_out_vectors.data(),
-                d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
-                d_bad_shift.data());
+            const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
+            if (options.half_list) {
+                search_unified_periodic_kernel<T, true><<<blocks, kBlock, 0, stream>>>(
+                    d_pos_ptr, d_zero_ords.data(), d_sorted_fmid.data(), d_sorted_pub_img.data(),
+                    d_cell_start.data(), static_cast<int64_t>(first), static_cast<int64_t>(n), sp,
+                    d_out_source.data(), d_out_target.data(), d_out_shifts.data(),
+                    d_out_vectors.data(), d_out_distances.data(), out_cap, d_ambig.data(),
+                    ambig_cap, d_status.data(), d_bad_shift.data());
+            } else {
+                search_unified_periodic_kernel<T, false><<<blocks, kBlock, 0, stream>>>(
+                    d_pos_ptr, d_zero_ords.data(), d_sorted_fmid.data(), d_sorted_pub_img.data(),
+                    d_cell_start.data(), static_cast<int64_t>(first), static_cast<int64_t>(n), sp,
+                    d_out_source.data(), d_out_target.data(), d_out_shifts.data(),
+                    d_out_vectors.data(), d_out_distances.data(), out_cap, d_ambig.data(),
+                    ambig_cap, d_status.data(), d_bad_shift.data());
+            }
+            check(cudaGetLastError(), "launch CUDA unified periodic search");
         }
-        check(cudaGetLastError(), "launch CUDA unified periodic search");
 
         unsigned long long status_host[6]{};
         int shift_err = 0;
@@ -3704,6 +4038,16 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         if (status_host[3] != 0ULL) {
             if (status_host[2] > remaining_budget) {
                 throw SearchError("resource limit exceeded: output edges");
+            }
+            if (use_tc_s8_uni && !uni_tiles_exact_known) {
+                int32_t exact_tiles = 0;
+                download(std::span<int32_t>(&exact_tiles, 1),
+                         d_src_tile_offsets.data() + total_cells, stream);
+                finish(stream);
+                uni_total_items = static_cast<size_t>(std::max(0, exact_tiles));
+                uni_tiles_exact_known = true;
+                batch_size = std::max<size_t>(1, uni_total_items / 2U);
+                continue;
             }
             if (n > 1) {
                 batch_size = std::max<size_t>(1, n / 2U);
@@ -3740,21 +4084,22 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         sink.diagnostics().exact_resolutions += status_host[4];
 
         const int64_t edge_count = static_cast<int64_t>(status_host[2]);
-        const bool is_whole_single_batch = single_batch && first == 0 && first + n == count;
+        const bool is_whole_single_batch =
+            single_batch && first == 0 && first + n == uni_total_items;
         if (is_whole_single_batch && options.ordering != Ordering::unspecified) {
             gpu_sorted = sort_soa_on_device<T>(
                 edge_count, options.ordering, offset + static_cast<int64_t>(count),
                 max_shift_est <= 127LL, d_out_source, d_out_target, d_out_shifts, d_out_vectors,
                 d_out_distances, options.vectors, options.distances, storage, stream);
         }
-        if (!reserved_estimate && first + n < count && edge_count > 0) {
+        if (!reserved_estimate && first + n < uni_total_items && edge_count > 0) {
             const uint64_t projected =
                 sink.current_edges() +
                 std::min<uint64_t>(
                     remaining_budget,
-                    static_cast<uint64_t>(static_cast<double>(edge_count) *
-                                          (static_cast<double>(count) / static_cast<double>(n)) *
-                                          1.1));
+                    static_cast<uint64_t>(
+                        static_cast<double>(edge_count) *
+                        (static_cast<double>(uni_total_items) / static_cast<double>(n)) * 1.1));
             sink.reserve_hint(projected, options.vectors, options.distances);
             reserved_estimate = true;
         }

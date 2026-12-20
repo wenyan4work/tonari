@@ -11,6 +11,8 @@ constexpr int kBfTile = kBfThreads * kBfSPerThread; // 512 atoms per tile
 constexpr int kBfTGroup = 4;
 constexpr int kTcS = 64;
 constexpr int kTcTGroup = 16;
+constexpr int kTcS8Tile = 256;
+constexpr int kTcS8TGroup = 8;
 
 struct TcPrepSummary {
     unsigned long long max_delta_ord;
@@ -520,6 +522,250 @@ __global__ void tensor_core_0p_wmma_kernel(
 #endif
 }
 
+template <class T>
+__global__ void prepare_tc_s8_0p_kernel(const T* __restrict__ positions, int64_t count,
+                                        int64_t pad_count, double origin0, double origin1,
+                                        double origin2, float origin_f0, float origin_f1,
+                                        float origin_f2, float scale_q_f, int32_t r_rej2,
+                                        float4* __restrict__ fmid_out, uint4* __restrict__ tc_a_out,
+                                        uint4* __restrict__ tc_b_out) {
+    const uint4 dummy_a = pack_tc_s8_dummy_a();
+    const uint4 dummy_b = pack_tc_s8_dummy_b();
+    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < pad_count;
+         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+        if (i < count) {
+            float fx, fy, fz;
+            if constexpr (std::is_same_v<T, float>) {
+                fx = positions[3 * i] - origin_f0;
+                fy = positions[3 * i + 1] - origin_f1;
+                fz = positions[3 * i + 2] - origin_f2;
+            } else {
+                fx = static_cast<float>(positions[3 * i] - origin0);
+                fy = static_cast<float>(positions[3 * i + 1] - origin1);
+                fz = static_cast<float>(positions[3 * i + 2] - origin2);
+            }
+            fmid_out[i] = make_float4(fx, fy, fz, 0.0f);
+            const int8_t qx =
+                static_cast<int8_t>(max(-127, min(127, __float2int_rn(fx * scale_q_f))));
+            const int8_t qy =
+                static_cast<int8_t>(max(-127, min(127, __float2int_rn(fy * scale_q_f))));
+            const int8_t qz =
+                static_cast<int8_t>(max(-127, min(127, __float2int_rn(fz * scale_q_f))));
+            tc_a_out[i] = pack_tc_s8_a_row(qx, qy, qz, r_rej2);
+            tc_b_out[i] = pack_tc_s8_b_col(qx, qy, qz);
+        } else {
+            tc_a_out[i] = dummy_a;
+            tc_b_out[i] = dummy_b;
+        }
+    }
+}
+
+template <class T, bool HalfList>
+__device__ __noinline__ bool
+tc_s8_0p_handle_hit(int32_t s, int32_t t, const T* __restrict__ positions,
+                    const float4* __restrict__ fmid, const DenseSearchParams& params,
+                    int64_t* __restrict__ out_source, int64_t* __restrict__ out_target,
+                    T* __restrict__ out_vectors, T* __restrict__ out_distances, int64_t out_cap,
+                    AmbiguousPair* __restrict__ ambig_out, int64_t ambig_cap,
+                    unsigned long long* __restrict__ status, int* __restrict__ bad_shift) {
+    const float4 sf = fmid[s];
+    const float4 tf = fmid[t];
+    const float dx = tf.x - sf.x;
+    const float dy = tf.y - sf.y;
+    const float dz = tf.z - sf.z;
+    const float d2 = dx * dx + dy * dy + dz * dz;
+    if (d2 > params.fast_reject_r2) {
+        return true;
+    }
+    const int64_t zshift[3] = {0, 0, 0};
+    bool defer_ambig = !(d2 < params.fast_accept_r2);
+    T d_out[3] = {T{0}, T{0}, T{0}};
+    T dist_out = T{0};
+    if (!defer_ambig && (params.need_vectors || params.need_distances)) {
+        const int64_t s64 = static_cast<int64_t>(s);
+        const int64_t t64 = static_cast<int64_t>(t);
+        const T sp_l[3] = {positions[3 * s64], positions[3 * s64 + 1], positions[3 * s64 + 2]};
+        const T tp_l[3] = {positions[3 * t64], positions[3 * t64 + 1], positions[3 * t64 + 2]};
+        if (!try_compute_fast_geometry<T>(sp_l, tp_l, params, zshift, true, d_out, dist_out,
+                                          params.need_distances)) {
+            defer_ambig = true;
+        }
+    }
+    if (!defer_ambig) {
+        if constexpr (HalfList) {
+            const unsigned long long pos = warp_atomic_add(&status[2], 1ULL);
+            if (pos < static_cast<unsigned long long>(out_cap)) {
+                write_soa_edge_vals<T>(params, s, t, zshift, d_out, dist_out, pos, out_source,
+                                       out_target, nullptr, out_vectors, out_distances, bad_shift);
+            } else {
+                atomicExch(&status[3], 1ULL);
+                return false;
+            }
+        } else {
+            const unsigned long long pos = warp_atomic_add(&status[2], 2ULL);
+            if (pos + 1ULL < static_cast<unsigned long long>(out_cap)) {
+                write_soa_pair_vals<T>(params, s, t, zshift, d_out, dist_out, pos, out_source,
+                                       out_target, nullptr, out_vectors, out_distances, bad_shift);
+            } else {
+                atomicExch(&status[3], 1ULL);
+                return false;
+            }
+        }
+    } else {
+        const unsigned long long pos = warp_atomic_add(&status[1], 1ULL);
+        if (pos < static_cast<unsigned long long>(ambig_cap)) {
+            ambig_out[pos] = AmbiguousPair{s, t, {0, 0, 0}, HalfList ? 0U : 1U};
+        } else {
+            atomicExch(&status[3], 1ULL);
+            return false;
+        }
+    }
+    return true;
+}
+
+// 4-warp exact-integer INT8 Tensor Core (m16n8k32.row.col.s32.s8.s8.s32)
+// upper-triangle brute-force kernel:
+// - Each warp holds 64 sources (4 x m16) directly in registers (8 uint32_t).
+// - Streams 256 targets/tile (4 KiB SMEM), 4 MMAs (512 pairs) per single
+//   __any_sync(min <= 0) warp skip with zero SMEM accumulator round-trip.
+// - Cold hit path is __noinline__ to keep the hot MMA loop at low register
+//   pressure and high SM occupancy.
+template <class T, bool HalfList>
+__global__ void __launch_bounds__(128, 6)
+    tensor_core_0p_s8_kernel(const T* __restrict__ positions, const float4* __restrict__ fmid,
+                             const uint4* __restrict__ tc_a, const uint4* __restrict__ tc_b,
+                             int64_t count, int32_t num_tiles, DenseSearchParams params,
+                             int64_t* __restrict__ out_source, int64_t* __restrict__ out_target,
+                             T* __restrict__ out_vectors, T* __restrict__ out_distances,
+                             int64_t out_cap, AmbiguousPair* __restrict__ ambig_out,
+                             int64_t ambig_cap, unsigned long long* __restrict__ status,
+                             int* __restrict__ bad_shift) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
+    const int32_t s_tile = static_cast<int32_t>(blockIdx.y);
+    const int32_t t_tile_end = min(static_cast<int32_t>(blockIdx.x + 1) * kTcS8TGroup, num_tiles);
+    if (t_tile_end <= s_tile) {
+        return;
+    }
+    const int32_t t_tile_start = max(static_cast<int32_t>(blockIdx.x) * kTcS8TGroup, s_tile);
+
+    const int tid = static_cast<int>(threadIdx.x);
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int row0 = lane >> 2;
+    const int col0 = (lane & 3) * 2;
+    const int32_t s_warp_base = s_tile * kTcS8Tile + warp * 64;
+
+    uint32_t a0[4];
+    uint32_t a1[4];
+#pragma unroll
+    for (int m = 0; m < 4; ++m) {
+        const uint32_t* au = reinterpret_cast<const uint32_t*>(tc_a + s_warp_base + m * 16);
+        a0[m] = au[lane];
+        a1[m] = au[lane + 32];
+    }
+
+    __shared__ alignas(16) uint4 b_sh[kTcS8Tile];
+
+    bool warp_aborted = false;
+    for (int32_t t_tile = t_tile_start; t_tile < t_tile_end; ++t_tile) {
+        const int32_t t_block_base = t_tile * kTcS8Tile;
+        b_sh[tid] = tc_b[t_block_base + tid];
+        b_sh[tid + 128] = tc_b[t_block_base + tid + 128];
+        __syncthreads();
+
+        if (!warp_aborted && s_warp_base < count) {
+            const uint32_t* b_u32 = reinterpret_cast<const uint32_t*>(b_sh);
+            const int nb_start = (t_tile == s_tile) ? (warp * 8) : 0;
+            const int nb_end =
+                min(32, static_cast<int>((count - static_cast<int64_t>(t_block_base) + 7) >> 3));
+            for (int nb = nb_start; nb < nb_end && !warp_aborted; ++nb) {
+                const uint32_t b0 = b_u32[nb * 32 + lane];
+                int32_t c0[4], c1[4], c2[4], c3[4];
+                mma_m16n8k32_s8(a0[0], a1[0], b0, c0[0], c0[1], c0[2], c0[3]);
+                mma_m16n8k32_s8(a0[1], a1[1], b0, c1[0], c1[1], c1[2], c1[3]);
+                mma_m16n8k32_s8(a0[2], a1[2], b0, c2[0], c2[1], c2[2], c2[3]);
+                mma_m16n8k32_s8(a0[3], a1[3], b0, c3[0], c3[1], c3[2], c3[3]);
+
+                const int32_t m0 = min(min(c0[0], c0[1]), min(c0[2], c0[3]));
+                const int32_t m1 = min(min(c1[0], c1[1]), min(c1[2], c1[3]));
+                const int32_t m2 = min(min(c2[0], c2[1]), min(c2[2], c2[3]));
+                const int32_t m3 = min(min(c3[0], c3[1]), min(c3[2], c3[3]));
+                const int32_t m_all = min(min(m0, m1), min(m2, m3));
+                if (!__any_sync(0xffffffffu, m_all <= 0)) {
+                    continue;
+                }
+                const int32_t t_sub_base = t_block_base + nb * 8;
+                const int32_t t0 = t_sub_base + col0;
+                const int32_t t1 = t0 + 1;
+                bool lane_aborted = false;
+#pragma unroll 1
+                for (int m = 0; m < 4 && !lane_aborted; ++m) {
+                    const int32_t mv = (m == 0) ? m0 : ((m == 1) ? m1 : ((m == 2) ? m2 : m3));
+                    if (mv > 0) {
+                        continue;
+                    }
+                    const int32_t v0 =
+                        (m == 0) ? c0[0] : ((m == 1) ? c1[0] : ((m == 2) ? c2[0] : c3[0]));
+                    const int32_t v1 =
+                        (m == 0) ? c0[1] : ((m == 1) ? c1[1] : ((m == 2) ? c2[1] : c3[1]));
+                    const int32_t v2 =
+                        (m == 0) ? c0[2] : ((m == 1) ? c1[2] : ((m == 2) ? c2[2] : c3[2]));
+                    const int32_t v3 =
+                        (m == 0) ? c0[3] : ((m == 1) ? c1[3] : ((m == 2) ? c2[3] : c3[3]));
+                    const int32_t s0 = s_warp_base + m * 16 + row0;
+                    const int32_t s1 = s0 + 8;
+                    if (v0 <= 0 && s0 < t0 && t0 < count &&
+                        !tc_s8_0p_handle_hit<T, HalfList>(
+                            s0, t0, positions, fmid, params, out_source, out_target, out_vectors,
+                            out_distances, out_cap, ambig_out, ambig_cap, status, bad_shift)) {
+                        lane_aborted = true;
+                    }
+                    if (!lane_aborted && v1 <= 0 && s0 < t1 && t1 < count &&
+                        !tc_s8_0p_handle_hit<T, HalfList>(
+                            s0, t1, positions, fmid, params, out_source, out_target, out_vectors,
+                            out_distances, out_cap, ambig_out, ambig_cap, status, bad_shift)) {
+                        lane_aborted = true;
+                    }
+                    if (!lane_aborted && v2 <= 0 && s1 < t0 && t0 < count &&
+                        !tc_s8_0p_handle_hit<T, HalfList>(
+                            s1, t0, positions, fmid, params, out_source, out_target, out_vectors,
+                            out_distances, out_cap, ambig_out, ambig_cap, status, bad_shift)) {
+                        lane_aborted = true;
+                    }
+                    if (!lane_aborted && v3 <= 0 && s1 < t1 && t1 < count &&
+                        !tc_s8_0p_handle_hit<T, HalfList>(
+                            s1, t1, positions, fmid, params, out_source, out_target, out_vectors,
+                            out_distances, out_cap, ambig_out, ambig_cap, status, bad_shift)) {
+                        lane_aborted = true;
+                    }
+                }
+                if (__any_sync(0xffffffffu, lane_aborted)) {
+                    warp_aborted = true;
+                }
+            }
+        }
+        __syncthreads();
+    }
+#else
+    (void)positions;
+    (void)fmid;
+    (void)tc_a;
+    (void)tc_b;
+    (void)count;
+    (void)num_tiles;
+    (void)params;
+    (void)out_source;
+    (void)out_target;
+    (void)out_vectors;
+    (void)out_distances;
+    (void)out_cap;
+    (void)ambig_out;
+    (void)ambig_cap;
+    (void)status;
+    (void)bad_shift;
+#endif
+}
+
 template <Coordinate T, class Sink>
 bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array<double, 9>& cell,
                               const double src_min[3], const double src_max[3], int64_t offset,
@@ -568,24 +814,55 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
 
     const unsigned atom_blocks = static_cast<unsigned>((count + kBlock - 1) / kBlock);
 
-    DeviceBuffer<float4> d_fmid(storage, use_tc ? 0 : count);
-    DeviceBuffer<__half> d_tc_h6(storage, use_tc ? 6 * count : 0);
-    DeviceBuffer<float> d_tc_norm2(storage, use_tc ? count : 0);
+    bool use_tc_s8 = false;
+    float s8_scale_q_f = 0.0f;
+    int32_t s8_r_rej2 = 0;
+    const double max_err_0p = 0x1p-24 * max_abs + 0x1p-140;
+    {
+        float r_pad_f = 0.0f;
+        build_fp32_screen_params(max_err_0p, max_abs, options.cutoff, r_pad_f, sp.fast_fp32,
+                                 sp.fast_reject_r2, sp.fast_accept_r2);
+    }
+    if (use_tc && sp.fast_fp32 && device_supports_tc_s8()) {
+        const float sq_f = static_cast<float>(126.0 / max_abs);
+        const double sq_d = static_cast<double>(sq_f);
+        if (std::isfinite(sq_f) && sq_f > 0.0f && sq_d * max_abs <= 126.5) {
+            const double eps_q = 0.5 + max_err_0p * sq_d + 0x1p-24 * 127.0 + 0x1p-16;
+            const double r_rej_q = options.cutoff * sq_d + 3.4642 * eps_q;
+            const double r_rej2_d = std::ceil(r_rej_q * r_rej_q * (1.0 + 0x1p-36));
+            if (std::isfinite(r_rej2_d) && r_rej2_d >= 0.0 && r_rej2_d <= 64514.0) {
+                use_tc_s8 = true;
+                s8_scale_q_f = sq_f;
+                s8_r_rej2 = static_cast<int32_t>(r_rej2_d);
+            }
+        }
+    }
+
+    const size_t s8_pad_count =
+        use_tc_s8 ? (((count + kTcS8Tile - 1) / kTcS8Tile) * kTcS8Tile) : 0U;
+    DeviceBuffer<float4> d_fmid(storage, (!use_tc || use_tc_s8) ? count : 0);
+    DeviceBuffer<uint4> d_tc_a(storage, s8_pad_count);
+    DeviceBuffer<uint4> d_tc_b(storage, s8_pad_count);
+    DeviceBuffer<__half> d_tc_h6(storage, (use_tc && !use_tc_s8) ? 6 * count : 0);
+    DeviceBuffer<float> d_tc_norm2(storage, (use_tc && !use_tc_s8) ? count : 0);
     float tc_rej_r2 = 0.0f;
     float tc_acc_r2 = -1.0f;
 
     if (!use_tc) {
-        const double max_err = 0x1p-24 * max_abs + 0x1p-140;
-        float r_pad_f = 0.0f;
-        if (!build_fp32_screen_params(max_err, max_abs, options.cutoff, r_pad_f, sp.fast_fp32,
-                                      sp.fast_reject_r2, sp.fast_accept_r2) ||
-            !sp.fast_fp32) {
+        if (!sp.fast_fp32) {
             return false;
         }
         prepare_fmid_0p_kernel<T><<<atom_blocks, kBlock, 0, stream>>>(
             d_pos_ptr, static_cast<int64_t>(count), origin[0], origin[1], origin[2], origin_f[0],
             origin_f[1], origin_f[2], d_fmid.data());
         check(cudaGetLastError(), "launch CUDA brute-force FP32 prep");
+    } else if (use_tc_s8) {
+        const unsigned pad_blocks = static_cast<unsigned>((s8_pad_count + kBlock - 1) / kBlock);
+        prepare_tc_s8_0p_kernel<T><<<pad_blocks, kBlock, 0, stream>>>(
+            d_pos_ptr, static_cast<int64_t>(count), static_cast<int64_t>(s8_pad_count), origin[0],
+            origin[1], origin[2], origin_f[0], origin_f[1], origin_f[2], s8_scale_q_f, s8_r_rej2,
+            d_fmid.data(), d_tc_a.data(), d_tc_b.data());
+        check(cudaGetLastError(), "launch CUDA Tensor Core INT8 prep");
     } else {
         const int exponent = std::ilogb(max_abs) - 4;
         if (exponent < -100 || exponent > 100) {
@@ -677,6 +954,24 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
                 d_bad_shift.data());
         }
         check(cudaGetLastError(), "launch CUDA shared-memory tiled brute-force search");
+    } else if (use_tc_s8) {
+        const int32_t num_tiles = static_cast<int32_t>((count + kTcS8Tile - 1) / kTcS8Tile);
+        const int32_t num_t_groups = (num_tiles + kTcS8TGroup - 1) / kTcS8TGroup;
+        const dim3 grid(static_cast<unsigned>(num_t_groups), static_cast<unsigned>(num_tiles));
+        if (options.half_list) {
+            tensor_core_0p_s8_kernel<T, true><<<grid, 128, 0, stream>>>(
+                d_pos_ptr, d_fmid.data(), d_tc_a.data(), d_tc_b.data(), static_cast<int64_t>(count),
+                num_tiles, sp, d_out_source.data(), d_out_target.data(), d_out_vectors.data(),
+                d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
+                d_bad_shift.data());
+        } else {
+            tensor_core_0p_s8_kernel<T, false><<<grid, 128, 0, stream>>>(
+                d_pos_ptr, d_fmid.data(), d_tc_a.data(), d_tc_b.data(), static_cast<int64_t>(count),
+                num_tiles, sp, d_out_source.data(), d_out_target.data(), d_out_vectors.data(),
+                d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
+                d_bad_shift.data());
+        }
+        check(cudaGetLastError(), "launch CUDA INT8 Tensor Core quadratic search");
     } else {
         const int32_t num_tiles = static_cast<int32_t>((count + kTcS - 1) / kTcS);
         const int32_t num_t_groups = (num_tiles + kTcTGroup - 1) / kTcTGroup;
