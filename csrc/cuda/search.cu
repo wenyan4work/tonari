@@ -1,6 +1,7 @@
 #include <tonari/cuda.hpp>
 
 #include "binning.hpp"
+#include "cuda_soa.hpp"
 #include "exact.cuh"
 #include "geometry.hpp"
 #include "pair_policy.hpp"
@@ -12,6 +13,7 @@
 #include <cub/device/device_run_length_encode.cuh>
 #include <cub/device/device_scan.cuh>
 #include <cub/device/device_select.cuh>
+#include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/tuple>
 
@@ -131,6 +133,10 @@ public:
     }
     T* data() const { return data_; }
     size_t size_bytes() const { return bytes_; }
+    void swap(DeviceBuffer& other) noexcept {
+        std::swap(bytes_, other.bytes_);
+        std::swap(data_, other.data_);
+    }
 };
 
 template <class T> void upload(T* destination, std::span<const T> source, cudaStream_t stream) {
@@ -1597,7 +1603,169 @@ void run(NeighborList<T>& result, PreparedSearch& prepared, int64_t structure,
     }
 }
 
+#include "gpu_native.cuh"
+
+template <Coordinate T>
+void validate_positions_pointer(std::span<const T> input, CudaExecution execution) {
+    if (input.empty()) {
+        return;
+    }
+    if (execution.positions == PositionMemory::host) {
+        require_host(input);
+        return;
+    }
+    cudaPointerAttributes attributes{};
+    check(cudaPointerGetAttributes(&attributes, input.data()), "inspect CUDA positions");
+    require_input(attributes.type == cudaMemoryTypeDevice && attributes.device == execution.device,
+                  "device positions must belong to the execution device");
+}
+
+template <Coordinate T>
+void append_aos_to_soa(SoaNeighborList<T>& dst, const NeighborList<T>& src) {
+    const size_t old_n = dst.source.size();
+    const size_t n = src.edges.size();
+    dst.structure.resize(old_n + n);
+    dst.source.resize(old_n + n);
+    dst.target.resize(old_n + n);
+    dst.shifts.resize(3 * (old_n + n));
+    for (size_t i = 0; i < n; ++i) {
+        const auto& e = src.edges[i];
+        dst.structure[old_n + i] = e.structure;
+        dst.source[old_n + i] = e.source;
+        dst.target[old_n + i] = e.target;
+        dst.shifts[3 * (old_n + i)] = e.shift[0];
+        dst.shifts[3 * (old_n + i) + 1] = e.shift[1];
+        dst.shifts[3 * (old_n + i) + 2] = e.shift[2];
+    }
+    if (!src.vectors.empty()) {
+        dst.vectors.resize(3 * (old_n + n));
+        for (size_t i = 0; i < n; ++i) {
+            dst.vectors[3 * (old_n + i)] = src.vectors[i][0];
+            dst.vectors[3 * (old_n + i) + 1] = src.vectors[i][1];
+            dst.vectors[3 * (old_n + i) + 2] = src.vectors[i][2];
+        }
+    }
+    if (!src.distances.empty()) {
+        dst.distances.insert(dst.distances.end(), src.distances.begin(), src.distances.end());
+    }
+}
+
+template <Coordinate T> void order_soa_result(SoaNeighborList<T>& result, Ordering ordering) {
+    if (ordering == Ordering::unspecified || result.source.size() <= 1U) {
+        return;
+    }
+    const size_t n = result.source.size();
+    std::vector<size_t> indices(n);
+    std::iota(indices.begin(), indices.end(), size_t{0});
+    std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
+        if (ordering == Ordering::lexicographic) {
+            return std::tie(result.structure[a], result.source[a], result.target[a],
+                            result.shifts[3 * a], result.shifts[3 * a + 1],
+                            result.shifts[3 * a + 2]) <
+                   std::tie(result.structure[b], result.source[b], result.target[b],
+                            result.shifts[3 * b], result.shifts[3 * b + 1],
+                            result.shifts[3 * b + 2]);
+        }
+        return std::tie(result.structure[a], result.source[a]) <
+               std::tie(result.structure[b], result.source[b]);
+    });
+    SoaNeighborList<T> ordered;
+    ordered.diagnostics = result.diagnostics;
+    ordered.structure.resize(n);
+    ordered.source.resize(n);
+    ordered.target.resize(n);
+    ordered.shifts.resize(3 * n);
+    if (!result.vectors.empty()) {
+        ordered.vectors.resize(3 * n);
+    }
+    if (!result.distances.empty()) {
+        ordered.distances.resize(n);
+    }
+    for (size_t out = 0; out < n; ++out) {
+        const size_t i = indices[out];
+        ordered.structure[out] = result.structure[i];
+        ordered.source[out] = result.source[i];
+        ordered.target[out] = result.target[i];
+        ordered.shifts[3 * out] = result.shifts[3 * i];
+        ordered.shifts[3 * out + 1] = result.shifts[3 * i + 1];
+        ordered.shifts[3 * out + 2] = result.shifts[3 * i + 2];
+        if (!result.vectors.empty()) {
+            ordered.vectors[3 * out] = result.vectors[3 * i];
+            ordered.vectors[3 * out + 1] = result.vectors[3 * i + 1];
+            ordered.vectors[3 * out + 2] = result.vectors[3 * i + 2];
+        }
+        if (!result.distances.empty()) {
+            ordered.distances[out] = result.distances[i];
+        }
+    }
+    result = std::move(ordered);
+}
+
 } // namespace
+
+template <Coordinate T>
+SoaNeighborList<T> neighbor_list_soa(BatchView<T> input, const SearchOptions& options,
+                                     CudaExecution execution) {
+    try {
+        const FloatingEnvironment environment;
+        validate_options(options);
+        const DeviceScope device(execution.device);
+        validate_execution(execution);
+        require_host(input.offsets);
+        require_host(input.cells);
+        require_host(input.pbc);
+        const size_t count = validate_batch_view(input);
+        validate_positions_pointer(input.positions, execution);
+
+        SoaNeighborList<T> result;
+        std::vector<T> staged_host;
+        std::span<const T> host_positions;
+        bool host_ready = false;
+
+        for (size_t batch = 0; batch < count; ++batch) {
+            const size_t first = input.offsets[batch], last = input.offsets[batch + 1];
+            std::array<double, 9> cell{};
+            std::copy_n(input.cells.data() + 9 * batch, 9, cell.begin());
+            const auto raw_coords = input.positions.subspan(3 * first, 3 * (last - first));
+            gpu_native::SoaSink<T> sink{result, static_cast<int64_t>(batch)};
+            if (gpu_native::try_run_gpu_native<T>(
+                    raw_coords, cell, input.pbc.data() + 3 * batch, static_cast<int64_t>(first),
+                    options.budget.images - static_cast<int64_t>(result.diagnostics.images),
+                    options, execution, sink)) {
+                continue;
+            }
+            if (!host_ready) {
+                host_positions = stage_positions(input.positions, staged_host, execution);
+                host_ready = true;
+            }
+            const auto coordinates = host_positions.subspan(3 * first, 3 * (last - first));
+            const std::vector<double> positions(coordinates.begin(), coordinates.end());
+            SearchOptions local_options = options;
+            local_options.budget.edges =
+                options.budget.edges - static_cast<int64_t>(result.source.size());
+            auto prepared = prepare_local(
+                positions, cell.data(), input.pbc.data() + 3 * batch, static_cast<int64_t>(first),
+                options.budget.images - static_cast<int64_t>(result.diagnostics.images),
+                local_options, result.diagnostics);
+            NeighborList<T> fallback_edges;
+            fallback_edges.diagnostics = result.diagnostics;
+            run(fallback_edges, prepared, static_cast<int64_t>(batch), local_options,
+                execution.stream);
+            result.diagnostics = fallback_edges.diagnostics;
+            append_aos_to_soa(result, fallback_edges);
+        }
+        order_soa_result(result, options.ordering);
+        return result;
+    } catch (const std::bad_alloc&) {
+        throw SearchError("resource limit exceeded: CUDA host staging allocation");
+    }
+}
+
+template SoaNeighborList<float> neighbor_list_soa(BatchView<float>, const SearchOptions&,
+                                                  CudaExecution);
+template SoaNeighborList<double> neighbor_list_soa(BatchView<double>, const SearchOptions&,
+                                                   CudaExecution);
+
 } // namespace tonari::cuda_detail
 
 namespace tonari {
@@ -1615,15 +1783,31 @@ NeighborList<T> neighbor_list(BatchView<T> input, const SearchOptions& options,
         require_host(input.cells);
         require_host(input.pbc);
         const size_t count = validate_batch_view(input);
-        std::vector<T> host;
-        input.positions = stage_positions(input.positions, host, execution);
+        validate_positions_pointer(input.positions, execution);
+
         NeighborList<T> result;
+        std::vector<T> staged_host;
+        std::span<const T> host_positions;
+        bool host_ready = false;
+
         for (size_t batch = 0; batch < count; ++batch) {
             const size_t first = input.offsets[batch], last = input.offsets[batch + 1];
-            const auto coordinates = input.positions.subspan(3 * first, 3 * (last - first));
-            const std::vector<double> positions(coordinates.begin(), coordinates.end());
-            std::array<double, 9> cell;
+            std::array<double, 9> cell{};
             std::copy_n(input.cells.data() + 9 * batch, 9, cell.begin());
+            const auto raw_coords = input.positions.subspan(3 * first, 3 * (last - first));
+            gpu_native::AosSink<T> sink{result, static_cast<int64_t>(batch)};
+            if (gpu_native::try_run_gpu_native<T>(
+                    raw_coords, cell, input.pbc.data() + 3 * batch, static_cast<int64_t>(first),
+                    options.budget.images - static_cast<int64_t>(result.diagnostics.images),
+                    options, execution, sink)) {
+                continue;
+            }
+            if (!host_ready) {
+                host_positions = stage_positions(input.positions, staged_host, execution);
+                host_ready = true;
+            }
+            const auto coordinates = host_positions.subspan(3 * first, 3 * (last - first));
+            const std::vector<double> positions(coordinates.begin(), coordinates.end());
             auto prepared = prepare_local(
                 positions, cell.data(), input.pbc.data() + 3 * batch, static_cast<int64_t>(first),
                 options.budget.images - static_cast<int64_t>(result.diagnostics.images), options,

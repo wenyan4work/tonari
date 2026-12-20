@@ -1,5 +1,6 @@
 #include <tonari/neighbor_list.hpp>
 #ifdef TONARI_PYTHON_CUDA
+#include <cuda_soa.hpp>
 #include <tonari/cuda.hpp>
 #endif
 
@@ -7,8 +8,10 @@
 #include <pybind11/pybind11.h>
 
 #include <algorithm>
+#include <memory>
 #include <span>
 #include <utility>
+#include <vector>
 
 namespace py = pybind11;
 namespace {
@@ -19,6 +22,21 @@ template <class T> std::span<const T> view(const Array<T>& array) {
     return {array.data(), static_cast<std::size_t>(array.size())};
 }
 
+#ifdef TONARI_PYTHON_CUDA
+template <class U, class Alloc>
+py::array_t<U> wrap_vector(std::vector<U, Alloc>&& vec, std::vector<py::ssize_t> shape) {
+    if (vec.empty()) {
+        return py::array_t<U>(std::move(shape));
+    }
+    using Vec = std::vector<U, Alloc>;
+    auto owned = std::make_unique<Vec>(std::move(vec));
+    U* data = owned->data();
+    py::capsule owner(owned.get(), [](void* ptr) { delete static_cast<Vec*>(ptr); });
+    owned.release();
+    return py::array_t<U>(std::move(shape), data, owner);
+}
+#endif
+
 template <tonari::Coordinate T>
 py::tuple search(const Array<T>& positions, const Array<std::int64_t>& offsets,
                  const Array<T>& cells, const Array<std::uint8_t>& pbc, double cutoff,
@@ -28,18 +46,39 @@ py::tuple search(const Array<T>& positions, const Array<std::int64_t>& offsets,
     const tonari::BatchView<T> batch{view(positions), view(offsets), view(cells), view(pbc)};
     const tonari::SearchOptions options{cutoff,  algorithm, half_list, include_self,
                                         vectors, distances, ordering,  budget};
+    if (cuda_device >= 0) {
+#ifdef TONARI_PYTHON_CUDA
+        tonari::cuda_detail::SoaNeighborList<T> soa;
+        {
+            py::gil_scoped_release release;
+            soa = tonari::cuda_detail::neighbor_list_soa(batch, options,
+                                                         tonari::CudaExecution{cuda_device});
+        }
+        const auto count = static_cast<py::ssize_t>(soa.source.size());
+        auto structures = wrap_vector(std::move(soa.structure), {count});
+        auto sources = wrap_vector(std::move(soa.source), {count});
+        auto targets = wrap_vector(std::move(soa.target), {count});
+        auto shifts = wrap_vector(std::move(soa.shifts), {count, py::ssize_t{3}});
+        py::object output_vectors = py::none();
+        if (vectors) {
+            output_vectors = wrap_vector(std::move(soa.vectors), {count, py::ssize_t{3}});
+        }
+        py::object output_distances = py::none();
+        if (distances) {
+            output_distances = wrap_vector(std::move(soa.distances), {count});
+        }
+        return py::make_tuple(std::move(structures), std::move(sources), std::move(targets),
+                              std::move(shifts), std::move(output_vectors),
+                              std::move(output_distances), soa.diagnostics);
+#else
+        throw tonari::SearchError("this installation has no CUDA backend");
+#endif
+    }
+
     tonari::NeighborList<T> result;
     {
         py::gil_scoped_release release;
-        if (cuda_device < 0) {
-            result = tonari::neighbor_list(batch, options, tonari::CpuExecution{threads});
-        } else {
-#ifdef TONARI_PYTHON_CUDA
-            result = tonari::neighbor_list(batch, options, tonari::CudaExecution{cuda_device});
-#else
-            throw tonari::SearchError("this installation has no CUDA backend");
-#endif
-        }
+        result = tonari::neighbor_list(batch, options, tonari::CpuExecution{threads});
     }
 
     const auto count = static_cast<py::ssize_t>(result.edges.size());

@@ -1,12 +1,56 @@
 minimum_pre_commit_version: "4.3.0"
-default_install_hook_types: [pre-commit]
+default_install_hook_types: [pre-commit, pre-push]
+default_stages: [pre-commit]
 
-# Every Python hook uses the versions resolved in uv.lock. Sync before running.
+# All Python and binary lint tools resolve from uv.lock; sync before running.
 repos:
+  # --- Security ---
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.30.1
+    hooks:
+      - id: gitleaks
+        name: Gitleaks secret scan (pre-commit)
+        stages: [pre-commit]
+      - id: gitleaks
+        alias: gitleaks-pre-push
+        name: Gitleaks secret scan (pre-push)
+        entry: gitleaks git --redact --verbose
+        stages: [pre-push]
+
   - repo: local
     hooks:
+      # --- Security & policy guards ---
+      - id: detect-private-key
+        name: Detect private keys
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.detect_private_key
+        language: system
+        types: [text]
+      - id: forbid-artifacts
+        name: Forbid committing .artifacts/ files
+        entry: >-
+          uv run --locked --no-sync python -c
+          "import sys; raise SystemExit(f'Refusing to commit build/test artifact(s): {sys.argv[1:]}')"
+        language: system
+        files: ^\.artifacts/
+      - id: check-docs-policy
+        name: Enforce markdown documentation policy
+        entry: >-
+          uv run --locked --no-sync python -c
+          "import sys; bad = [p for p in sys.argv[1:] if p not in {'README.md', 'AGENTS.md', 'PLAN.md'}]; sys.exit(f'Extra markdown docs forbidden by AGENTS.md: {bad}') if bad else None"
+        language: system
+        files: \.md$
+      - id: forbid-test-refs-in-prod
+        name: Keep pymatgen/scipy out of production code
+        entry: >-
+          uv run --locked --no-sync python -c
+          "import pathlib, re, sys; pat = re.compile(r'\b(pymatgen|scipy)\b'); bad = [f'{p}:{i}' for p in sys.argv[1:] for i, l in enumerate(pathlib.Path(p).read_text(encoding='utf-8').splitlines(), 1) if pat.search(l)]; sys.exit(f'Forbidden test reference in production code: {bad}') if bad else None"
+        language: system
+        files: ^(src|csrc|include)/
+        types: [text]
+
+      # --- Clarity, formatting, and static analysis ---
       - id: ruff-check
-        name: Ruff lint and import sorting
+        name: Ruff lint, imports, and security (S)
         entry: uv run --locked --no-sync ruff check --fix
         language: system
         types_or: [python, pyi]
@@ -15,6 +59,21 @@ repos:
         entry: uv run --locked --no-sync ruff format
         language: system
         types_or: [python, pyi]
+      - id: check-ast
+        name: Check Python AST
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.check_ast
+        language: system
+        types: [python]
+      - id: check-docstring-first
+        name: Check docstring precedes code
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.check_docstring_first
+        language: system
+        types: [python]
+      - id: debug-statements
+        name: Forbid Python debugger statements
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.debug_statement_hook
+        language: system
+        types: [python]
       - id: clang-format
         name: clang-format (C++ and CUDA)
         entry: uv run --locked --no-sync clang-format -i --style=file
@@ -26,6 +85,24 @@ repos:
         language: system
         files: ^(include/tonari|csrc/core)/.*\.(h|hpp|cpp)$
         require_serial: true
+      - id: shellcheck
+        name: ShellCheck (shell scripts)
+        entry: uv run --locked --no-sync shellcheck
+        language: system
+        types: [shell]
+      - id: codespell
+        name: Codespell (spelling check)
+        entry: uv run --locked --no-sync codespell
+        language: system
+        types: [text]
+        exclude: ^(uv\.lock|tests/data/geometry/cases\.json|\.gitleaksignore)$
+
+      # --- DevOps, config validation, and repo hygiene ---
+      - id: check-json
+        name: Check JSON
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.check_json
+        language: system
+        types: [json]
       - id: check-toml
         name: Check TOML
         entry: uv run --locked --no-sync python -m pre_commit_hooks.check_toml
@@ -36,9 +113,46 @@ repos:
         entry: uv run --locked --no-sync python -m pre_commit_hooks.check_yaml
         language: system
         types: [yaml]
+      - id: check-added-large-files
+        name: Check for large files (>1 MiB)
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.check_added_large_files
+        args: [--maxkb=1024]
+        language: system
+      - id: check-case-conflict
+        name: Check filename case conflicts
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.check_case_conflict
+        language: system
+      - id: check-symlinks
+        name: Check broken symlinks
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.check_symlinks
+        language: system
+      - id: destroyed-symlinks
+        name: Check destroyed symlinks
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.destroyed_symlinks
+        language: system
+      - id: forbid-new-submodules
+        name: Forbid new git submodules
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.forbid_new_submodules
+        language: system
+      - id: check-executables-have-shebangs
+        name: Check executables have shebangs
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.check_executables_have_shebangs
+        language: system
+        types: [text, executable]
+      - id: check-shebang-scripts-are-executable
+        name: Check shebang scripts are executable
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.check_shebang_scripts_are_executable
+        language: system
+        types: [text]
       - id: check-merge-conflict
         name: Check merge conflict markers
         entry: uv run --locked --no-sync python -m pre_commit_hooks.check_merge_conflict
+        language: system
+        types: [text]
+      - id: mixed-line-ending
+        name: Enforce LF line endings
+        entry: uv run --locked --no-sync python -m pre_commit_hooks.mixed_line_ending
+        args: [--fix=lf]
         language: system
         types: [text]
       - id: end-of-file-fixer
@@ -59,3 +173,4 @@ repos:
         pass_filenames: false
         always_run: true
         require_serial: true
+        stages: [pre-commit, pre-push]

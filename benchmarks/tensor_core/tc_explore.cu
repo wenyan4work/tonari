@@ -1236,22 +1236,33 @@ int main(int argc, char** argv) {
     double density = 128.0 / 216.0, cutoff = 3.0, scale = 1.0;
     float f16_margin = 0.006f;
     bool verify = true;
+    auto next_arg = [&](int& idx, const std::string& flag) -> const char* {
+        if (idx + 1 >= argc) {
+            std::fprintf(stderr, "missing value for %s\n", flag.c_str());
+            std::exit(2);
+        }
+        return argv[++idx];
+    };
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
         if (arg == "--n")
-            n = std::atoi(argv[++i]);
+            n = std::atoi(next_arg(i, arg));
         else if (arg == "--density")
-            density = std::atof(argv[++i]);
+            density = std::atof(next_arg(i, arg));
         else if (arg == "--cutoff")
-            cutoff = std::atof(argv[++i]);
+            cutoff = std::atof(next_arg(i, arg));
         else if (arg == "--box-scale")
-            scale = std::atof(argv[++i]);
+            scale = std::atof(next_arg(i, arg));
         else if (arg == "--f16-margin")
-            f16_margin = float(std::atof(argv[++i]));
+            f16_margin = float(std::atof(next_arg(i, arg)));
         else if (arg == "--reps")
-            reps = std::atoi(argv[++i]);
+            reps = std::atoi(next_arg(i, arg));
         else if (arg == "--no-verify")
             verify = false;
+    }
+    if (n <= 0 || reps <= 0 || !(density > 0.0) || !(cutoff > 0.0) || !(scale > 0.0)) {
+        std::fprintf(stderr, "n, reps, density, cutoff, and box-scale must be positive\n");
+        return 2;
     }
     const double side = std::cbrt(n / density);
     std::mt19937_64 rng(42);

@@ -28,7 +28,8 @@ def run_examples() -> dict[str, int]:
     got_pairs = list(
         zip(nonperiodic.source.tolist(), nonperiodic.target.tolist(), strict=True)
     )
-    assert got_pairs == ref_pairs
+    if got_pairs != ref_pairs:
+        raise RuntimeError("nonperiodic example edges did not match cKDTree reference")
 
     # 2. Partial periodicity (1P wire) with cutoff larger than the cell length.
     wire_cell = np.array([[1.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]])
@@ -51,7 +52,8 @@ def run_examples() -> dict[str, int]:
         pbc=[True, True, True],
         ordering="lexicographic",
     )
-    assert skew.shifts.tolist() == [[-7, 1, 0], [7, -1, 0]]
+    if skew.shifts.tolist() != [[-7, 1, 0], [7, -1, 0]]:
+        raise RuntimeError(f"unexpected skew triclinic shifts: {skew.shifts.tolist()}")
 
     return {
         "nonperiodic_edges": len(nonperiodic),

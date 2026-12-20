@@ -676,7 +676,8 @@ def run_suite(
                 gc.collect()
                 continue
 
-            assert isinstance(out, NeighborList)
+            if not isinstance(out, NeighborList):
+                raise TypeError(f"expected NeighborList result, got {type(out)!r}")
             any_ran = True
             if row["edges"] is None:
                 row["edges"] = len(out)

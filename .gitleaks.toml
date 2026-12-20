@@ -1,0 +1,11 @@
+title = "Tonari gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Ignore local untracked build, cache, and virtualenv directories during directory scans."
+paths = [
+    '''^\.artifacts/''',
+    '''^\.venv/''',
+]

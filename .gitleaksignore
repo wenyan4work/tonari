@@ -1,0 +1,11 @@
+# Verified false positives in historical commits (deleted benchmark SHA-256 checksums and design prose).
+4292d8e8ce82d2dc5f3f30dd6e0e2d0d57fb3cde:benchmarks/results/threadripper-pro-9975wx-cpu-thread-scaling-numpy-20260914.json:generic-api-key:335
+4292d8e8ce82d2dc5f3f30dd6e0e2d0d57fb3cde:benchmarks/results/threadripper-pro-9975wx-cpu-thread-scaling-numpy-20260914.json:generic-api-key:562
+4292d8e8ce82d2dc5f3f30dd6e0e2d0d57fb3cde:benchmarks/results/threadripper-pro-9975wx-cpu-thread-scaling-numpy-20260914.json:generic-api-key:791
+d494168d1c6f4c88e9e98e772ea6817348cdacd0:benchmarks/results/threadripper-pro-9975wx-cpu-thread-scaling-20260914.json:generic-api-key:311
+d494168d1c6f4c88e9e98e772ea6817348cdacd0:benchmarks/results/threadripper-pro-9975wx-cpu-thread-scaling-20260914.json:generic-api-key:520
+d494168d1c6f4c88e9e98e772ea6817348cdacd0:benchmarks/results/threadripper-pro-9975wx-cpu-thread-scaling-20260914.json:generic-api-key:731
+a41843bd6399c4c263a243ca230c927a3d506f3b:benchmarks/results/threadripper-pro-9975wx-cpu-thread-scaling.json:generic-api-key:279
+a41843bd6399c4c263a243ca230c927a3d506f3b:benchmarks/results/threadripper-pro-9975wx-cpu-thread-scaling.json:generic-api-key:456
+a41843bd6399c4c263a243ca230c927a3d506f3b:benchmarks/results/threadripper-pro-9975wx-cpu-thread-scaling.json:generic-api-key:635
+d38dad57379651f1cbbd35343dcb8d6de55ccd0c:tonari-expansion-design.md:generic-api-key:432

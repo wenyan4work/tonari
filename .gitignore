@@ -13,3 +13,19 @@ htmlcov/
 runs/
 .artifacts/
 .build/
+
+# Local environment files, keys, and credentials
+.env
+.env.*
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+id_ed25519*
+
+# Local agent and editor metadata
+.agents/
+.codex/
+.claude/
+.cursor/

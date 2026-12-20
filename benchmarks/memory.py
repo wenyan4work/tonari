@@ -5,6 +5,7 @@ from __future__ import annotations
 import ctypes
 import ctypes.util
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -146,10 +147,13 @@ def available_gpu_memory_bytes(device: int = 0) -> int | None:
         except (AttributeError, OSError):
             pass
 
+    nvidia_smi = shutil.which("nvidia-smi")
+    if nvidia_smi is None or not isinstance(device, int) or device < 0:
+        return None
     try:
-        out = subprocess.check_output(
+        out = subprocess.check_output(  # noqa: S603
             [
-                "nvidia-smi",
+                nvidia_smi,
                 f"--id={device}",
                 "--query-gpu=memory.free",
                 "--format=csv,noheader,nounits",
@@ -211,30 +215,35 @@ def estimate_cuda_memory_bytes(
     distances: bool = False,
     dtype: str = "float64",
 ) -> tuple[int, int]:
-    """Return estimated (host_bytes, gpu_bytes) required for a CUDA Tonari search."""
+    """Return estimated (host_bytes, gpu_bytes) for GPU-native CUDA search."""
     itemsize = 4 if dtype == "float32" else 8
     extra_edge = (3 * itemsize if vectors else 0) + (itemsize if distances else 0)
-    hash_slots = max(16, _bit_ceil(2 * max(1, estimated_nodes)))
+    periodic = estimated_nodes > points
 
-    # Host staging peaks during prepare_local, then releases before edge download
-    # for large clouds (N >= 131072).
-    host_prepare = 320 * points + 180 * estimated_nodes + 64 * 1024 * 1024
-    host_output = (
-        24 * points + (90 + 2 * extra_edge) * estimated_edges + 64 * 1024 * 1024
-    )
-    host_bytes = (
-        max(host_prepare, host_output)
-        if points >= 131_072
-        else host_prepare + host_output
-    )
-    gpu_bytes = (
-        120 * points
-        + 185 * estimated_nodes
-        + 4 * hash_slots
+    # GPU-native path uploads raw positions directly and downloads SoA output
+    # straight into NumPy buffers (no host Atom/TargetImage staging).
+    host_bytes = (42 + extra_edge) * estimated_edges + 64 * 1024 * 1024
+    # Peak GPU VRAM occurs either during dense-grid build or batched SoA search.
+    pos_bytes = 3 * itemsize * points
+    wrap_bytes = 48 * points if periodic else 0
+    grid_cells = min(200_000_000, max(16, int(2.2 * estimated_nodes)))
+    build_gpu = (
+        pos_bytes
+        + wrap_bytes
+        + (64 if periodic else 48) * estimated_nodes
+        + 16 * grid_cells
         + 64 * 1024 * 1024
-        + (32 * 1024 * 1024 if (vectors or distances) else 0)
     )
-    return host_bytes, gpu_bytes
+    batch_edges = min(1 << 24, max(1 << 19, min(estimated_edges, 4 * points)))
+    search_gpu = (
+        pos_bytes
+        + wrap_bytes
+        + (32 if periodic else 16) * estimated_nodes
+        + 4 * grid_cells
+        + (28 + extra_edge) * batch_edges
+        + 64 * 1024 * 1024
+    )
+    return host_bytes, max(build_gpu, search_gpu)
 
 
 def estimate_ckdtree_host_bytes(points: int, *, estimated_edges: int) -> int:
