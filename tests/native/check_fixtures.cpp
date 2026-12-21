@@ -416,6 +416,42 @@ void run_budget_and_batch(const Execution& execution, tonari::Algorithm algorith
 
     const auto reference = execution.search(single, options);
     require(reference.edges.size() == 80, "PIMG-010 failed with adequate budgets");
+    // Verify UINT64_MAX edge budget, empty DeviceNeighborList device metadata,
+    // DeviceArray::detach_stream() after stream destruction, and singular empty cell rejection.
+    {
+        auto max_opts = options;
+        max_opts.budget.edges = std::numeric_limits<std::uint64_t>::max();
+        const auto max_ref = execution.search(single, max_opts);
+        require(max_ref.edges.size() == 80, "UINT64_MAX edge budget failed");
+
+        const std::array<T, 9> singular_cell{1, 0, 0, 2, 0, 0, 0, 0, 1};
+        const std::array<std::int64_t, 2> empty_offsets{0, 0};
+        const tonari::BatchView<T> empty_singular{{}, empty_offsets, singular_cell, periodic};
+        bool rejected = false;
+        try {
+            (void)execution.search(empty_singular, options);
+        } catch (const tonari::InputError&) {
+            rejected = true;
+        }
+        require(rejected, "empty structure with singular active cell was not rejected");
+
+        cudaStream_t custom_stream = nullptr;
+        require(cudaStreamCreate(&custom_stream) == cudaSuccess, "cudaStreamCreate failed");
+        const tonari::BatchView<T> empty_valid{{}, empty_offsets, cube, periodic};
+        auto empty_dev = tonari::neighbor_list_device(
+            empty_valid, options,
+            tonari::CudaExecution{0, custom_stream, tonari::PositionMemory::device});
+        require(empty_dev.device == 0 && empty_dev.structure.device() == 0 &&
+                    empty_dev.source.device() == 0 && empty_dev.vectors.device() == 0,
+                "empty DeviceNeighborList did not preserve execution device");
+        empty_dev.structure.detach_stream();
+        empty_dev.source.detach_stream();
+        empty_dev.target.detach_stream();
+        empty_dev.shifts.detach_stream();
+        empty_dev.vectors.detach_stream();
+        empty_dev.distances.detach_stream();
+        require(cudaStreamDestroy(custom_stream) == cudaSuccess, "cudaStreamDestroy failed");
+    }
     const std::array<std::uint64_t, limits.size()> demand{
         reference.diagnostics.images, reference.diagnostics.target_nodes, reference.edges.size()};
     for (std::size_t i = 0; i < limits.size(); ++i) {
@@ -428,9 +464,10 @@ void run_budget_and_batch(const Execution& execution, tonari::Algorithm algorith
     const std::array<std::int64_t, 4> offsets{0, 1, 1, 2};
     std::array<T, 27> cells{};
     std::copy(cube.begin(), cube.end(), cells.begin());
+    std::copy(cube.begin(), cube.end(), cells.begin() + 9);
     std::copy(cube.begin(), cube.end(), cells.begin() + 18);
     std::array<std::uint8_t, 9> flags{};
-    flags.fill(1); // The empty structure has a singular active cell.
+    flags.fill(1); // The middle structure is empty with a valid active cell.
     auto expected = reference.edges;
     for (auto edge : reference.edges) {
         edge.structure = 2;

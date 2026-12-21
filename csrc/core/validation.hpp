@@ -18,9 +18,6 @@ namespace tonari::detail {
 inline void validate_options(const SearchOptions& options) {
     require_input(std::isfinite(options.cutoff) && options.cutoff > 0.0,
                   "cutoff must be finite and positive");
-    require_input(options.budget.images >= 0 && options.budget.nodes >= 0 &&
-                      options.budget.edges >= 0,
-                  "resource budgets must be nonnegative");
     switch (options.ordering) {
     case Ordering::unspecified:
     case Ordering::source:

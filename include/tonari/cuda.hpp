@@ -33,6 +33,8 @@ void copy_device_to_host_bytes(void* dst, const void* src, std::size_t bytes, in
 } // namespace cuda_detail
 
 // Owns a contiguous CUDA device array allocated on (device, stream).
+// Borrows `stream`: callers must keep a non-default stream alive until this
+// array is destroyed, or call detach_stream() after synchronizing `stream`.
 template <class T> class DeviceArray {
 public:
     DeviceArray() = default;
@@ -85,6 +87,9 @@ public:
     cudaStream_t stream() const noexcept { return stream_; }
     bool is_async_pool() const noexcept { return async_pool_; }
     void set_size(std::size_t count) noexcept { size_ = count; }
+    // Detaches this array from a caller-owned stream after synchronization so
+    // later copies and deallocation safely use the default stream.
+    void detach_stream() noexcept { stream_ = nullptr; }
 
 private:
     T* data_ = nullptr;

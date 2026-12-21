@@ -712,8 +712,8 @@ void verify_device_suite(MPI_Comm comm, int rank, int ranks, CudaExecution execu
 
     // Multi-rank GPU-resident empty communicator + stale epoch + budget error checks.
     {
-        const Geometry<double> singular_empty{.pbc = {1, 1, 1}};
-        auto plan = make_plan(comm, singular_empty, {.cutoff = 1.0}, execution);
+        const Geometry<double> valid_empty{.cell = {1, 0, 0, 0, 1, 0, 0, 0, 1}, .pbc = {1, 1, 1}};
+        auto plan = make_plan(comm, valid_empty, {.cutoff = 1.0}, execution);
         auto empty_res = plan.search_device({}, {});
         expect(empty_res.neighbors.edge_count == 0, "empty device search emitted edges");
         auto empty_gathered = plan.gather_device(empty_res, 0);
@@ -807,17 +807,42 @@ void invalid_calls(MPI_Comm comm, int rank, int ranks, CudaExecution execution) 
         expect(baseline.epoch == epoch && gathered.edges.empty(),
                "failed search corrupted plan epoch");
     }
-    // A wholly empty communicator still returns a valid CSR without rejecting singular cell.
+    // Singular active periodic cells are rejected at plan creation even if all ranks are empty.
     const Geometry<double> singular_empty{.pbc = {1, 1, 1}};
     const SearchOptions options{.cutoff = 1};
-    auto plan = make_plan(comm, singular_empty, options, execution);
-    auto other = make_plan(comm, singular_empty, options, execution);
+    {
+        bool singular_rejected = false;
+        try {
+            (void)make_plan(comm, singular_empty, options, execution);
+        } catch (const InputError&) {
+            singular_rejected = true;
+        }
+        expect(singular_rejected, "singular active cell accepted by MPI plan");
+    }
+    // A wholly empty communicator with a valid cell returns a valid empty CSR.
+    const Geometry<double> valid_empty{.cell = {1, 0, 0, 0, 1, 0, 0, 0, 1}, .pbc = {1, 1, 1}};
+    auto plan = make_plan(comm, valid_empty, options, execution);
+    auto other = make_plan(comm, valid_empty, options, execution);
     auto result = plan.search({}, {});
     auto other_result = other.search({}, {});
     expect(result.source_ids.empty() && result.row_offsets == std::vector<I>{0} &&
                result.neighbors.edges.empty(),
            "empty communicator did not return valid empty CSR");
     expect(result.epoch == other_result.epoch, "expected the two plans to share an epoch number");
+    // Host Plan::search must reject device-memory spans instead of dereferencing them.
+    {
+        const std::array<double, 3> host_pt{0, 0, 0};
+        const std::array<I, 1> host_id{rank};
+        auto dev_pt = tonari::to_device<double>(host_pt, execution.device, execution.stream);
+        auto dev_id = tonari::to_device<I>(host_id, execution.device, execution.stream);
+        bool dev_rejected = false;
+        try {
+            (void)plan.search({dev_pt.data(), dev_pt.size()}, {dev_id.data(), dev_id.size()});
+        } catch (const InputError&) {
+            dev_rejected = true;
+        }
+        expect(dev_rejected, "host MPI Plan::search accepted device-memory spans");
+    }
     bool rejected = false;
     try {
         other.gather(result, 0);

@@ -1,3 +1,4 @@
+#include "geometry.hpp"
 #include "gpu_distributed.hpp"
 #include "partition.hpp"
 #include "transport.hpp"
@@ -88,13 +89,33 @@ template <Coordinate T> void agree_geometry(const Runtime& rt, const Geometry<T>
             throw InputError("cell must contain only finite values");
         if (std::any_of(geo.pbc.begin(), geo.pbc.end(), [](auto p) { return p > 1; }))
             throw InputError("periodicity flags must be 0 or 1");
+        std::array<double, 9> cell_d{};
+        for (int i = 0; i < 9; ++i)
+            cell_d[i] = static_cast<double>(geo.cell[i]);
+        const std::array<bool, 3> active{geo.pbc[0] != 0, geo.pbc[1] != 0, geo.pbc[2] != 0};
+        (void)tonari::detail::certify_dual(cell_d, active);
     });
+}
+
+template <class U> void require_host_span(std::span<const U> span) {
+    if (span.empty())
+        return;
+    cudaPointerAttributes attr{};
+    const cudaError_t err = cudaPointerGetAttributes(&attr, span.data());
+    if (err != cudaSuccess) {
+        cudaGetLastError();
+        throw InputError("host MPI shard pointer could not be inspected");
+    }
+    if (attr.type != cudaMemoryTypeHost && attr.type != cudaMemoryTypeUnregistered)
+        throw InputError("host MPI shard must reside in host memory");
 }
 
 template <Coordinate T>
 void validate_shard(std::span<const T> positions, std::span<const Count> ids) {
     if (positions.size() % 3 || positions.size() / 3 != ids.size())
         throw InputError("positions must contain one Cartesian triple per atom ID");
+    require_host_span(positions);
+    require_host_span(ids);
     if (!std::all_of(positions.begin(), positions.end(), [](T x) { return std::isfinite(x); }))
         throw InputError("positions must contain only finite values");
     if (std::any_of(ids.begin(), ids.end(), [](Count id) { return id < 0; }))
@@ -485,13 +506,18 @@ Result<T> Plan<T>::search(std::span<const T> positions, std::span<const Count> i
         outgoing_halos.resize(rt.size);
         source_wraps.reserve(spatial_positions.size());
         Count sent_images = 0;
+        const auto budget_count = [](std::uint64_t v) -> Count {
+            return static_cast<Count>(std::min<std::uint64_t>(
+                v, static_cast<std::uint64_t>(std::numeric_limits<Count>::max())));
+        };
+        const Count image_limit = budget_count(plan.options.budget.images);
         const auto append = [&](const auto& wraps, const auto& images, std::size_t source,
                                 int peer) {
             sent_images = sum(sent_images, count(images.size()));
-            const Count limit = plan.options.budget.images;
-            if (sent_images > limit)
+            if (sent_images > image_limit)
                 throw SearchError("MPI halo image budget exceeded: demand at least " +
-                                  std::to_string(sent_images) + ", limit " + std::to_string(limit));
+                                  std::to_string(sent_images) + ", limit " +
+                                  std::to_string(image_limit));
             for (const auto& image : images) {
                 TargetWire<T> packet;
                 std::copy_n(spatial_positions.begin() + 3 * source, 3, packet.reals.begin());
@@ -512,7 +538,7 @@ Result<T> Plan<T>::search(std::span<const T> positions, std::span<const Count> i
             const auto images_for = [&](int destination) {
                 return domain.partition->halo_images_with_cuts(
                     original, domain.axis, domain.lower, domain.upper, domain.cuts, destination,
-                    plan.options.cutoff, plan.options.budget.images - sent_images);
+                    plan.options.cutoff, image_limit - sent_images);
             };
             if (plan.mode == Mode::replicated) {
                 const auto images = images_for(0);
@@ -527,7 +553,9 @@ Result<T> Plan<T>::search(std::span<const T> positions, std::span<const Count> i
         }
     });
 
-    auto incoming_halos = exchange_payload(rt, outgoing_halos, plan.options.budget.nodes);
+    const Count node_limit = static_cast<Count>(std::min<std::uint64_t>(
+        plan.options.budget.nodes, static_cast<std::uint64_t>(std::numeric_limits<Count>::max())));
+    auto incoming_halos = exchange_payload(rt, outgoing_halos, node_limit);
     outgoing_halos.clear();
     const Count total_target_images = count(incoming_halos.data.size());
     const Count remote_target_images = total_target_images - incoming_halos.received[rt.rank];
@@ -619,7 +647,10 @@ Result<T> Plan<T>::search(std::span<const T> positions, std::span<const Count> i
         edge_dest.clear();
         edge_slot.clear();
 
-        auto incoming_edges = exchange_payload(rt, outgoing_edges, plan.options.budget.edges);
+        const Count edge_limit = static_cast<Count>(
+            std::min<std::uint64_t>(plan.options.budget.edges,
+                                    static_cast<std::uint64_t>(std::numeric_limits<Count>::max())));
+        auto incoming_edges = exchange_payload(rt, outgoing_edges, edge_limit);
         outgoing_edges.clear();
         routed_sent =
             std::accumulate(incoming_edges.sent.begin(), incoming_edges.sent.end(), Count{0}) -
@@ -869,8 +900,10 @@ DeviceResult<T> Plan<T>::search_device(std::span<const T> device_positions,
                 plan.options.budget.images, dev, stream);
         }
     });
+    const Count dev_node_limit = static_cast<Count>(std::min<std::uint64_t>(
+        plan.options.budget.nodes, static_cast<std::uint64_t>(std::numeric_limits<Count>::max())));
     auto incoming_halos = exchange_device_packets<dist::TargetPacket<T>>(
-        rt, halo_buckets.data.data(), halo_buckets.counts, dev, stream, plan.options.budget.nodes);
+        rt, halo_buckets.data.data(), halo_buckets.counts, dev, stream, dev_node_limit);
     halo_buckets.data.reset();
     const Count total_target_images = count(incoming_halos.data.size());
     const Count remote_target_images = total_target_images - incoming_halos.received[rt.rank];
@@ -960,8 +993,11 @@ DeviceResult<T> Plan<T>::search_device(std::span<const T> device_positions,
         routing.dest_rank.reset();
         routing.source_input_slot.reset();
 
+        const Count dev_edge_limit = static_cast<Count>(
+            std::min<std::uint64_t>(plan.options.budget.edges,
+                                    static_cast<std::uint64_t>(std::numeric_limits<Count>::max())));
         auto incoming_edges = exchange_device_packets<dist::EdgePacket<T>>(
-            rt, send_edges.data(), routing.counts, dev, stream, plan.options.budget.edges);
+            rt, send_edges.data(), routing.counts, dev, stream, dev_edge_limit);
         send_edges.reset();
         routed_sent =
             std::accumulate(incoming_edges.sent.begin(), incoming_edges.sent.end(), Count{0}) -

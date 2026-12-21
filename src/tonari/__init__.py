@@ -87,12 +87,39 @@ def _host_array(array: np.ndarray, dtype: np.dtype | type) -> np.ndarray:
 
 
 def _require_exact_integral(array: np.ndarray, target: np.dtype, name: str) -> None:
-    limit = (1 << 24) if target == np.dtype(np.float32) else (1 << 53)
-    if array.dtype.kind == "u":
-        if np.any(array > limit):
+    if array.size == 0:
+        return
+    if target == np.dtype(np.float64):
+        if array.dtype == np.dtype(np.int64):
+            max_exact = (1 << 63) - 1024
+            if np.any(array > max_exact) or np.any(
+                array.astype(np.float64).astype(np.int64) != array
+            ):
+                raise InputError(
+                    f"integral {name} values exceed exact {target} precision"
+                )
+        elif array.dtype == np.dtype(np.uint64):
+            max_exact = (1 << 64) - 2048
+            if np.any(array > max_exact) or np.any(
+                array.astype(np.float64).astype(np.uint64) != array
+            ):
+                raise InputError(
+                    f"integral {name} values exceed exact {target} precision"
+                )
+        return
+    if target == np.dtype(np.float32):
+        max_exact_by_dtype = {
+            np.dtype(np.int64): (1 << 63) - (1 << 39),
+            np.dtype(np.uint64): (1 << 64) - (1 << 40),
+            np.dtype(np.int32): (1 << 31) - 128,
+            np.dtype(np.uint32): (1 << 32) - 256,
+        }
+        max_exact = max_exact_by_dtype.get(array.dtype)
+        if max_exact is not None and (
+            np.any(array > max_exact)
+            or np.any(array.astype(np.float32).astype(array.dtype) != array)
+        ):
             raise InputError(f"integral {name} values exceed exact {target} precision")
-    elif np.any((array < -limit) | (array > limit)):
-        raise InputError(f"integral {name} values exceed exact {target} precision")
 
 
 def to_device(array: ArrayLike, *, device: int = 0) -> DeviceArray:
@@ -110,6 +137,8 @@ def to_device(array: ArrayLike, *, device: int = 0) -> DeviceArray:
 def _parse_cuda_positions(positions: Any) -> tuple[int, int, np.dtype, int]:
     """Validate a CUDA device position array via __cuda_array_interface__."""
     iface = positions.__cuda_array_interface__
+    if iface.get("mask") is not None:
+        raise InputError("masked CUDA arrays are not supported")
     shape = tuple(int(dim) for dim in iface["shape"])
     if len(shape) != 2 or shape[1] != 3:
         raise InputError("positions must have shape (N, 3)")
@@ -132,7 +161,7 @@ def _parse_cuda_positions(positions: Any) -> tuple[int, int, np.dtype, int]:
     if shape[0] > 0 and ptr == 0:
         raise InputError("GPU-resident positions have a null device pointer")
     stream = iface.get("stream")
-    stream_ptr = 0 if stream is None or stream in (1, 2) else int(stream)
+    stream_ptr = 0 if stream is None else int(stream)
     return ptr, shape[0], dtype, stream_ptr
 
 
@@ -181,7 +210,10 @@ def neighbor_list(
     """
     if isinstance(cutoff, bool) or not isinstance(cutoff, numbers.Real):
         raise InputError("cutoff must be a real scalar")
-    cutoff_value = float(cutoff)
+    try:
+        cutoff_value = float(cutoff)
+    except OverflowError as exc:
+        raise InputError("cutoff must be a finite positive binary64 scalar") from exc
 
     is_cuda_input = isinstance(positions, DeviceArray) or hasattr(
         positions, "__cuda_array_interface__"
@@ -249,6 +281,8 @@ def neighbor_list(
                     f"positions reside on CUDA device {positions.device}, "
                     f"not requested device {cuda_device}"
                 )
+    elif is_cuda_input and device is None:
+        cuda_device = _native.pointer_device(pos_ptr) if num_points > 0 else 0
     else:
         cuda_device = 0 if device is None else operator.index(device)
     if cuda_device < 0 or cuda_device > np.iinfo(np.intc).max:
@@ -256,9 +290,20 @@ def neighbor_list(
 
     if algorithm not in _ALGORITHMS:
         raise InputError("algorithm must be 'auto', 'brute_force', or 'cell_list'")
-    if not isinstance(tensor_core, bool | np.bool_):
-        raise InputError("tensor_core must be a boolean")
+    for flag_name, flag_val in (
+        ("tensor_core", tensor_core),
+        ("half_list", half_list),
+        ("include_self", include_self),
+        ("vectors", vectors),
+        ("distances", distances),
+    ):
+        if not isinstance(flag_val, bool | np.bool_):
+            raise InputError(f"{flag_name} must be a boolean")
     use_tensor_core = bool(tensor_core)
+    use_half_list = bool(half_list)
+    use_include_self = bool(include_self)
+    use_vectors = bool(vectors)
+    use_distances = bool(distances)
     if ordering not in _ORDERINGS:
         raise InputError("ordering must be 'unspecified', 'source', or 'lexicographic'")
 
@@ -273,10 +318,10 @@ def neighbor_list(
                 cutoff_value,
                 _ALGORITHMS[algorithm],
                 use_tensor_core,
-                half_list,
-                include_self,
-                vectors,
-                distances,
+                use_half_list,
+                use_include_self,
+                use_vectors,
+                use_distances,
                 _ORDERINGS[ordering],
                 budget,
                 cuda_device,
@@ -295,10 +340,10 @@ def neighbor_list(
             cutoff_value,
             _ALGORITHMS[algorithm],
             use_tensor_core,
-            half_list,
-            include_self,
-            vectors,
-            distances,
+            use_half_list,
+            use_include_self,
+            use_vectors,
+            use_distances,
             _ORDERINGS[ordering],
             budget,
             cuda_device,

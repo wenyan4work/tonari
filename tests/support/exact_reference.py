@@ -138,12 +138,12 @@ def exact_neighbor_list(
     shift_min, shift_max = np.iinfo(np.int32).min, np.iinfo(np.int32).max
     for batch in range(batch_count):
         start, stop = int(batch_ptr[batch]), int(batch_ptr[batch + 1])
-        if start == stop:
-            continue
         rational_cell = [[_fraction(x) for x in row] for row in cell[batch]]
         active_axes = [axis for axis in range(3) if pbc[batch, axis]]
         active_cell = [rational_cell[axis] for axis in active_axes]
         dual = _right_inverse(active_cell) if active_axes else []
+        if start == stop:
+            continue
         reaches = [
             radius * sum((abs(dual[cart][col]) for cart in range(3)), Fraction())
             for col in range(len(active_axes))

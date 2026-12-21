@@ -327,21 +327,21 @@ void validate_positions_pointer(std::span<const T> input, CudaExecution executio
 
 template <Coordinate T, class Sink>
 void run_structure_on_gpu(std::span<const T> raw_coords, const std::array<double, 9>& cell,
-                          const uint8_t* pbc, int64_t offset, int64_t remaining_image_budget,
+                          const uint8_t* pbc, int64_t offset, uint64_t remaining_image_budget,
                           const SearchOptions& options, CudaExecution execution, bool single_batch,
                           Sink& sink, bool& gpu_sorted) {
     gpu_sorted = false;
     for (int i = 0; i < 9; ++i) {
         require_input(std::isfinite(cell[i]), "cell must contain only finite values");
     }
+    std::array<bool, 3> active{pbc[0] != 0, pbc[1] != 0, pbc[2] != 0};
+    const auto dual = detail::certify_dual(cell, active);
+
     const size_t count = raw_coords.size() / 3;
     if (count == 0) {
         gpu_sorted = true;
         return;
     }
-
-    std::array<bool, 3> active{pbc[0] != 0, pbc[1] != 0, pbc[2] != 0};
-    const auto dual = detail::certify_dual(cell, active);
 
     cudaStream_t stream = execution.stream;
     DeviceStorage storage{0, sink.diagnostics().device_storage_bytes, stream,
@@ -372,96 +372,114 @@ void run_structure_on_gpu(std::span<const T> raw_coords, const std::array<double
                                     storage, sink, gpu_sorted);
 }
 
-template <Coordinate T> void order_result(NeighborList<T>& result, Ordering ordering) {
-    if (ordering == Ordering::unspecified || result.edges.size() <= 1U) {
-        return;
-    }
-    if (result.vectors.empty() && result.distances.empty() && ordering == Ordering::lexicographic) {
-        std::sort(result.edges.begin(), result.edges.end());
-        return;
-    }
-    std::vector<size_t> indices(result.edges.size());
-    std::iota(indices.begin(), indices.end(), size_t{0});
-    std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
-        const auto& lhs = result.edges[a];
-        const auto& rhs = result.edges[b];
-        if (ordering == Ordering::lexicographic) {
-            return lhs < rhs;
+template <Coordinate T>
+void init_empty_device_arrays(DeviceNeighborList<T>& res, int device, cudaStream_t stream) {
+    auto fix = [device, stream]<class U>(DeviceArray<U>& arr) {
+        if (arr.data() == nullptr && arr.empty()) {
+            arr = DeviceArray<U>(nullptr, 0, 0, device, stream, false);
         }
-        return std::tie(lhs.structure, lhs.source) < std::tie(rhs.structure, rhs.source);
-    });
-    NeighborList<T> ordered;
-    ordered.diagnostics = result.diagnostics;
-    ordered.edges.reserve(indices.size());
-    ordered.vectors.reserve(result.vectors.size());
-    ordered.distances.reserve(result.distances.size());
-    for (size_t i : indices) {
-        ordered.edges.push_back(result.edges[i]);
-        if (!result.vectors.empty()) {
-            ordered.vectors.push_back(result.vectors[i]);
-        }
-        if (!result.distances.empty()) {
-            ordered.distances.push_back(result.distances[i]);
-        }
-    }
-    result = std::move(ordered);
+    };
+    fix(res.structure);
+    fix(res.source);
+    fix(res.target);
+    fix(res.shifts);
+    fix(res.vectors);
+    fix(res.distances);
 }
 
-template <Coordinate T> void order_soa_result(SoaNeighborList<T>& result, Ordering ordering) {
-    if (ordering == Ordering::unspecified || result.source.size() <= 1U) {
-        return;
+template <Coordinate T>
+SoaNeighborList<T> download_device_to_soa(const DeviceNeighborList<T>& dev, bool need_vectors,
+                                          bool need_distances) {
+    SoaNeighborList<T> out;
+    out.diagnostics = dev.diagnostics;
+    const size_t n = dev.edge_count;
+    if (n == 0) {
+        return out;
     }
-    const size_t n = result.source.size();
-    std::vector<size_t> indices(n);
-    std::iota(indices.begin(), indices.end(), size_t{0});
-    std::sort(indices.begin(), indices.end(), [&](size_t a, size_t b) {
-        if (ordering == Ordering::lexicographic) {
-            return std::tie(result.structure[a], result.source[a], result.target[a],
-                            result.shifts[3 * a], result.shifts[3 * a + 1],
-                            result.shifts[3 * a + 2]) <
-                   std::tie(result.structure[b], result.source[b], result.target[b],
-                            result.shifts[3 * b], result.shifts[3 * b + 1],
-                            result.shifts[3 * b + 2]);
-        }
-        return std::tie(result.structure[a], result.source[a]) <
-               std::tie(result.structure[b], result.source[b]);
-    });
-    SoaNeighborList<T> ordered;
-    ordered.diagnostics = result.diagnostics;
-    gpu_native::ensure_host_buffer_capacity(ordered.structure, n);
-    gpu_native::ensure_host_buffer_capacity(ordered.source, n);
-    gpu_native::ensure_host_buffer_capacity(ordered.target, n);
-    gpu_native::ensure_host_buffer_capacity(ordered.shifts, 3 * n);
-    ordered.structure.set_size(n);
-    ordered.source.set_size(n);
-    ordered.target.set_size(n);
-    ordered.shifts.set_size(3 * n);
-    if (!result.vectors.empty()) {
-        gpu_native::ensure_host_buffer_capacity(ordered.vectors, 3 * n);
-        ordered.vectors.set_size(3 * n);
+    gpu_native::ensure_host_buffer_capacity(out.structure, n);
+    gpu_native::ensure_host_buffer_capacity(out.source, n);
+    gpu_native::ensure_host_buffer_capacity(out.target, n);
+    gpu_native::ensure_host_buffer_capacity(out.shifts, 3 * n);
+    if (need_vectors) {
+        gpu_native::ensure_host_buffer_capacity(out.vectors, 3 * n);
     }
-    if (!result.distances.empty()) {
-        gpu_native::ensure_host_buffer_capacity(ordered.distances, n);
-        ordered.distances.set_size(n);
+    if (need_distances) {
+        gpu_native::ensure_host_buffer_capacity(out.distances, n);
     }
-    for (size_t out = 0; out < n; ++out) {
-        const size_t i = indices[out];
-        ordered.structure[out] = result.structure[i];
-        ordered.source[out] = result.source[i];
-        ordered.target[out] = result.target[i];
-        ordered.shifts[3 * out] = result.shifts[3 * i];
-        ordered.shifts[3 * out + 1] = result.shifts[3 * i + 1];
-        ordered.shifts[3 * out + 2] = result.shifts[3 * i + 2];
-        if (!result.vectors.empty()) {
-            ordered.vectors[3 * out] = result.vectors[3 * i];
-            ordered.vectors[3 * out + 1] = result.vectors[3 * i + 1];
-            ordered.vectors[3 * out + 2] = result.vectors[3 * i + 2];
-        }
-        if (!result.distances.empty()) {
-            ordered.distances[out] = result.distances[i];
-        }
+    const bool any_large_pageable =
+        (!out.structure.is_pinned() && n * sizeof(int64_t) >= 16ULL * 1024ULL * 1024ULL) ||
+        (!out.shifts.is_pinned() && 3 * n * sizeof(int32_t) >= 16ULL * 1024ULL * 1024ULL) ||
+        (need_vectors && !out.vectors.is_pinned() &&
+         3 * n * sizeof(T) >= 16ULL * 1024ULL * 1024ULL);
+    gpu_native::LocalCopyTeam team(any_large_pageable ? 4 : 1);
+    const StreamOnError guard(dev.stream);
+    gpu_native::download_fast_bytes(out.structure.data(), out.structure.is_pinned(),
+                                    dev.structure.data(), n * sizeof(int64_t), dev.stream, &team);
+    gpu_native::download_fast_bytes(out.source.data(), out.source.is_pinned(), dev.source.data(),
+                                    n * sizeof(int64_t), dev.stream, &team);
+    gpu_native::download_fast_bytes(out.target.data(), out.target.is_pinned(), dev.target.data(),
+                                    n * sizeof(int64_t), dev.stream, &team);
+    gpu_native::download_fast_bytes(out.shifts.data(), out.shifts.is_pinned(), dev.shifts.data(),
+                                    3 * n * sizeof(int32_t), dev.stream, &team);
+    if (need_vectors) {
+        gpu_native::download_fast_bytes(out.vectors.data(), out.vectors.is_pinned(),
+                                        dev.vectors.data(), 3 * n * sizeof(T), dev.stream, &team);
+        out.vectors.set_size(3 * n);
     }
-    result = std::move(ordered);
+    if (need_distances) {
+        gpu_native::download_fast_bytes(out.distances.data(), out.distances.is_pinned(),
+                                        dev.distances.data(), n * sizeof(T), dev.stream, &team);
+        out.distances.set_size(n);
+    }
+    out.structure.set_size(n);
+    out.source.set_size(n);
+    out.target.set_size(n);
+    out.shifts.set_size(3 * n);
+    finish(dev.stream);
+    return out;
+}
+
+template <Coordinate T>
+NeighborList<T> download_device_to_aos(const DeviceNeighborList<T>& dev, bool need_vectors,
+                                       bool need_distances) {
+    NeighborList<T> out;
+    out.diagnostics = dev.diagnostics;
+    const size_t n = dev.edge_count;
+    if (n == 0) {
+        return out;
+    }
+    const bool async_pool = device_supports_async_pool(dev.device);
+    DeviceStorage storage{0, out.diagnostics.device_storage_bytes, dev.stream, async_pool};
+    const StreamOnError guard(dev.stream);
+    DeviceBuffer<Edge> d_edges(storage, n);
+    const unsigned blocks = static_cast<unsigned>(std::min<uint64_t>(
+        (static_cast<uint64_t>(n) + gpu_native::kBlock - 1) / gpu_native::kBlock, 1'048'576ULL));
+    gpu_native::pack_edges_aos_multi_kernel<<<blocks, gpu_native::kBlock, 0, dev.stream>>>(
+        dev.structure.data(), dev.source.data(), dev.target.data(), dev.shifts.data(),
+        static_cast<uint64_t>(n), d_edges.data());
+    check(cudaGetLastError(), "pack CUDA sorted AoS edges");
+
+    out.edges.resize(n);
+    if (need_vectors) {
+        out.vectors.resize(n);
+    }
+    if (need_distances) {
+        out.distances.resize(n);
+    }
+    const bool large = n * sizeof(Edge) >= 16ULL * 1024ULL * 1024ULL;
+    gpu_native::LocalCopyTeam team(large ? 4 : 1);
+    gpu_native::download_fast_bytes(out.edges.data(), false, d_edges.data(), n * sizeof(Edge),
+                                    dev.stream, &team);
+    if (need_vectors) {
+        gpu_native::download_fast_bytes(out.vectors.data(), false, dev.vectors.data(),
+                                        3 * n * sizeof(T), dev.stream, &team);
+    }
+    if (need_distances) {
+        gpu_native::download_fast_bytes(out.distances.data(), false, dev.distances.data(),
+                                        n * sizeof(T), dev.stream, &team);
+    }
+    finish(dev.stream);
+    return out;
 }
 
 } // namespace
@@ -640,25 +658,50 @@ SoaNeighborList<T> neighbor_list_soa(BatchView<T> input, const SearchOptions& op
         const size_t count = validate_batch_view(input);
         validate_positions_pointer(input.positions, execution);
 
-        SoaNeighborList<T> result;
+        if (options.ordering == Ordering::unspecified) {
+            SoaNeighborList<T> result;
+            for (size_t batch = 0; batch < count; ++batch) {
+                const size_t first = input.offsets[batch], last = input.offsets[batch + 1];
+                std::array<double, 9> cell{};
+                std::copy_n(input.cells.data() + 9 * batch, 9, cell.begin());
+                const auto raw_coords = input.positions.subspan(3 * first, 3 * (last - first));
+                gpu_native::SoaSink<T> sink{result, static_cast<int64_t>(batch)};
+                bool gpu_sorted = false;
+                run_structure_on_gpu<T>(raw_coords, cell, input.pbc.data() + 3 * batch,
+                                        static_cast<int64_t>(first),
+                                        options.budget.images - result.diagnostics.images, options,
+                                        execution, count == 1U, sink, gpu_sorted);
+            }
+            return result;
+        }
+        DeviceNeighborList<T> dev_res;
+        dev_res.device = execution.device;
+        dev_res.stream = execution.stream;
         bool all_gpu_sorted = count == 1U;
         for (size_t batch = 0; batch < count; ++batch) {
             const size_t first = input.offsets[batch], last = input.offsets[batch + 1];
             std::array<double, 9> cell{};
             std::copy_n(input.cells.data() + 9 * batch, 9, cell.begin());
             const auto raw_coords = input.positions.subspan(3 * first, 3 * (last - first));
-            gpu_native::SoaSink<T> sink{result, static_cast<int64_t>(batch)};
+            gpu_native::DeviceSink<T> sink{dev_res, static_cast<int64_t>(batch), execution.device,
+                                           execution.stream};
             bool gpu_sorted = false;
-            run_structure_on_gpu<T>(
-                raw_coords, cell, input.pbc.data() + 3 * batch, static_cast<int64_t>(first),
-                options.budget.images - static_cast<int64_t>(result.diagnostics.images), options,
-                execution, count == 1U, sink, gpu_sorted);
+            run_structure_on_gpu<T>(raw_coords, cell, input.pbc.data() + 3 * batch,
+                                    static_cast<int64_t>(first),
+                                    options.budget.images - dev_res.diagnostics.images, options,
+                                    execution, count == 1U, sink, gpu_sorted);
             all_gpu_sorted = all_gpu_sorted && gpu_sorted;
         }
-        if (!all_gpu_sorted) {
-            order_soa_result(result, options.ordering);
+        if (!all_gpu_sorted && dev_res.edge_count > 1) {
+            GpuStep3Timer sort_timer;
+            sort_timer.begin(execution.stream);
+            gpu_native::sort_device_neighbor_list<T>(dev_res, options.ordering, execution.device,
+                                                     execution.stream);
+            sort_timer.end_before_d2h(execution.stream);
+            finish(execution.stream);
+            sort_timer.commit(dev_res.diagnostics.gpu_search_ns);
         }
-        return result;
+        return download_device_to_soa<T>(dev_res, options.vectors, options.distances);
     } catch (const std::bad_alloc&) {
         throw SearchError("resource limit exceeded: CUDA host output allocation");
     }
@@ -688,25 +731,50 @@ NeighborList<T> neighbor_list(BatchView<T> input, const SearchOptions& options,
         const size_t count = validate_batch_view(input);
         validate_positions_pointer(input.positions, execution);
 
-        NeighborList<T> result;
+        if (options.ordering == Ordering::unspecified) {
+            NeighborList<T> result;
+            for (size_t batch = 0; batch < count; ++batch) {
+                const size_t first = input.offsets[batch], last = input.offsets[batch + 1];
+                std::array<double, 9> cell{};
+                std::copy_n(input.cells.data() + 9 * batch, 9, cell.begin());
+                const auto raw_coords = input.positions.subspan(3 * first, 3 * (last - first));
+                gpu_native::AosSink<T> sink{result, static_cast<int64_t>(batch)};
+                bool gpu_sorted = false;
+                run_structure_on_gpu<T>(raw_coords, cell, input.pbc.data() + 3 * batch,
+                                        static_cast<int64_t>(first),
+                                        options.budget.images - result.diagnostics.images, options,
+                                        execution, count == 1U, sink, gpu_sorted);
+            }
+            return result;
+        }
+        DeviceNeighborList<T> dev_res;
+        dev_res.device = execution.device;
+        dev_res.stream = execution.stream;
         bool all_gpu_sorted = count == 1U;
         for (size_t batch = 0; batch < count; ++batch) {
             const size_t first = input.offsets[batch], last = input.offsets[batch + 1];
             std::array<double, 9> cell{};
             std::copy_n(input.cells.data() + 9 * batch, 9, cell.begin());
             const auto raw_coords = input.positions.subspan(3 * first, 3 * (last - first));
-            gpu_native::AosSink<T> sink{result, static_cast<int64_t>(batch)};
+            gpu_native::DeviceSink<T> sink{dev_res, static_cast<int64_t>(batch), execution.device,
+                                           execution.stream};
             bool gpu_sorted = false;
-            run_structure_on_gpu<T>(
-                raw_coords, cell, input.pbc.data() + 3 * batch, static_cast<int64_t>(first),
-                options.budget.images - static_cast<int64_t>(result.diagnostics.images), options,
-                execution, count == 1U, sink, gpu_sorted);
+            run_structure_on_gpu<T>(raw_coords, cell, input.pbc.data() + 3 * batch,
+                                    static_cast<int64_t>(first),
+                                    options.budget.images - dev_res.diagnostics.images, options,
+                                    execution, count == 1U, sink, gpu_sorted);
             all_gpu_sorted = all_gpu_sorted && gpu_sorted;
         }
-        if (!all_gpu_sorted) {
-            order_result(result, options.ordering);
+        if (!all_gpu_sorted && dev_res.edge_count > 1) {
+            GpuStep3Timer sort_timer;
+            sort_timer.begin(execution.stream);
+            gpu_native::sort_device_neighbor_list<T>(dev_res, options.ordering, execution.device,
+                                                     execution.stream);
+            sort_timer.end_before_d2h(execution.stream);
+            finish(execution.stream);
+            sort_timer.commit(dev_res.diagnostics.gpu_search_ns);
         }
-        return result;
+        return download_device_to_aos<T>(dev_res, options.vectors, options.distances);
     } catch (const std::bad_alloc&) {
         throw SearchError("resource limit exceeded: CUDA host output allocation");
     }
@@ -739,10 +807,10 @@ DeviceNeighborList<T> neighbor_list_device(BatchView<T> input, const SearchOptio
             gpu_native::DeviceSink<T> sink{result, static_cast<int64_t>(batch), execution.device,
                                            execution.stream};
             bool gpu_sorted = false;
-            run_structure_on_gpu<T>(
-                raw_coords, cell, input.pbc.data() + 3 * batch, static_cast<int64_t>(first),
-                options.budget.images - static_cast<int64_t>(result.diagnostics.images), options,
-                execution, count == 1U, sink, gpu_sorted);
+            run_structure_on_gpu<T>(raw_coords, cell, input.pbc.data() + 3 * batch,
+                                    static_cast<int64_t>(first),
+                                    options.budget.images - result.diagnostics.images, options,
+                                    execution, count == 1U, sink, gpu_sorted);
             all_gpu_sorted = all_gpu_sorted && gpu_sorted;
         }
         if (!all_gpu_sorted && options.ordering != Ordering::unspecified && result.edge_count > 1) {
@@ -754,6 +822,7 @@ DeviceNeighborList<T> neighbor_list_device(BatchView<T> input, const SearchOptio
             finish(execution.stream);
             sort_timer.commit(result.diagnostics.gpu_search_ns);
         }
+        init_empty_device_arrays(result, execution.device, execution.stream);
         return result;
     } catch (const std::bad_alloc&) {
         throw SearchError("resource limit exceeded: CUDA host metadata allocation");
@@ -811,17 +880,38 @@ NeighborList<T> search_explicit_images(ExplicitImages<T> input, const SearchOpti
                                input.sources.size_bytes() + input.source_ids.size_bytes() +
                                    input.source_wraps.size_bytes());
 
-        gpu_native::AosSink<T> sink{result, 0};
+        if (options.ordering == Ordering::unspecified) {
+            gpu_native::AosSink<T> sink{result, 0};
+            bool gpu_sorted = false;
+            gpu_general::run_gpu_explicit<T>(
+                dev_pos ? input.sources.data() : d_src_pos_owned.data(), d_src_ids.data(),
+                d_src_wraps.data(), n_sources,
+                dev_pos ? input.targets.data() : d_tgt_pos_owned.data(), d_tgt_ids.data(),
+                d_tgt_wraps.data(), d_tgt_images.data(), n_targets, cell, options, storage, stream,
+                sink, gpu_sorted);
+            return result;
+        }
+        DeviceNeighborList<T> dev_res;
+        dev_res.device = execution.device;
+        dev_res.stream = stream;
+        dev_res.diagnostics = result.diagnostics;
+        gpu_native::DeviceSink<T> sink{dev_res, 0, execution.device, stream};
         bool gpu_sorted = false;
         gpu_general::run_gpu_explicit<T>(
             dev_pos ? input.sources.data() : d_src_pos_owned.data(), d_src_ids.data(),
             d_src_wraps.data(), n_sources, dev_pos ? input.targets.data() : d_tgt_pos_owned.data(),
             d_tgt_ids.data(), d_tgt_wraps.data(), d_tgt_images.data(), n_targets, cell, options,
             storage, stream, sink, gpu_sorted);
-        if (!gpu_sorted) {
-            order_result(result, options.ordering);
+        if (!gpu_sorted && dev_res.edge_count > 1) {
+            GpuStep3Timer sort_timer;
+            sort_timer.begin(stream);
+            gpu_native::sort_device_neighbor_list<T>(dev_res, options.ordering, execution.device,
+                                                     stream);
+            sort_timer.end_before_d2h(stream);
+            finish(stream);
+            sort_timer.commit(dev_res.diagnostics.gpu_search_ns);
         }
-        return result;
+        return download_device_to_aos<T>(dev_res, options.vectors, options.distances);
     } catch (const std::bad_alloc&) {
         throw SearchError("resource limit exceeded: CUDA host output allocation");
     }
@@ -879,6 +969,7 @@ DeviceNeighborList<T> search_explicit_images_device(ExplicitImages<T> input,
             finish(stream);
             sort_timer.commit(result.diagnostics.gpu_search_ns);
         }
+        init_empty_device_arrays(result, execution.device, execution.stream);
         return result;
     } catch (const std::bad_alloc&) {
         throw SearchError("resource limit exceeded: CUDA host metadata allocation");

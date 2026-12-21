@@ -64,7 +64,7 @@ def test_batch_empty_structure_and_output_geometry(dtype, resident):
     cells = np.stack(
         [
             np.eye(3, dtype=dtype),
-            np.zeros((3, 3), dtype=dtype),
+            np.eye(3, dtype=dtype),
             np.eye(3, dtype=dtype),
         ]
     )

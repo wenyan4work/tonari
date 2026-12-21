@@ -102,10 +102,10 @@ struct SearchView {
     const Bin* sorted_bins;
     const int64_t* sorted_nodes;
     const Bin* unique_bins;
-    const int* run_offsets;
-    const int* run_lengths;
-    const int* hash_table;
-    uint32_t hash_mask;
+    const int64_t* run_offsets;
+    const int64_t* run_lengths;
+    const int64_t* hash_table;
+    uint64_t hash_mask;
     const Query* queries;
     int64_t node_count;
     double cell[9];
@@ -813,17 +813,71 @@ __global__ void iota_nodes_kernel(int64_t* out, int64_t count) {
     }
 }
 
-__global__ void insert_hash_table_kernel(const Bin* unique_bins, const int* num_runs_ptr,
-                                         int* table, uint32_t mask) {
-    const int num_runs = *num_runs_ptr;
-    for (int idx = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); idx < num_runs;
-         idx += static_cast<int>(blockDim.x * gridDim.x)) {
+__global__ void insert_hash_table_kernel(const Bin* unique_bins, const int64_t* num_runs_ptr,
+                                         int64_t* table, uint64_t mask) {
+    const int64_t num_runs = *num_runs_ptr;
+    for (int64_t idx = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; idx < num_runs;
+         idx += static_cast<int64_t>(blockDim.x) * gridDim.x) {
         const Bin b = unique_bins[idx];
-        uint32_t slot = hash_bin_u32(b.cell[0], b.cell[1], b.cell[2]) & mask;
-        while (atomicCAS(&table[slot], -1, idx) != -1) {
-            slot = (slot + 1U) & mask;
+        uint64_t slot = hash_bin_u64(b.cell[0], b.cell[1], b.cell[2]) & mask;
+        while (atomicCAS(reinterpret_cast<unsigned long long*>(&table[slot]), ~0ULL,
+                         static_cast<unsigned long long>(idx)) != ~0ULL) {
+            slot = (slot + 1ULL) & mask;
         }
     }
+}
+
+struct GeneralTilePlan {
+    int tile_rows;
+    int tile_slots;
+    int64_t single_row_count;
+};
+
+__global__ void plan_general_tile_kernel(const int64_t* __restrict__ counts,
+                                         const int64_t* __restrict__ prefix, int row, int rows,
+                                         int capacity, int* __restrict__ device_offsets,
+                                         GeneralTilePlan* __restrict__ plan_out) {
+    __shared__ int sh_tile_rows;
+    if (threadIdx.x == 0) {
+        const int64_t first_count = counts[row];
+        if (first_count > static_cast<int64_t>(capacity)) {
+            sh_tile_rows = 0;
+            plan_out->tile_rows = 1;
+            plan_out->tile_slots = 0;
+            plan_out->single_row_count = first_count;
+        } else {
+            const int64_t base = prefix[row];
+            int lo = row + 1;
+            int hi = rows;
+            while (lo < hi) {
+                const int mid = lo + (hi - lo + 1) / 2;
+                if (prefix[mid] - base <= static_cast<int64_t>(capacity)) {
+                    lo = mid;
+                } else {
+                    hi = mid - 1;
+                }
+            }
+            const int tile_rows = lo - row;
+            sh_tile_rows = tile_rows;
+            plan_out->tile_rows = tile_rows;
+            plan_out->tile_slots = static_cast<int>(prefix[lo] - base);
+            plan_out->single_row_count = 0;
+        }
+    }
+    __syncthreads();
+    const int tile_rows = sh_tile_rows;
+    if (tile_rows > 0) {
+        const int64_t base = prefix[row];
+        for (int k = static_cast<int>(threadIdx.x); k <= tile_rows;
+             k += static_cast<int>(blockDim.x)) {
+            device_offsets[k] = static_cast<int>(prefix[row + k] - base);
+        }
+    }
+}
+
+__global__ void set_single_tile_offset_kernel(int* __restrict__ device_offsets, int count) {
+    device_offsets[0] = 0;
+    device_offsets[1] = count;
 }
 
 __device__ bool less_bin(Bin a, Bin b) {
@@ -879,9 +933,9 @@ __device__ void visit_ranges(SearchView search, int64_t source, Visit visit) {
     for (int64_t x = query.lo.cell[0]; x <= query.hi.cell[0]; ++x) {
         for (int64_t y = query.lo.cell[1]; y <= query.hi.cell[1]; ++y) {
             for (int64_t z = query.lo.cell[2]; z <= query.hi.cell[2]; ++z) {
-                uint32_t slot = hash_bin_u32(x, y, z) & search.hash_mask;
+                uint64_t slot = hash_bin_u64(x, y, z) & search.hash_mask;
                 while (true) {
-                    const int run = search.hash_table[slot];
+                    const int64_t run = search.hash_table[slot];
                     if (run < 0) {
                         break;
                     }
@@ -891,7 +945,7 @@ __device__ void visit_ranges(SearchView search, int64_t source, Visit visit) {
                         visit(begin, begin + search.run_lengths[run], false);
                         break;
                     }
-                    slot = (slot + 1U) & search.hash_mask;
+                    slot = (slot + 1ULL) & search.hash_mask;
                 }
             }
         }
@@ -1099,9 +1153,9 @@ __global__ void classify_cell_direct_kernel(SearchView search, int64_t first_sou
             for (int64_t x = query.lo.cell[0]; x <= query.hi.cell[0] && !aborted; ++x) {
                 for (int64_t y = query.lo.cell[1]; y <= query.hi.cell[1] && !aborted; ++y) {
                     for (int64_t z = query.lo.cell[2]; z <= query.hi.cell[2] && !aborted; ++z) {
-                        uint32_t slot = hash_bin_u32(x, y, z) & search.hash_mask;
+                        uint64_t slot = hash_bin_u64(x, y, z) & search.hash_mask;
                         while (true) {
-                            const int run = search.hash_table[slot];
+                            const int64_t run = search.hash_table[slot];
                             if (run < 0) {
                                 break;
                             }
@@ -1350,14 +1404,16 @@ __global__ void check_adj_dup_explicit_key_kernel(const ExplicitKey* __restrict_
 
 inline void build_device_spatial_index_from_device(const Bin* d_input_bins, size_t count,
                                                    Bin* sorted_bins, int64_t* sorted_nodes,
-                                                   Bin* unique_bins, int* run_offsets,
-                                                   int* run_lengths, int* hash_table,
-                                                   uint32_t hash_mask, cudaStream_t stream,
+                                                   Bin* unique_bins, int64_t* run_offsets,
+                                                   int64_t* run_lengths, int64_t* hash_table,
+                                                   uint64_t hash_mask, cudaStream_t stream,
                                                    DeviceStorage& storage) {
     DeviceBuffer<int64_t> input_nodes(storage, count);
-    DeviceBuffer<int> num_runs(storage, 1);
-    iota_nodes_kernel<<<static_cast<unsigned>((count + kThreads - 1) / kThreads), kThreads, 0,
-                        stream>>>(input_nodes.data(), static_cast<int64_t>(count));
+    DeviceBuffer<int64_t> num_runs(storage, 1);
+    const unsigned grid_blocks =
+        static_cast<unsigned>(std::min<uint64_t>((count + kThreads - 1) / kThreads, 1'048'576ULL));
+    iota_nodes_kernel<<<grid_blocks, kThreads, 0, stream>>>(input_nodes.data(),
+                                                            static_cast<int64_t>(count));
     check(cudaGetLastError(), "initialize CUDA target indices");
 
     size_t sort_bytes = 0;
@@ -1385,11 +1441,11 @@ inline void build_device_spatial_index_from_device(const Bin* d_input_bins, size
     check(sort_pairs(workspace.data()), "sort CUDA target bins");
     check(rle_encode(workspace.data()), "encode CUDA unique bins");
     check(scan_offsets(workspace.data()), "scan CUDA bin offsets");
-    check(cudaMemsetAsync(hash_table, 0xff, (static_cast<size_t>(hash_mask) + 1U) * sizeof(int),
+    check(cudaMemsetAsync(hash_table, 0xff, (static_cast<size_t>(hash_mask) + 1U) * sizeof(int64_t),
                           stream),
           "clear CUDA spatial hash table");
-    insert_hash_table_kernel<<<static_cast<unsigned>((count + kThreads - 1) / kThreads), kThreads,
-                               0, stream>>>(unique_bins, num_runs.data(), hash_table, hash_mask);
+    insert_hash_table_kernel<<<grid_blocks, kThreads, 0, stream>>>(unique_bins, num_runs.data(),
+                                                                   hash_table, hash_mask);
     check(cudaGetLastError(), "build CUDA spatial hash table");
 }
 
@@ -1422,14 +1478,14 @@ void run_gpu_general_core(const Atom* d_sources, size_t source_count, const Atom
 
     const size_t sorted_count = cell_list ? node_count : 0;
     const size_t hash_size = cell_list ? std::max<size_t>(16U, std::bit_ceil(2U * node_count)) : 0;
-    const uint32_t hash_mask = cell_list ? static_cast<uint32_t>(hash_size - 1U) : 0U;
+    const uint64_t hash_mask = cell_list ? static_cast<uint64_t>(hash_size - 1U) : 0ULL;
 
     DeviceBuffer<Bin> sorted_bins(storage, sorted_count);
     DeviceBuffer<int64_t> sorted_nodes(storage, sorted_count);
     DeviceBuffer<Bin> unique_bins(storage, sorted_count);
-    DeviceBuffer<int> run_offsets(storage, sorted_count);
-    DeviceBuffer<int> run_lengths(storage, sorted_count);
-    DeviceBuffer<int> hash_table(storage, hash_size);
+    DeviceBuffer<int64_t> run_offsets(storage, sorted_count);
+    DeviceBuffer<int64_t> run_lengths(storage, sorted_count);
+    DeviceBuffer<int64_t> hash_table(storage, hash_size);
     DeviceBuffer<Query> queries(storage, cell_list ? source_count : 0);
 
     if (cell_list) {
@@ -1667,11 +1723,11 @@ void run_gpu_general_core(const Atom* d_sources, size_t source_count, const Atom
     const int capacity = static_cast<int>(std::min<uint64_t>(
         kTileCapacity,
         source_count > kTileCapacity / node_count ? kTileCapacity : source_count * node_count));
-    std::vector<int64_t> counts(std::min<size_t>(source_count, kRowBatch));
-    std::vector<int> offsets;
-    offsets.reserve(counts.size() + 1);
-    DeviceBuffer<int64_t> device_counts(storage, counts.size());
-    DeviceBuffer<int> device_offsets(storage, counts.size() + 1);
+    const size_t row_batch_cap = std::min<size_t>(source_count, kRowBatch);
+    DeviceBuffer<int64_t> device_counts(storage, row_batch_cap + 1);
+    DeviceBuffer<int64_t> device_prefix(storage, row_batch_cap + 1);
+    DeviceBuffer<int> device_offsets(storage, row_batch_cap + 1);
+    DeviceBuffer<GeneralTilePlan> d_tile_plan(storage, 1);
     DeviceBuffer<Candidate> slots(storage, capacity);
     DeviceBuffer<Decision> decisions(storage, capacity);
     DeviceBuffer<int> compacted(storage, capacity);
@@ -1773,56 +1829,69 @@ void run_gpu_general_core(const Atom* d_sources, size_t source_count, const Atom
         return;
     }
 
-    auto tile = [&](int64_t first, int64_t slice) {
-        const int n = offsets.back();
-        if (n == 0) {
+    size_t prefix_scan_bytes = 0;
+    check(cub::DeviceScan::ExclusiveSum(nullptr, prefix_scan_bytes, device_counts.data(),
+                                        device_prefix.data(),
+                                        static_cast<int64_t>(row_batch_cap + 1), stream),
+          "size CUDA general tile prefix scan");
+    DeviceBuffer<std::byte> prefix_scan_ws(storage, prefix_scan_bytes);
+
+    auto run_tile = [&](int64_t first, int num_rows, int n_slots, int64_t slice) {
+        if (n_slots == 0) {
             return;
         }
         step3_timer.begin(stream);
         const StreamOnError tile_guard(stream);
         check(cudaMemsetAsync(candidate_count.data(), 0, sizeof(int), stream),
               "initialize CUDA candidate count");
-        upload(device_offsets.data(), std::span<const int>(offsets), stream);
-        classify_kernel<<<static_cast<unsigned>(offsets.size() - 1), kThreads, 0, stream>>>(
+        classify_kernel<<<static_cast<unsigned>(num_rows), kThreads, 0, stream>>>(
             search, first, device_offsets.data(), slice, slots.data(), decisions.data(),
             candidate_count.data());
         check(cudaGetLastError(), "launch CUDA cutoff filter");
-        finish_tile(n);
+        finish_tile(n_slots);
     };
 
     for (size_t first = first_unprocessed; first < source_count; first += kRowBatch) {
         const int rows = static_cast<int>(std::min<size_t>(kRowBatch, source_count - first));
+        step3_timer.begin(stream);
         if (cell_list) {
-            step3_timer.begin(stream);
             count_slots_kernel<<<(rows + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
                 search, static_cast<int64_t>(first), rows, device_counts.data());
             check(cudaGetLastError(), "launch CUDA cell-list counts");
-            download(std::span<int64_t>(counts.data(), rows), device_counts.data(), stream);
-            finish(stream);
         } else {
-            std::fill_n(counts.begin(), rows, static_cast<int64_t>(node_count));
+            gpu_native::fill_i64_kernel<<<(rows + kThreads - 1) / kThreads, kThreads, 0, stream>>>(
+                device_counts.data(), rows, static_cast<int64_t>(node_count));
+            check(cudaGetLastError(), "fill CUDA brute-force counts");
         }
+        check(cudaMemsetAsync(device_counts.data() + rows, 0, sizeof(int64_t), stream),
+              "zero CUDA general count sentinel");
+        check(cub::DeviceScan::ExclusiveSum(prefix_scan_ws.data(), prefix_scan_bytes,
+                                            device_counts.data(), device_prefix.data(),
+                                            static_cast<int64_t>(rows + 1), stream),
+              "scan CUDA general tile offsets");
         int row = 0;
         while (row < rows) {
-            offsets.assign(1, 0);
-            if (counts[row] > capacity) {
-                for (int64_t slice = 0; slice < counts[row];) {
-                    const int count =
-                        static_cast<int>(std::min<int64_t>(capacity, counts[row] - slice));
-                    offsets.resize(2);
-                    offsets[1] = count;
-                    tile(static_cast<int64_t>(first + row), slice);
-                    slice += count;
+            plan_general_tile_kernel<<<1, 256, 0, stream>>>(
+                device_counts.data(), device_prefix.data(), row, rows, capacity,
+                device_offsets.data(), d_tile_plan.data());
+            check(cudaGetLastError(), "plan CUDA general tile");
+            GeneralTilePlan plan{};
+            download(std::span<GeneralTilePlan>(&plan, 1), d_tile_plan.data(), stream);
+            finish(stream);
+            if (plan.single_row_count > static_cast<int64_t>(capacity)) {
+                for (int64_t slice = 0; slice < plan.single_row_count;) {
+                    const int len = static_cast<int>(
+                        std::min<int64_t>(capacity, plan.single_row_count - slice));
+                    set_single_tile_offset_kernel<<<1, 1, 0, stream>>>(device_offsets.data(), len);
+                    check(cudaGetLastError(), "set CUDA single-row tile offset");
+                    run_tile(static_cast<int64_t>(first + row), 1, len, slice);
+                    slice += len;
                 }
                 ++row;
                 continue;
             }
-            const int start = row;
-            while (row < rows && counts[row] <= capacity - offsets.back()) {
-                offsets.push_back(offsets.back() + static_cast<int>(counts[row]));
-                ++row;
-            }
-            tile(static_cast<int64_t>(first + start), 0);
+            run_tile(static_cast<int64_t>(first + row), plan.tile_rows, plan.tile_slots, 0);
+            row += plan.tile_rows;
         }
     }
 }
@@ -1830,7 +1899,7 @@ void run_gpu_general_core(const Atom* d_sources, size_t source_count, const Atom
 template <Coordinate T, class Sink>
 void run_gpu_general(const T* d_pos_ptr, size_t count, const std::array<double, 9>& cell,
                      const uint8_t* pbc, const std::array<std::array<Interval, 3>, 3>& dual,
-                     int64_t offset, int64_t remaining_image_budget, const SearchOptions& options,
+                     int64_t offset, uint64_t remaining_image_budget, const SearchOptions& options,
                      CudaExecution execution, bool single_batch, DeviceStorage& storage, Sink& sink,
                      bool& gpu_sorted) {
     gpu_sorted = false;
@@ -1905,13 +1974,13 @@ void run_gpu_general(const T* d_pos_ptr, size_t count, const std::array<double, 
                        "geometry-certification failed: image range exceeds checked integer range");
         upper[a] = static_cast<int64_t>(bound);
         lower[a] = -upper[a];
-        const int64_t factor = 2 * upper[a] + 1;
+        const uint64_t factor = static_cast<uint64_t>(2 * upper[a] + 1);
         require_search(factor <= remaining_image_budget &&
-                           image_count <= remaining_image_budget / factor,
+                           static_cast<uint64_t>(image_count) <= remaining_image_budget / factor,
                        "resource limit exceeded: periodic images");
-        image_count *= factor;
+        image_count *= static_cast<int64_t>(factor);
     }
-    require_search(image_count <= remaining_image_budget,
+    require_search(static_cast<uint64_t>(image_count) <= remaining_image_budget,
                    "resource limit exceeded: periodic images");
     sink.diagnostics().images += static_cast<uint64_t>(image_count);
 
@@ -1923,7 +1992,7 @@ void run_gpu_general(const T* d_pos_ptr, size_t count, const std::array<double, 
         max_cell_abs <= 0x1p38 && ordered_to_double(summary.max_abs_coord_ord) <= 0x1p38;
 
     if (!periodic) {
-        require_search(static_cast<int64_t>(count) <= options.budget.nodes,
+        require_search(static_cast<uint64_t>(count) <= options.budget.nodes,
                        "resource limit exceeded: target-image nodes");
         DeviceBuffer<TargetImage> d_nodes(storage, count);
         init_0p_nodes_kernel<<<atom_blocks, kBlock, 0, stream>>>(static_cast<int64_t>(count),

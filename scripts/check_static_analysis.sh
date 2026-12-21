@@ -51,7 +51,15 @@ else
 fi
 
 if [[ ${#targets[@]} -gt 0 ]]; then
-  "$tidy" --quiet --warnings-as-errors='*' -p "$build_dir" "${targets[@]}"
+  extra_args=()
+  cxx=${CXX:-c++}
+  if command -v "$cxx" >/dev/null 2>&1; then
+    crt=$("$cxx" -print-file-name=crtbegin.o 2>/dev/null || true)
+    if [[ -n "$crt" && "$crt" != "crtbegin.o" && -f "$crt" ]]; then
+      extra_args+=(--extra-arg="--gcc-install-dir=$(dirname "$crt")")
+    fi
+  fi
+  "$tidy" --quiet --warnings-as-errors='*' "${extra_args[@]}" -p "$build_dir" "${targets[@]}"
 fi
 
 if [[ $gcc_analyzer -eq 1 ]]; then

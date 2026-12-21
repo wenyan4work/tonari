@@ -251,6 +251,12 @@ py::tuple search_device(std::uintptr_t pos_ptr, std::size_t n_atoms,
             tonari::CudaExecution{cuda_device, stream, tonari::PositionMemory::device});
     }
     const auto count = static_cast<py::ssize_t>(res.edge_count);
+    res.structure.detach_stream();
+    res.source.detach_stream();
+    res.target.detach_stream();
+    res.shifts.detach_stream();
+    res.vectors.detach_stream();
+    res.distances.detach_stream();
     auto structures = PyDeviceArray(std::move(res.structure), {count});
     auto sources = PyDeviceArray(std::move(res.source), {count});
     auto targets = PyDeviceArray(std::move(res.target), {count});
@@ -289,6 +295,23 @@ PYBIND11_MODULE(_native, module) {
     Py_AtExit([]() { tonari::cuda_detail::shutdown_pinned_host_pool(); });
     module.def("clear_pinned_pool", &tonari::cuda_detail::clear_pinned_host_pool);
     module.def("download_device_arrays", &download_device_arrays, py::arg("arrays"));
+    module.def(
+        "pointer_device",
+        [](std::uintptr_t ptr) -> int {
+            cudaPointerAttributes attr{};
+            const cudaError_t err = cudaPointerGetAttributes(&attr, reinterpret_cast<void*>(ptr));
+            if (err != cudaSuccess) {
+                cudaGetLastError();
+                throw tonari::InputError(
+                    "GPU-resident positions pointer is not a valid CUDA pointer");
+            }
+            if (attr.type != cudaMemoryTypeDevice) {
+                throw tonari::InputError(
+                    "GPU-resident positions must reside in CUDA device memory");
+            }
+            return attr.device;
+        },
+        py::arg("ptr"));
     py::class_<PyDeviceArray>(module, "DeviceArray")
         .def_property_readonly("shape", &PyDeviceArray::py_shape)
         .def_property_readonly("ndim", [](const PyDeviceArray& a) { return a.shape.size(); })
@@ -323,8 +346,27 @@ PYBIND11_MODULE(_native, module) {
         .value("lexicographic", tonari::Ordering::lexicographic);
 
     const tonari::SearchBudget defaults;
+    auto parse_budget_u64 = [](const py::handle& obj, const char* name) -> std::uint64_t {
+        if (PyBool_Check(obj.ptr()) || !PyLong_Check(obj.ptr())) {
+            throw tonari::InputError(std::string("SearchBudget.") + name +
+                                     " must be a nonnegative integer");
+        }
+        int overflow = 0;
+        const unsigned long long val = PyLong_AsUnsignedLongLong(obj.ptr());
+        if (val == static_cast<unsigned long long>(-1) && PyErr_Occurred()) {
+            PyErr_Clear();
+            throw tonari::InputError(std::string("SearchBudget.") + name +
+                                     " must be in [0, 2^64 - 1]");
+        }
+        (void)overflow;
+        return static_cast<std::uint64_t>(val);
+    };
     py::class_<tonari::SearchBudget>(module, "SearchBudget")
-        .def(py::init<std::int64_t, std::int64_t, std::int64_t>(),
+        .def(py::init([parse_budget_u64](py::object images, py::object nodes, py::object edges) {
+                 return tonari::SearchBudget{parse_budget_u64(images, "images"),
+                                             parse_budget_u64(nodes, "nodes"),
+                                             parse_budget_u64(edges, "edges")};
+             }),
              py::arg("images") = defaults.images, py::arg("nodes") = defaults.nodes,
              py::arg("edges") = defaults.edges)
         .def_readonly("images", &tonari::SearchBudget::images)

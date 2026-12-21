@@ -10,10 +10,9 @@
 #include <stdexcept>
 
 template <class T> void check() {
-    // Repeated offsets and a singular empty periodic structure precede a wire.
+    // Repeated offsets and an empty periodic structure precede a wire.
     const std::array<T, 3> positions{8, -1, 0};
-    std::array<T, 18> cells{};
-    cells[9] = 1;
+    std::array<T, 18> cells{1, 0, 0, 0, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0};
     const std::array<std::uint8_t, 6> flags{1, 1, 1, 1, 0, 0};
     const std::array<std::int64_t, 3> offsets{0, 0, 1};
     const tonari::BatchView<T> batch{positions, offsets, cells, flags};

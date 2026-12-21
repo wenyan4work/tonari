@@ -1448,6 +1448,9 @@ __global__ void __launch_bounds__(128, 6) tc_s8_core_halfshell_kernel(
         atomicAdd(&status[0], static_cast<unsigned long long>(total));
     }
 #else
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
+        atomicExch(bad_shift, -2);
+    }
     (void)positions;
     (void)wraps4;
     (void)sorted_fmid;
@@ -1470,7 +1473,6 @@ __global__ void __launch_bounds__(128, 6) tc_s8_core_halfshell_kernel(
     (void)ambig_out;
     (void)ambig_cap;
     (void)status;
-    (void)bad_shift;
 #endif
 }
 
@@ -1783,7 +1785,7 @@ __global__ void __launch_bounds__(128, 6) tc_s8_periodic_27_kernel(
                 if (lane == 0) {
                     const int64_t sl = static_cast<int64_t>(tile.s_len);
                     const int64_t tl = static_cast<int64_t>(t_end - t_begin);
-                    visited += (sl * tl + 1) / (HalfList ? 2 : 1);
+                    visited += HalfList ? (sl * tl + 1) / 2 : (sl * tl);
                 }
 
                 for (int32_t t_off = t_begin; t_off < t_end && !warp_aborted; t_off += 8) {
@@ -1824,6 +1826,9 @@ __global__ void __launch_bounds__(128, 6) tc_s8_periodic_27_kernel(
         atomicAdd(&status[0], static_cast<unsigned long long>(total));
     }
 #else
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
+        atomicExch(bad_shift, -2);
+    }
     (void)positions;
     (void)wraps4;
     (void)src_fmid;
@@ -1847,6 +1852,5 @@ __global__ void __launch_bounds__(128, 6) tc_s8_periodic_27_kernel(
     (void)ambig_out;
     (void)ambig_cap;
     (void)status;
-    (void)bad_shift;
 #endif
 }

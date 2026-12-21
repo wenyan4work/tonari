@@ -28,9 +28,9 @@ public:
 enum class Algorithm : std::uint8_t { automatic, brute_force, cell_list };
 enum class Ordering : std::uint8_t { unspecified, source, lexicographic };
 struct SearchBudget {
-    std::int64_t images = 1LL << 24;
-    std::int64_t nodes = 1LL << 22;
-    std::int64_t edges = 1LL << 26;
+    std::uint64_t images = 1ULL << 24;
+    std::uint64_t nodes = 1ULL << 22;
+    std::uint64_t edges = 1ULL << 26;
 };
 struct SearchOptions {
     double cutoff{};

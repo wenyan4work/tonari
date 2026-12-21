@@ -12,9 +12,11 @@
 #include <array>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <limits>
 #include <numeric>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <utility>
 
@@ -46,9 +48,19 @@ inline void require_cuda_aware_mpi() {
     throw MpiError("GPU-resident MPI requires a CUDA-aware MPI build "
                    "(MPIX_CUDA_AWARE_SUPPORT == 0)");
 #endif
+#elif defined(MPIX_GPU_SUPPORT_CUDA)
+    int flag = 0;
+    if (MPIX_GPU_query_support(MPIX_GPU_SUPPORT_CUDA, &flag) != MPI_SUCCESS || flag != 1)
+        throw MpiError("GPU-resident MPI requires a CUDA-aware MPI runtime "
+                       "(MPIX_GPU_query_support(MPIX_GPU_SUPPORT_CUDA) != 1)");
 #elif defined(OPEN_MPI)
     throw MpiError("GPU-resident MPI requires a CUDA-aware OpenMPI build "
                    "(MPIX_CUDA_AWARE_SUPPORT is not defined)");
+#elif !defined(TONARI_ASSUME_CUDA_AWARE_MPI)
+    const char* assume = std::getenv("TONARI_ASSUME_CUDA_AWARE_MPI");
+    if (assume == nullptr || std::string_view(assume) != "1")
+        throw MpiError("GPU-resident MPI could not verify CUDA-aware MPI support on this MPI "
+                       "implementation; set TONARI_ASSUME_CUDA_AWARE_MPI=1 to override");
 #endif
 }
 

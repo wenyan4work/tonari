@@ -251,7 +251,9 @@ def test_invalid_active_rank_and_empty_batch() -> None:
     pbc = np.array([True, True, False])
     with pytest.raises(ValueError, match="linearly independent"):
         exact_neighbor_list(_single(np.float64), cell, pbc, 1.0)
-    assert _keys(exact_neighbor_list(np.empty((0, 3)), cell, pbc, 1.0)) == set()
+    with pytest.raises(ValueError, match="linearly independent"):
+        exact_neighbor_list(np.empty((0, 3)), cell, pbc, 1.0)
+    assert _keys(exact_neighbor_list(np.empty((0, 3)), np.eye(3), pbc, 1.0)) == set()
 
 
 def test_unrepresentably_large_candidate_range_reports_resource_error() -> None:

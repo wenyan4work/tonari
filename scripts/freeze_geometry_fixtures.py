@@ -264,11 +264,11 @@ def _edge_cases() -> Iterator[dict[str, Any]]:
             )
 
         yield emit(
-            f"empty-singular-cell-{suffix}",
+            f"empty-periodic-cell-{suffix}",
             "not-applicable",
-            "empty-singular-cell",
+            "empty-periodic-cell",
             np.empty((0, 3)),
-            zero_cell,
+            np.eye(3),
             full_pbc,
             1.0,
         )

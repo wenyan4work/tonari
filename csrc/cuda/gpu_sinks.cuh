@@ -90,28 +90,30 @@ __device__ __forceinline__ unsigned long long warp_reserve_full(unsigned long lo
     return base + static_cast<unsigned long long>(excl);
 }
 
+template <class PermT>
 __global__ void build_lex_keys_kernel(const int64_t* __restrict__ source,
                                       const int64_t* __restrict__ target,
-                                      const int32_t* __restrict__ shifts, int64_t count,
-                                      LexKey* __restrict__ keys, int32_t* __restrict__ indices) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+                                      const int32_t* __restrict__ shifts, uint64_t count,
+                                      LexKey* __restrict__ keys, PermT* __restrict__ indices) {
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
         const int32_t sx = shifts != nullptr ? shifts[3 * i] : 0;
         const int32_t sy = shifts != nullptr ? shifts[3 * i + 1] : 0;
         const int32_t sz = shifts != nullptr ? shifts[3 * i + 2] : 0;
         keys[i] = LexKey{source[i], target[i], sx, sy, sz};
-        indices[i] = static_cast<int32_t>(i);
+        indices[i] = static_cast<PermT>(i);
     }
 }
 
+template <class PermT>
 __global__ void build_packed64_lex_keys_kernel(const int64_t* __restrict__ source,
                                                const int64_t* __restrict__ target,
-                                               const int32_t* __restrict__ shifts, int64_t count,
+                                               const int32_t* __restrict__ shifts, uint64_t count,
                                                uint64_t* __restrict__ keys,
-                                               int32_t* __restrict__ indices,
+                                               PermT* __restrict__ indices,
                                                int* __restrict__ overflow) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
         const uint64_t s = static_cast<uint64_t>(source[i]);
         const uint64_t t = static_cast<uint64_t>(target[i]);
         const int32_t sx = (shifts != nullptr ? shifts[3 * i] : 0) + 128;
@@ -123,28 +125,28 @@ __global__ void build_packed64_lex_keys_kernel(const int64_t* __restrict__ sourc
         }
         keys[i] = (s << 44U) | (t << 24U) | (static_cast<uint64_t>(sx & 255) << 16U) |
                   (static_cast<uint64_t>(sy & 255) << 8U) | static_cast<uint64_t>(sz & 255);
-        indices[i] = static_cast<int32_t>(i);
+        indices[i] = static_cast<PermT>(i);
     }
 }
 
-__global__ void iota32_kernel(int32_t* __restrict__ out, int64_t count) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-        out[i] = static_cast<int32_t>(i);
+template <class PermT> __global__ void iota_kernel(PermT* __restrict__ out, uint64_t count) {
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
+        out[i] = static_cast<PermT>(i);
     }
 }
 
-template <class T>
+template <class T, class PermT>
 __global__ void
-gather_soa_kernel(const int32_t* __restrict__ perm, int64_t count,
+gather_soa_kernel(const PermT* __restrict__ perm, uint64_t count,
                   const int64_t* __restrict__ in_source, const int64_t* __restrict__ in_target,
                   const int32_t* __restrict__ in_shifts, const T* __restrict__ in_vectors,
                   const T* __restrict__ in_distances, int64_t* __restrict__ out_source,
                   int64_t* __restrict__ out_target, int32_t* __restrict__ out_shifts,
                   T* __restrict__ out_vectors, T* __restrict__ out_distances) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-        const int64_t src = static_cast<int64_t>(perm[i]);
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
+        const uint64_t src = static_cast<uint64_t>(perm[i]);
         out_source[i] = in_source[src];
         out_target[i] = in_target[src];
         if (out_shifts != nullptr) {
@@ -163,26 +165,25 @@ gather_soa_kernel(const int32_t* __restrict__ perm, int64_t count,
     }
 }
 
-template <class T>
-bool sort_soa_on_device(int64_t count, Ordering ordering, int64_t max_atom_id,
-                        bool known_small_shifts, DeviceBuffer<int64_t>& d_source,
-                        DeviceBuffer<int64_t>& d_target, DeviceBuffer<int32_t>& d_shifts,
-                        DeviceBuffer<T>& d_vectors, DeviceBuffer<T>& d_distances, bool need_vectors,
-                        bool need_distances, DeviceStorage& storage, cudaStream_t stream) {
-    if (ordering == Ordering::unspecified || count <= 1) {
-        return true;
-    }
-    if (count > INT32_MAX) {
-        return false;
-    }
+template <class T, class PermT>
+bool sort_soa_on_device_impl(uint64_t count, Ordering ordering, int64_t max_atom_id,
+                             bool known_small_shifts, DeviceBuffer<int64_t>& d_source,
+                             DeviceBuffer<int64_t>& d_target, DeviceBuffer<int32_t>& d_shifts,
+                             DeviceBuffer<T>& d_vectors, DeviceBuffer<T>& d_distances,
+                             bool need_vectors, bool need_distances, DeviceStorage& storage,
+                             cudaStream_t stream) {
+    require_search(count <= static_cast<uint64_t>(INT64_MAX),
+                   "CUDA device sort edge count exceeds CUB int64 range");
     const size_t n = static_cast<size_t>(count);
+    const int64_t cub_count = static_cast<int64_t>(count);
     const bool has_shifts = d_shifts.data() != nullptr;
-    const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
-    DeviceBuffer<int32_t> d_perm_in(storage, n);
-    DeviceBuffer<int32_t> d_perm_out(storage, n);
+    const unsigned blocks =
+        static_cast<unsigned>(std::min<uint64_t>((count + kBlock - 1) / kBlock, 1'048'576ULL));
+    DeviceBuffer<PermT> d_perm_in(storage, n);
+    DeviceBuffer<PermT> d_perm_out(storage, n);
 
     if (ordering == Ordering::source) {
-        iota32_kernel<<<blocks, kBlock, 0, stream>>>(d_perm_in.data(), count);
+        iota_kernel<PermT><<<blocks, kBlock, 0, stream>>>(d_perm_in.data(), count);
         check(cudaGetLastError(), "iota CUDA source sort indices");
         DeviceBuffer<int64_t> d_key_out(storage, n);
         const int end_bit =
@@ -192,12 +193,12 @@ bool sort_soa_on_device(int64_t count, Ordering ordering, int64_t max_atom_id,
         size_t sort_bytes = 0;
         check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, d_source.data(),
                                               d_key_out.data(), d_perm_in.data(), d_perm_out.data(),
-                                              count, 0, end_bit, stream),
+                                              cub_count, 0, end_bit, stream),
               "size CUDA source radix sort");
         DeviceBuffer<std::byte> ws(storage, sort_bytes);
         check(cub::DeviceRadixSort::SortPairs(ws.data(), sort_bytes, d_source.data(),
                                               d_key_out.data(), d_perm_in.data(), d_perm_out.data(),
-                                              count, 0, end_bit, stream),
+                                              cub_count, 0, end_bit, stream),
               "run CUDA source radix sort");
     } else {
         bool used_fast64 = false;
@@ -211,7 +212,7 @@ bool sort_soa_on_device(int64_t count, Ordering ordering, int64_t max_atom_id,
                 check(cudaMemsetAsync(d_ovf.data(), 0, sizeof(int), stream),
                       "clear CUDA lex overflow");
             }
-            build_packed64_lex_keys_kernel<<<blocks, kBlock, 0, stream>>>(
+            build_packed64_lex_keys_kernel<PermT><<<blocks, kBlock, 0, stream>>>(
                 d_source.data(), d_target.data(), d_shifts.data(), count, d_k_in.data(),
                 d_perm_in.data(), skip_ovf ? nullptr : d_ovf.data());
             check(cudaGetLastError(), "build CUDA packed 64-bit lex keys");
@@ -224,14 +225,14 @@ bool sort_soa_on_device(int64_t count, Ordering ordering, int64_t max_atom_id,
                     64, 44 + std::max(1, static_cast<int>(std::bit_width(static_cast<uint64_t>(
                                              std::max<int64_t>(max_atom_id, 1))))));
                 size_t sort_bytes = 0;
-                check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, d_k_in.data(),
-                                                      d_k_out.data(), d_perm_in.data(),
-                                                      d_perm_out.data(), count, 0, end_bit, stream),
+                check(cub::DeviceRadixSort::SortPairs(
+                          nullptr, sort_bytes, d_k_in.data(), d_k_out.data(), d_perm_in.data(),
+                          d_perm_out.data(), cub_count, 0, end_bit, stream),
                       "size CUDA 64-bit lex radix sort");
                 DeviceBuffer<std::byte> ws(storage, sort_bytes);
-                check(cub::DeviceRadixSort::SortPairs(ws.data(), sort_bytes, d_k_in.data(),
-                                                      d_k_out.data(), d_perm_in.data(),
-                                                      d_perm_out.data(), count, 0, end_bit, stream),
+                check(cub::DeviceRadixSort::SortPairs(
+                          ws.data(), sort_bytes, d_k_in.data(), d_k_out.data(), d_perm_in.data(),
+                          d_perm_out.data(), cub_count, 0, end_bit, stream),
                       "run CUDA 64-bit lex radix sort");
                 used_fast64 = true;
             }
@@ -239,19 +240,19 @@ bool sort_soa_on_device(int64_t count, Ordering ordering, int64_t max_atom_id,
         if (!used_fast64) {
             DeviceBuffer<LexKey> d_k_in(storage, n);
             DeviceBuffer<LexKey> d_k_out(storage, n);
-            build_lex_keys_kernel<<<blocks, kBlock, 0, stream>>>(d_source.data(), d_target.data(),
-                                                                 d_shifts.data(), count,
-                                                                 d_k_in.data(), d_perm_in.data());
+            build_lex_keys_kernel<PermT>
+                <<<blocks, kBlock, 0, stream>>>(d_source.data(), d_target.data(), d_shifts.data(),
+                                                count, d_k_in.data(), d_perm_in.data());
             check(cudaGetLastError(), "build CUDA full lex keys");
             size_t sort_bytes = 0;
             check(cub::DeviceRadixSort::SortPairs(
                       nullptr, sort_bytes, d_k_in.data(), d_k_out.data(), d_perm_in.data(),
-                      d_perm_out.data(), count, LexKeyDecomposer{}, stream),
+                      d_perm_out.data(), cub_count, LexKeyDecomposer{}, stream),
                   "size CUDA full lex radix sort");
             DeviceBuffer<std::byte> ws(storage, sort_bytes);
             check(cub::DeviceRadixSort::SortPairs(
                       ws.data(), sort_bytes, d_k_in.data(), d_k_out.data(), d_perm_in.data(),
-                      d_perm_out.data(), count, LexKeyDecomposer{}, stream),
+                      d_perm_out.data(), cub_count, LexKeyDecomposer{}, stream),
                   "run CUDA full lex radix sort");
         }
     }
@@ -261,7 +262,7 @@ bool sort_soa_on_device(int64_t count, Ordering ordering, int64_t max_atom_id,
     DeviceBuffer<int32_t> sh_out(storage, has_shifts ? 3 * n : 0);
     DeviceBuffer<T> v_out(storage, need_vectors ? 3 * n : 0);
     DeviceBuffer<T> d_out(storage, need_distances ? n : 0);
-    gather_soa_kernel<T><<<blocks, kBlock, 0, stream>>>(
+    gather_soa_kernel<T, PermT><<<blocks, kBlock, 0, stream>>>(
         d_perm_out.data(), count, d_source.data(), d_target.data(), d_shifts.data(),
         need_vectors ? d_vectors.data() : nullptr, need_distances ? d_distances.data() : nullptr,
         s_out.data(), t_out.data(), sh_out.data(), need_vectors ? v_out.data() : nullptr,
@@ -279,6 +280,25 @@ bool sort_soa_on_device(int64_t count, Ordering ordering, int64_t max_atom_id,
         d_distances.swap(d_out);
     }
     return true;
+}
+
+template <class T>
+bool sort_soa_on_device(uint64_t count, Ordering ordering, int64_t max_atom_id,
+                        bool known_small_shifts, DeviceBuffer<int64_t>& d_source,
+                        DeviceBuffer<int64_t>& d_target, DeviceBuffer<int32_t>& d_shifts,
+                        DeviceBuffer<T>& d_vectors, DeviceBuffer<T>& d_distances, bool need_vectors,
+                        bool need_distances, DeviceStorage& storage, cudaStream_t stream) {
+    if (ordering == Ordering::unspecified || count <= 1U) {
+        return true;
+    }
+    if (count <= UINT32_MAX) {
+        return sort_soa_on_device_impl<T, uint32_t>(
+            count, ordering, max_atom_id, known_small_shifts, d_source, d_target, d_shifts,
+            d_vectors, d_distances, need_vectors, need_distances, storage, stream);
+    }
+    return sort_soa_on_device_impl<T, uint64_t>(
+        count, ordering, max_atom_id, known_small_shifts, d_source, d_target, d_shifts, d_vectors,
+        d_distances, need_vectors, need_distances, storage, stream);
 }
 
 __global__ void fill_i64_kernel(int64_t* __restrict__ dst, int64_t n, int64_t val) {
@@ -314,42 +334,43 @@ struct MultiSrcKeyDecomposer {
     }
 };
 
-__global__ void build_multi_lex_keys_kernel(const int64_t* __restrict__ structure,
-                                            const int64_t* __restrict__ source,
-                                            const int64_t* __restrict__ target,
-                                            const int32_t* __restrict__ shifts, int64_t count,
-                                            MultiLexKey* __restrict__ keys,
-                                            int32_t* __restrict__ perm) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+template <class PermT>
+__global__ void
+build_multi_lex_keys_kernel(const int64_t* __restrict__ structure,
+                            const int64_t* __restrict__ source, const int64_t* __restrict__ target,
+                            const int32_t* __restrict__ shifts, uint64_t count,
+                            MultiLexKey* __restrict__ keys, PermT* __restrict__ perm) {
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
         keys[i] = MultiLexKey{structure[i],      source[i],         target[i],
                               shifts[3 * i + 0], shifts[3 * i + 1], shifts[3 * i + 2]};
-        perm[i] = static_cast<int32_t>(i);
+        perm[i] = static_cast<PermT>(i);
     }
 }
 
+template <class PermT>
 __global__ void build_multi_src_keys_kernel(const int64_t* __restrict__ structure,
-                                            const int64_t* __restrict__ source, int64_t count,
+                                            const int64_t* __restrict__ source, uint64_t count,
                                             MultiSrcKey* __restrict__ keys,
-                                            int32_t* __restrict__ perm) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
+                                            PermT* __restrict__ perm) {
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
         keys[i] = MultiSrcKey{structure[i], source[i]};
-        perm[i] = static_cast<int32_t>(i);
+        perm[i] = static_cast<PermT>(i);
     }
 }
 
-template <class T>
+template <class T, class PermT>
 __global__ void gather_device_list_kernel(
-    const int32_t* __restrict__ perm, int64_t count, const int64_t* __restrict__ in_structure,
+    const PermT* __restrict__ perm, uint64_t count, const int64_t* __restrict__ in_structure,
     const int64_t* __restrict__ in_source, const int64_t* __restrict__ in_target,
     const int32_t* __restrict__ in_shifts, const T* __restrict__ in_vectors,
     const T* __restrict__ in_distances, int64_t* __restrict__ out_structure,
     int64_t* __restrict__ out_source, int64_t* __restrict__ out_target,
     int32_t* __restrict__ out_shifts, T* __restrict__ out_vectors, T* __restrict__ out_distances) {
-    for (int64_t i = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
-         i += static_cast<int64_t>(blockDim.x) * gridDim.x) {
-        const int64_t src = static_cast<int64_t>(perm[i]);
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
+        const uint64_t src = static_cast<uint64_t>(perm[i]);
         out_structure[i] = in_structure[src];
         out_source[i] = in_source[src];
         out_target[i] = in_target[src];
@@ -367,52 +388,50 @@ __global__ void gather_device_list_kernel(
     }
 }
 
-template <Coordinate T>
-void sort_device_neighbor_list(DeviceNeighborList<T>& result, Ordering ordering, int device,
-                               cudaStream_t stream) {
-    if (ordering == Ordering::unspecified || result.edge_count <= 1U) {
-        return;
-    }
-    require_search(result.edge_count <= static_cast<size_t>(INT32_MAX),
-                   "CUDA device sort edge count exceeds checked range");
-    const size_t n = result.edge_count;
-    const int64_t count = static_cast<int64_t>(n);
-    const unsigned blocks = static_cast<unsigned>((n + kBlock - 1) / kBlock);
+template <Coordinate T, class PermT>
+void sort_device_neighbor_list_impl(DeviceNeighborList<T>& result, Ordering ordering, int device,
+                                    cudaStream_t stream) {
+    const uint64_t n = static_cast<uint64_t>(result.edge_count);
+    require_search(n <= static_cast<uint64_t>(INT64_MAX),
+                   "CUDA device sort edge count exceeds CUB int64 range");
+    const int64_t cub_count = static_cast<int64_t>(n);
+    const unsigned blocks =
+        static_cast<unsigned>(std::min<uint64_t>((n + kBlock - 1) / kBlock, 1'048'576ULL));
     const bool async_pool = device_supports_async_pool(device);
     DeviceStorage storage{0, result.diagnostics.device_storage_bytes, stream, async_pool};
-    DeviceBuffer<int32_t> d_perm_in(storage, n);
-    DeviceBuffer<int32_t> d_perm_out(storage, n);
+    DeviceBuffer<PermT> d_perm_in(storage, static_cast<size_t>(n));
+    DeviceBuffer<PermT> d_perm_out(storage, static_cast<size_t>(n));
     if (ordering == Ordering::source) {
-        DeviceBuffer<MultiSrcKey> d_k_in(storage, n);
-        DeviceBuffer<MultiSrcKey> d_k_out(storage, n);
-        build_multi_src_keys_kernel<<<blocks, kBlock, 0, stream>>>(
-            result.structure.data(), result.source.data(), count, d_k_in.data(), d_perm_in.data());
+        DeviceBuffer<MultiSrcKey> d_k_in(storage, static_cast<size_t>(n));
+        DeviceBuffer<MultiSrcKey> d_k_out(storage, static_cast<size_t>(n));
+        build_multi_src_keys_kernel<PermT><<<blocks, kBlock, 0, stream>>>(
+            result.structure.data(), result.source.data(), n, d_k_in.data(), d_perm_in.data());
         check(cudaGetLastError(), "build CUDA device source sort keys");
         size_t sort_bytes = 0;
         check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, d_k_in.data(), d_k_out.data(),
-                                              d_perm_in.data(), d_perm_out.data(), count,
+                                              d_perm_in.data(), d_perm_out.data(), cub_count,
                                               MultiSrcKeyDecomposer{}, stream),
               "size CUDA device source radix sort");
         DeviceBuffer<std::byte> ws(storage, sort_bytes);
         check(cub::DeviceRadixSort::SortPairs(ws.data(), sort_bytes, d_k_in.data(), d_k_out.data(),
-                                              d_perm_in.data(), d_perm_out.data(), count,
+                                              d_perm_in.data(), d_perm_out.data(), cub_count,
                                               MultiSrcKeyDecomposer{}, stream),
               "run CUDA device source radix sort");
     } else {
-        DeviceBuffer<MultiLexKey> d_k_in(storage, n);
-        DeviceBuffer<MultiLexKey> d_k_out(storage, n);
-        build_multi_lex_keys_kernel<<<blocks, kBlock, 0, stream>>>(
+        DeviceBuffer<MultiLexKey> d_k_in(storage, static_cast<size_t>(n));
+        DeviceBuffer<MultiLexKey> d_k_out(storage, static_cast<size_t>(n));
+        build_multi_lex_keys_kernel<PermT><<<blocks, kBlock, 0, stream>>>(
             result.structure.data(), result.source.data(), result.target.data(),
-            result.shifts.data(), count, d_k_in.data(), d_perm_in.data());
+            result.shifts.data(), n, d_k_in.data(), d_perm_in.data());
         check(cudaGetLastError(), "build CUDA device lex sort keys");
         size_t sort_bytes = 0;
         check(cub::DeviceRadixSort::SortPairs(nullptr, sort_bytes, d_k_in.data(), d_k_out.data(),
-                                              d_perm_in.data(), d_perm_out.data(), count,
+                                              d_perm_in.data(), d_perm_out.data(), cub_count,
                                               MultiLexKeyDecomposer{}, stream),
               "size CUDA device lex radix sort");
         DeviceBuffer<std::byte> ws(storage, sort_bytes);
         check(cub::DeviceRadixSort::SortPairs(ws.data(), sort_bytes, d_k_in.data(), d_k_out.data(),
-                                              d_perm_in.data(), d_perm_out.data(), count,
+                                              d_perm_in.data(), d_perm_out.data(), cub_count,
                                               MultiLexKeyDecomposer{}, stream),
               "run CUDA device lex radix sort");
     }
@@ -427,15 +446,15 @@ void sort_device_neighbor_list(DeviceNeighborList<T>& result, Ordering ordering,
     };
     const bool has_vec = !result.vectors.empty();
     const bool has_dist = !result.distances.empty();
-    auto out_structure = alloc_exact.template operator()<int64_t>(n);
-    auto out_source = alloc_exact.template operator()<int64_t>(n);
-    auto out_target = alloc_exact.template operator()<int64_t>(n);
-    auto out_shifts = alloc_exact.template operator()<int32_t>(3 * n);
-    auto out_vectors = alloc_exact.template operator()<T>(has_vec ? 3 * n : 0);
-    auto out_distances = alloc_exact.template operator()<T>(has_dist ? n : 0);
-    gather_device_list_kernel<T><<<blocks, kBlock, 0, stream>>>(
-        d_perm_out.data(), count, result.structure.data(), result.source.data(),
-        result.target.data(), result.shifts.data(), has_vec ? result.vectors.data() : nullptr,
+    auto out_structure = alloc_exact.template operator()<int64_t>(static_cast<size_t>(n));
+    auto out_source = alloc_exact.template operator()<int64_t>(static_cast<size_t>(n));
+    auto out_target = alloc_exact.template operator()<int64_t>(static_cast<size_t>(n));
+    auto out_shifts = alloc_exact.template operator()<int32_t>(3 * static_cast<size_t>(n));
+    auto out_vectors = alloc_exact.template operator()<T>(has_vec ? 3 * static_cast<size_t>(n) : 0);
+    auto out_distances = alloc_exact.template operator()<T>(has_dist ? static_cast<size_t>(n) : 0);
+    gather_device_list_kernel<T, PermT><<<blocks, kBlock, 0, stream>>>(
+        d_perm_out.data(), n, result.structure.data(), result.source.data(), result.target.data(),
+        result.shifts.data(), has_vec ? result.vectors.data() : nullptr,
         has_dist ? result.distances.data() : nullptr, out_structure.data(), out_source.data(),
         out_target.data(), out_shifts.data(), has_vec ? out_vectors.data() : nullptr,
         has_dist ? out_distances.data() : nullptr);
@@ -449,6 +468,37 @@ void sort_device_neighbor_list(DeviceNeighborList<T>& result, Ordering ordering,
     }
     if (has_dist) {
         result.distances = std::move(out_distances);
+    }
+}
+
+template <Coordinate T>
+void sort_device_neighbor_list(DeviceNeighborList<T>& result, Ordering ordering, int device,
+                               cudaStream_t stream) {
+    if (ordering == Ordering::unspecified || result.edge_count <= 1U) {
+        return;
+    }
+    if (result.edge_count <= UINT32_MAX) {
+        sort_device_neighbor_list_impl<T, uint32_t>(result, ordering, device, stream);
+    } else {
+        sort_device_neighbor_list_impl<T, uint64_t>(result, ordering, device, stream);
+    }
+}
+
+__global__ void pack_edges_aos_multi_kernel(const int64_t* __restrict__ structure,
+                                            const int64_t* __restrict__ source,
+                                            const int64_t* __restrict__ target,
+                                            const int32_t* __restrict__ shifts, uint64_t count,
+                                            Edge* __restrict__ out_edges) {
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count;
+         i += static_cast<uint64_t>(blockDim.x) * gridDim.x) {
+        if (shifts != nullptr) {
+            out_edges[i] = Edge{structure[i],
+                                source[i],
+                                target[i],
+                                {shifts[3 * i], shifts[3 * i + 1], shifts[3 * i + 2]}};
+        } else {
+            out_edges[i] = Edge{structure[i], source[i], target[i], {0, 0, 0}};
+        }
     }
 }
 
@@ -477,22 +527,17 @@ public:
             return;
         }
         workers_.reserve(static_cast<size_t>(n_ - 1));
-        for (int t = 1; t < n_; ++t) {
-            workers_.emplace_back([this, t] { worker_loop(t); });
+        try {
+            for (int t = 1; t < n_; ++t) {
+                workers_.emplace_back([this, t] { worker_loop(t); });
+            }
+        } catch (...) {
+            shutdown();
+            throw;
         }
     }
     LocalCopyTeam(const LocalCopyTeam&) = delete;
-    ~LocalCopyTeam() {
-        if (n_ > 1) {
-            {
-                std::lock_guard<std::mutex> lock(mu_);
-                stop_ = true;
-                ++gen_;
-            }
-            cv_.notify_all();
-            workers_.clear();
-        }
-    }
+    ~LocalCopyTeam() { shutdown(); }
 
     void copy(void* dst, const void* src, size_t bytes) {
         if (n_ <= 1 || bytes < 2ULL * 1024ULL * 1024ULL) {
@@ -517,6 +562,18 @@ public:
     }
 
 private:
+    void shutdown() noexcept {
+        if (!workers_.empty()) {
+            {
+                std::lock_guard<std::mutex> lock(mu_);
+                stop_ = true;
+                ++gen_;
+            }
+            cv_.notify_all();
+            workers_.clear();
+        }
+    }
+
     void dispatch(int mode, std::byte* d1, const std::byte* s1, size_t b1, std::byte* d2,
                   size_t b2) {
         {
@@ -614,8 +671,16 @@ inline void upload_fast_bytes(void* dev_dst, const void* host_src, bool src_pinn
     }
     struct StagingGuard {
         PinnedHostPool::StagingPair pair;
-        ~StagingGuard() { PinnedHostPool::instance().release_staging(pair); }
-    } sg{staging};
+        cudaStream_t stream;
+        int uncaught = std::uncaught_exceptions();
+        ~StagingGuard() {
+            if (std::uncaught_exceptions() > uncaught) {
+                cudaStreamSynchronize(stream);
+                cudaGetLastError();
+            }
+            PinnedHostPool::instance().release_staging(pair);
+        }
+    } sg{staging, stream};
 
     cudaEvent_t ev[2]{};
     check(cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming), "create H2D event 0");
@@ -675,8 +740,16 @@ inline void download_fast_bytes(void* dst, bool dst_pinned, const void* dev_src,
     }
     struct StagingGuard {
         PinnedHostPool::StagingPair pair;
-        ~StagingGuard() { PinnedHostPool::instance().release_staging(pair); }
-    } sg{staging};
+        cudaStream_t stream;
+        int uncaught = std::uncaught_exceptions();
+        ~StagingGuard() {
+            if (std::uncaught_exceptions() > uncaught) {
+                cudaStreamSynchronize(stream);
+                cudaGetLastError();
+            }
+            PinnedHostPool::instance().release_staging(pair);
+        }
+    } sg{staging, stream};
 
     cudaEvent_t ev[2]{};
     check(cudaEventCreateWithFlags(&ev[0], cudaEventDisableTiming), "create D2H event 0");

@@ -80,11 +80,11 @@ emit_self_0p_kernel(const T* __restrict__ positions, int64_t count, DenseSearchP
 template <class T, bool HalfList>
 __global__ void brute_force_0p_tiled_kernel(
     const T* __restrict__ positions, const float4* __restrict__ fmid, int64_t count,
-    int32_t num_tiles, DenseSearchParams params, int64_t* __restrict__ out_source,
-    int64_t* __restrict__ out_target, T* __restrict__ out_vectors, T* __restrict__ out_distances,
-    int64_t out_cap, AmbiguousPair* __restrict__ ambig_out, int64_t ambig_cap,
-    unsigned long long* __restrict__ status, int* __restrict__ bad_shift) {
-    const int32_t s_tile = static_cast<int32_t>(blockIdx.y);
+    int32_t num_tiles, int32_t s_tile_base, DenseSearchParams params,
+    int64_t* __restrict__ out_source, int64_t* __restrict__ out_target, T* __restrict__ out_vectors,
+    T* __restrict__ out_distances, int64_t out_cap, AmbiguousPair* __restrict__ ambig_out,
+    int64_t ambig_cap, unsigned long long* __restrict__ status, int* __restrict__ bad_shift) {
+    const int32_t s_tile = s_tile_base + static_cast<int32_t>(blockIdx.y);
     const int32_t t_tile_end = min(static_cast<int32_t>(blockIdx.x + 1) * kBfTGroup, num_tiles);
     if (t_tile_end <= s_tile) {
         return;
@@ -322,13 +322,13 @@ __global__ void prepare_tc_0p_kernel(const T* __restrict__ positions, int64_t co
 template <class T, bool HalfList>
 __global__ void tensor_core_0p_wmma_kernel(
     const T* __restrict__ positions, const __half* __restrict__ tc_h6,
-    const float* __restrict__ tc_norm2, int64_t count, int32_t num_tiles, float tc_rej_r2,
-    float tc_acc_r2, DenseSearchParams params, int64_t* __restrict__ out_source,
+    const float* __restrict__ tc_norm2, int64_t count, int32_t num_tiles, int32_t s_tile_base,
+    float tc_rej_r2, float tc_acc_r2, DenseSearchParams params, int64_t* __restrict__ out_source,
     int64_t* __restrict__ out_target, T* __restrict__ out_vectors, T* __restrict__ out_distances,
     int64_t out_cap, AmbiguousPair* __restrict__ ambig_out, int64_t ambig_cap,
     unsigned long long* __restrict__ status, int* __restrict__ bad_shift) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
-    const int32_t s_tile = static_cast<int32_t>(blockIdx.y);
+    const int32_t s_tile = s_tile_base + static_cast<int32_t>(blockIdx.y);
     const int32_t t_tile_end = min(static_cast<int32_t>(blockIdx.x + 1) * kTcTGroup, num_tiles);
     if (t_tile_end <= s_tile) {
         return;
@@ -634,14 +634,14 @@ template <class T, bool HalfList>
 __global__ void __launch_bounds__(128, 6)
     tensor_core_0p_s8_kernel(const T* __restrict__ positions, const float4* __restrict__ fmid,
                              const uint4* __restrict__ tc_a, const uint4* __restrict__ tc_b,
-                             int64_t count, int32_t num_tiles, DenseSearchParams params,
-                             int64_t* __restrict__ out_source, int64_t* __restrict__ out_target,
-                             T* __restrict__ out_vectors, T* __restrict__ out_distances,
-                             int64_t out_cap, AmbiguousPair* __restrict__ ambig_out,
-                             int64_t ambig_cap, unsigned long long* __restrict__ status,
-                             int* __restrict__ bad_shift) {
+                             int64_t count, int32_t num_tiles, int32_t s_tile_base,
+                             DenseSearchParams params, int64_t* __restrict__ out_source,
+                             int64_t* __restrict__ out_target, T* __restrict__ out_vectors,
+                             T* __restrict__ out_distances, int64_t out_cap,
+                             AmbiguousPair* __restrict__ ambig_out, int64_t ambig_cap,
+                             unsigned long long* __restrict__ status, int* __restrict__ bad_shift) {
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 800
-    const int32_t s_tile = static_cast<int32_t>(blockIdx.y);
+    const int32_t s_tile = s_tile_base + static_cast<int32_t>(blockIdx.y);
     const int32_t t_tile_end = min(static_cast<int32_t>(blockIdx.x + 1) * kTcS8TGroup, num_tiles);
     if (t_tile_end <= s_tile) {
         return;
@@ -747,12 +747,16 @@ __global__ void __launch_bounds__(128, 6)
         __syncthreads();
     }
 #else
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0) {
+        atomicExch(bad_shift, -2);
+    }
     (void)positions;
     (void)fmid;
     (void)tc_a;
     (void)tc_b;
     (void)count;
     (void)num_tiles;
+    (void)s_tile_base;
     (void)params;
     (void)out_source;
     (void)out_target;
@@ -762,7 +766,6 @@ __global__ void __launch_bounds__(128, 6)
     (void)ambig_out;
     (void)ambig_cap;
     (void)status;
-    (void)bad_shift;
 #endif
 }
 
@@ -773,7 +776,7 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
                               DeviceStorage& storage, cudaStream_t stream,
                               GpuStep3Timer& step3_timer, Sink& sink, bool& gpu_sorted) {
     const bool use_tc = options.tensor_core;
-    require_search(static_cast<int64_t>(count) <= options.budget.nodes,
+    require_search(static_cast<uint64_t>(count) <= options.budget.nodes,
                    "resource limit exceeded: target-image nodes");
 
     double origin[3];
@@ -936,63 +939,73 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
         check(cudaGetLastError(), "launch CUDA self-edge emit");
     }
 
+    constexpr int32_t kMaxGridY = 65535;
     if (!use_tc) {
         const int32_t num_tiles = static_cast<int32_t>((count + kBfTile - 1) / kBfTile);
         const int32_t num_t_groups = (num_tiles + kBfTGroup - 1) / kBfTGroup;
-        const dim3 grid(static_cast<unsigned>(num_t_groups), static_cast<unsigned>(num_tiles));
-        if (options.half_list) {
-            brute_force_0p_tiled_kernel<T, true><<<grid, kBfThreads, 0, stream>>>(
-                d_pos_ptr, d_fmid.data(), static_cast<int64_t>(count), num_tiles, sp,
-                d_out_source.data(), d_out_target.data(), d_out_vectors.data(),
-                d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
-                d_bad_shift.data());
-        } else {
-            brute_force_0p_tiled_kernel<T, false><<<grid, kBfThreads, 0, stream>>>(
-                d_pos_ptr, d_fmid.data(), static_cast<int64_t>(count), num_tiles, sp,
-                d_out_source.data(), d_out_target.data(), d_out_vectors.data(),
-                d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
-                d_bad_shift.data());
+        for (int32_t s_base = 0; s_base < num_tiles; s_base += kMaxGridY) {
+            const int32_t chunk_y = std::min(kMaxGridY, num_tiles - s_base);
+            const dim3 grid(static_cast<unsigned>(num_t_groups), static_cast<unsigned>(chunk_y));
+            if (options.half_list) {
+                brute_force_0p_tiled_kernel<T, true><<<grid, kBfThreads, 0, stream>>>(
+                    d_pos_ptr, d_fmid.data(), static_cast<int64_t>(count), num_tiles, s_base, sp,
+                    d_out_source.data(), d_out_target.data(), d_out_vectors.data(),
+                    d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
+                    d_bad_shift.data());
+            } else {
+                brute_force_0p_tiled_kernel<T, false><<<grid, kBfThreads, 0, stream>>>(
+                    d_pos_ptr, d_fmid.data(), static_cast<int64_t>(count), num_tiles, s_base, sp,
+                    d_out_source.data(), d_out_target.data(), d_out_vectors.data(),
+                    d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
+                    d_bad_shift.data());
+            }
+            check(cudaGetLastError(), "launch CUDA shared-memory tiled brute-force search");
         }
-        check(cudaGetLastError(), "launch CUDA shared-memory tiled brute-force search");
     } else if (use_tc_s8) {
         const int32_t num_tiles = static_cast<int32_t>((count + kTcS8Tile - 1) / kTcS8Tile);
         const int32_t num_t_groups = (num_tiles + kTcS8TGroup - 1) / kTcS8TGroup;
-        const dim3 grid(static_cast<unsigned>(num_t_groups), static_cast<unsigned>(num_tiles));
-        if (options.half_list) {
-            tensor_core_0p_s8_kernel<T, true><<<grid, 128, 0, stream>>>(
-                d_pos_ptr, d_fmid.data(), d_tc_a.data(), d_tc_b.data(), static_cast<int64_t>(count),
-                num_tiles, sp, d_out_source.data(), d_out_target.data(), d_out_vectors.data(),
-                d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
-                d_bad_shift.data());
-        } else {
-            tensor_core_0p_s8_kernel<T, false><<<grid, 128, 0, stream>>>(
-                d_pos_ptr, d_fmid.data(), d_tc_a.data(), d_tc_b.data(), static_cast<int64_t>(count),
-                num_tiles, sp, d_out_source.data(), d_out_target.data(), d_out_vectors.data(),
-                d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
-                d_bad_shift.data());
+        for (int32_t s_base = 0; s_base < num_tiles; s_base += kMaxGridY) {
+            const int32_t chunk_y = std::min(kMaxGridY, num_tiles - s_base);
+            const dim3 grid(static_cast<unsigned>(num_t_groups), static_cast<unsigned>(chunk_y));
+            if (options.half_list) {
+                tensor_core_0p_s8_kernel<T, true><<<grid, 128, 0, stream>>>(
+                    d_pos_ptr, d_fmid.data(), d_tc_a.data(), d_tc_b.data(),
+                    static_cast<int64_t>(count), num_tiles, s_base, sp, d_out_source.data(),
+                    d_out_target.data(), d_out_vectors.data(), d_out_distances.data(), out_cap,
+                    d_ambig.data(), ambig_cap, d_status.data(), d_bad_shift.data());
+            } else {
+                tensor_core_0p_s8_kernel<T, false><<<grid, 128, 0, stream>>>(
+                    d_pos_ptr, d_fmid.data(), d_tc_a.data(), d_tc_b.data(),
+                    static_cast<int64_t>(count), num_tiles, s_base, sp, d_out_source.data(),
+                    d_out_target.data(), d_out_vectors.data(), d_out_distances.data(), out_cap,
+                    d_ambig.data(), ambig_cap, d_status.data(), d_bad_shift.data());
+            }
+            check(cudaGetLastError(), "launch CUDA INT8 Tensor Core quadratic search");
         }
-        check(cudaGetLastError(), "launch CUDA INT8 Tensor Core quadratic search");
     } else {
         const int32_t num_tiles = static_cast<int32_t>((count + kTcS - 1) / kTcS);
         const int32_t num_t_groups = (num_tiles + kTcTGroup - 1) / kTcTGroup;
-        const dim3 grid(static_cast<unsigned>(num_t_groups), static_cast<unsigned>(num_tiles));
-        if (options.half_list) {
-            tensor_core_0p_wmma_kernel<T, true><<<grid, 128, 0, stream>>>(
-                d_pos_ptr, d_tc_h6.data(), d_tc_norm2.data(), static_cast<int64_t>(count),
-                num_tiles, tc_rej_r2, tc_acc_r2, sp, d_out_source.data(), d_out_target.data(),
-                d_out_vectors.data(), d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap,
-                d_status.data(), d_bad_shift.data());
-        } else {
-            tensor_core_0p_wmma_kernel<T, false><<<grid, 128, 0, stream>>>(
-                d_pos_ptr, d_tc_h6.data(), d_tc_norm2.data(), static_cast<int64_t>(count),
-                num_tiles, tc_rej_r2, tc_acc_r2, sp, d_out_source.data(), d_out_target.data(),
-                d_out_vectors.data(), d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap,
-                d_status.data(), d_bad_shift.data());
+        for (int32_t s_base = 0; s_base < num_tiles; s_base += kMaxGridY) {
+            const int32_t chunk_y = std::min(kMaxGridY, num_tiles - s_base);
+            const dim3 grid(static_cast<unsigned>(num_t_groups), static_cast<unsigned>(chunk_y));
+            if (options.half_list) {
+                tensor_core_0p_wmma_kernel<T, true><<<grid, 128, 0, stream>>>(
+                    d_pos_ptr, d_tc_h6.data(), d_tc_norm2.data(), static_cast<int64_t>(count),
+                    num_tiles, s_base, tc_rej_r2, tc_acc_r2, sp, d_out_source.data(),
+                    d_out_target.data(), d_out_vectors.data(), d_out_distances.data(), out_cap,
+                    d_ambig.data(), ambig_cap, d_status.data(), d_bad_shift.data());
+            } else {
+                tensor_core_0p_wmma_kernel<T, false><<<grid, 128, 0, stream>>>(
+                    d_pos_ptr, d_tc_h6.data(), d_tc_norm2.data(), static_cast<int64_t>(count),
+                    num_tiles, s_base, tc_rej_r2, tc_acc_r2, sp, d_out_source.data(),
+                    d_out_target.data(), d_out_vectors.data(), d_out_distances.data(), out_cap,
+                    d_ambig.data(), ambig_cap, d_status.data(), d_bad_shift.data());
+            }
+            check(cudaGetLastError(), "launch CUDA shared-memory WMMA Tensor Core search");
         }
-        check(cudaGetLastError(), "launch CUDA shared-memory WMMA Tensor Core search");
     }
 
-    PinnedCtrlPage ctrl_page;
+    PinnedCtrlPage ctrl_page(stream);
     auto& ctrl = ctrl_page.get();
     unsigned long long* status_host = ctrl.status;
     int& shift_err = ctrl.shift_err;
@@ -1024,6 +1037,7 @@ bool try_run_gpu_quadratic_0p(const T* d_pos_ptr, size_t count, const std::array
             return false;
         }
     }
+    require_search(shift_err != -2, "INT8 Tensor Core kernel was not compiled for sm_80+");
     require_search(shift_err == 0,
                    "a cell shift required by the neighbor list exceeds the int32 output range");
     require_search(status_host[2] <= remaining_budget, "resource limit exceeded: output edges");
@@ -1245,13 +1259,13 @@ bool try_run_gpu_brute_force_periodic(
     sp.need_vectors = options.vectors;
     sp.need_distances = options.distances;
 
-    const uint64_t init_budget = static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
+    const uint64_t init_budget = options.budget.edges - sink.current_edges();
     constexpr uint64_t kMaxBatchEdges = 1ULL << 23;
     const uint64_t desired_cap =
         std::max<uint64_t>(uint64_t{1} << 16, std::min<uint64_t>(est_nodes * 4ULL, kMaxBatchEdges));
-    const int64_t out_cap = static_cast<int64_t>(std::min<uint64_t>(
-        std::max<uint64_t>(init_budget, 1ULL), std::min(desired_cap, kMaxBatchEdges)));
-    const int64_t ambig_cap = std::min<int64_t>(out_cap, 1 << 18);
+    uint64_t out_cap = std::min<uint64_t>(std::max<uint64_t>(init_budget, 1ULL),
+                                          std::min(desired_cap, kMaxBatchEdges));
+    uint64_t ambig_cap = std::min<uint64_t>(out_cap, 1ULL << 18);
 
     DeviceBuffer<int64_t> d_out_source(storage, static_cast<size_t>(out_cap));
     DeviceBuffer<int64_t> d_out_target(storage, static_cast<size_t>(out_cap));
@@ -1262,15 +1276,52 @@ bool try_run_gpu_brute_force_periodic(
     DeviceBuffer<unsigned long long> d_status(storage, 6);
     DeviceBuffer<int> d_bad_shift(storage, 1);
 
-    PinnedCtrlPage ctrl_page;
+    auto try_grow_periodic_bf = [&](uint64_t status_ambig, uint64_t status_edges,
+                                    uint64_t rem_budget) {
+        constexpr uint64_t kPerPointLimit = uint64_t{UINT32_MAX};
+        if (status_edges > rem_budget) {
+            throw SearchError("resource limit exceeded: output edges");
+        }
+        if (status_edges > kPerPointLimit) {
+            throw SearchError(
+                "resource limit exceeded: per-point neighbor count exceeds UINT32_MAX");
+        }
+        bool grew = false;
+        const uint64_t max_out = std::min(rem_budget, kPerPointLimit);
+        if ((status_edges > out_cap || status_ambig < ambig_cap) && out_cap < max_out) {
+            out_cap = std::min<uint64_t>(max_out, std::max<uint64_t>(out_cap * 2ULL, status_edges));
+            DeviceBuffer<int64_t> ns(storage, static_cast<size_t>(out_cap));
+            DeviceBuffer<int64_t> nt(storage, static_cast<size_t>(out_cap));
+            DeviceBuffer<int32_t> nsh(storage, 3 * static_cast<size_t>(out_cap));
+            DeviceBuffer<T> nv(storage, options.vectors ? 3 * static_cast<size_t>(out_cap) : 0);
+            DeviceBuffer<T> ndist(storage, options.distances ? static_cast<size_t>(out_cap) : 0);
+            d_out_source.swap(ns);
+            d_out_target.swap(nt);
+            d_out_shifts.swap(nsh);
+            d_out_vectors.swap(nv);
+            d_out_distances.swap(ndist);
+            grew = true;
+        }
+        if (status_ambig >= ambig_cap && ambig_cap < kPerPointLimit) {
+            ambig_cap = std::min<uint64_t>(
+                kPerPointLimit, std::max<uint64_t>(ambig_cap * 2ULL, status_ambig + 1024ULL));
+            DeviceBuffer<AmbiguousPair> na(storage, static_cast<size_t>(ambig_cap));
+            d_ambig.swap(na);
+            grew = true;
+        }
+        if (!grew) {
+            throw SearchError("resource limit exceeded: output edges");
+        }
+    };
+
+    PinnedCtrlPage ctrl_page(stream);
     auto& ctrl = ctrl_page.get();
     size_t batch_size = count;
     size_t first = 0;
     while (first < count) {
         step3_timer.begin(stream);
         const size_t n = std::min(batch_size, count - first);
-        const uint64_t remaining_budget =
-            static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
+        const uint64_t remaining_budget = options.budget.edges - sink.current_edges();
         check(cudaMemsetAsync(d_status.data(), 0, 6 * sizeof(unsigned long long), stream),
               "clear CUDA periodic brute-force status");
         check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
@@ -1284,16 +1335,16 @@ bool try_run_gpu_brute_force_periodic(
                 static_cast<int64_t>(first), static_cast<int64_t>(n), d_images.data(),
                 static_cast<int>(active_images.size()), sp, d_out_source.data(),
                 d_out_target.data(), d_out_shifts.data(), d_out_vectors.data(),
-                d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
-                d_bad_shift.data());
+                d_out_distances.data(), static_cast<int64_t>(out_cap), d_ambig.data(),
+                static_cast<int64_t>(ambig_cap), d_status.data(), d_bad_shift.data());
         } else {
             brute_force_periodic_kernel<T, false><<<blocks, kBlock, 0, stream>>>(
                 d_pos_ptr, d_w_f4, d_wraps4, static_cast<int64_t>(count),
                 static_cast<int64_t>(first), static_cast<int64_t>(n), d_images.data(),
                 static_cast<int>(active_images.size()), sp, d_out_source.data(),
                 d_out_target.data(), d_out_shifts.data(), d_out_vectors.data(),
-                d_out_distances.data(), out_cap, d_ambig.data(), ambig_cap, d_status.data(),
-                d_bad_shift.data());
+                d_out_distances.data(), static_cast<int64_t>(out_cap), d_ambig.data(),
+                static_cast<int64_t>(ambig_cap), d_status.data(), d_bad_shift.data());
         }
         check(cudaGetLastError(), "launch CUDA periodic brute-force search");
 
@@ -1311,15 +1362,16 @@ bool try_run_gpu_brute_force_periodic(
                 batch_size = std::max<size_t>(1, n / 2U);
                 continue;
             }
-            throw SearchError("resource limit exceeded: output edges");
+            try_grow_periodic_bf(status_host[1], status_host[2], remaining_budget);
+            continue;
         }
         if (status_host[1] > 0ULL) {
             const int64_t ambig_n = static_cast<int64_t>(status_host[1]);
             const unsigned rblocks = static_cast<unsigned>((ambig_n + kBlock - 1) / kBlock);
             refine_dense_kernel<T><<<rblocks, kBlock, 0, stream>>>(
                 d_pos_ptr, d_ambig.data(), ambig_n, sp, d_out_source.data(), d_out_target.data(),
-                d_out_shifts.data(), d_out_vectors.data(), d_out_distances.data(), out_cap,
-                d_status.data(), d_bad_shift.data());
+                d_out_shifts.data(), d_out_vectors.data(), d_out_distances.data(),
+                static_cast<int64_t>(out_cap), d_status.data(), d_bad_shift.data());
             check(cudaGetLastError(), "launch CUDA periodic brute-force refinement");
             download(std::span<unsigned long long>(status_host, 6), d_status.data(), stream);
             download(std::span<int>(&shift_err, 1), d_bad_shift.data(), stream);
@@ -1332,7 +1384,8 @@ bool try_run_gpu_brute_force_periodic(
                     batch_size = std::max<size_t>(1, n / 2U);
                     continue;
                 }
-                throw SearchError("resource limit exceeded: output edges");
+                try_grow_periodic_bf(status_host[1], status_host[2], remaining_budget);
+                continue;
             }
         }
         require_search(shift_err == 0,

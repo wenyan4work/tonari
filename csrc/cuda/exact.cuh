@@ -177,7 +177,7 @@ __device__ __forceinline__ double fast_or_exact_displacement(const double* sourc
             return lo;
         }
         const double mag = fmax(fabs(lo), fabs(hi));
-        if (fabs(hi - lo) <= 0x1p-46 * mag) {
+        if (fabs(hi - lo) <= 0x1p-50 * mag) {
             return 0.5 * lo + 0.5 * hi;
         }
     }

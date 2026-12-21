@@ -1156,7 +1156,7 @@ try_compute_fast_geometry(const T sp[3], const T tp[3], const DenseSearchParams&
                     vec_out[axis] = lo;
                 } else {
                     const double mag = fmax(fabs(lo), fabs(hi));
-                    if (fabs(hi - lo) > 0x1p-46 * mag) {
+                    if (fabs(hi - lo) > 0x1p-50 * mag) {
                         return false;
                     }
                     vec_out[axis] = 0.5 * lo + 0.5 * hi;
@@ -2428,9 +2428,11 @@ struct PinnedCtrlPage {
 
     Layout* ptr = nullptr;
     bool pinned = false;
+    cudaStream_t stream = nullptr;
+    int uncaught = std::uncaught_exceptions();
     Layout fallback{};
 
-    PinnedCtrlPage() {
+    explicit PinnedCtrlPage(cudaStream_t active_stream = nullptr) : stream(active_stream) {
         void* p = PinnedHostPool::instance().acquire_ctrl();
         if (p != nullptr) {
             ptr = static_cast<Layout*>(p);
@@ -2441,6 +2443,10 @@ struct PinnedCtrlPage {
     }
     ~PinnedCtrlPage() {
         if (pinned) {
+            if (std::uncaught_exceptions() > uncaught) {
+                cudaStreamSynchronize(stream);
+                cudaGetLastError();
+            }
             PinnedHostPool::instance().release_ctrl(ptr);
         }
     }
@@ -2459,7 +2465,7 @@ template <Coordinate T, class Sink>
 bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t count,
                         const std::array<double, 9>& cell, const uint8_t* pbc,
                         const std::array<std::array<Interval, 3>, 3>& dual, int64_t offset,
-                        int64_t remaining_image_budget, const SearchOptions& options,
+                        uint64_t remaining_image_budget, const SearchOptions& options,
                         CudaExecution execution, bool single_batch, DeviceStorage& storage,
                         Sink& sink, bool& gpu_sorted) {
     gpu_sorted = false;
@@ -2676,7 +2682,7 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
               "clear CUDA fused 3P boundary cursor");
     }
 
-    PinnedCtrlPage ctrl_page;
+    PinnedCtrlPage ctrl_page(stream);
     auto& ctrl = ctrl_page.get();
 
     WrapSummary& init_wrap = ctrl.wrap;
@@ -2749,13 +2755,13 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                        "geometry-certification failed: image range exceeds checked integer range");
         upper[a] = static_cast<int64_t>(bound);
         lower[a] = -upper[a];
-        const int64_t factor = 2 * upper[a] + 1;
+        const uint64_t factor = static_cast<uint64_t>(2 * upper[a] + 1);
         require_search(factor <= remaining_image_budget &&
-                           image_count <= remaining_image_budget / factor,
+                           static_cast<uint64_t>(image_count) <= remaining_image_budget / factor,
                        "resource limit exceeded: periodic images");
-        image_count *= factor;
+        image_count *= static_cast<int64_t>(factor);
     }
-    require_search(image_count <= remaining_image_budget,
+    require_search(static_cast<uint64_t>(image_count) <= remaining_image_budget,
                    "resource limit exceeded: periodic images");
     if (image_count > 16384) {
         return false;
@@ -2779,7 +2785,7 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     // FAST PATH 1: NONPERIODIC (0P) — ZERO EXTRA SYNC, ZERO d_out_shifts!
     // =========================================================================
     if (!periodic) {
-        require_search(static_cast<int64_t>(count) <= options.budget.nodes,
+        require_search(static_cast<uint64_t>(count) <= options.budget.nodes,
                        "resource limit exceeded: target-image nodes");
         if (!choose_cells(options, count, count)) {
             return false;
@@ -2901,14 +2907,13 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         sp.need_vectors = options.vectors;
         sp.need_distances = options.distances;
 
-        const uint64_t init_budget =
-            static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
+        const uint64_t init_budget = options.budget.edges - sink.current_edges();
         const uint64_t max_batch_edges =
             (Sink::kIsDeviceSink && count >= (8ULL << 20)) ? (48ULL << 20) : (16ULL << 20);
-        const int64_t out_cap =
+        int64_t out_cap =
             estimate_output_capacity(count, domain_vol, options.cutoff, options.half_list,
                                      options.include_self, init_budget, max_batch_edges);
-        const int64_t ambig_cap = std::min<int64_t>(std::max<int64_t>(out_cap, 1 << 14), 1 << 19);
+        int64_t ambig_cap = std::min<int64_t>(std::max<int64_t>(out_cap, 1 << 14), 1 << 19);
 
         // Nonperiodic shifts are identically (0, 0, 0): skip GPU d_out_shifts!
         DeviceBuffer<int64_t> d_out_source(storage, static_cast<size_t>(out_cap));
@@ -2921,6 +2926,48 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         DeviceBuffer<AmbiguousPair> d_ambig(storage, static_cast<size_t>(ambig_cap));
         DeviceBuffer<unsigned long long> d_status(storage, 6);
         DeviceBuffer<int> d_bad_shift(storage, 1);
+
+        auto try_grow_0p = [&](uint64_t status_ambig, uint64_t status_edges, uint64_t rem_budget) {
+            const uint64_t per_unit_limit = (use_tc_s8_0p ? 32ULL : 1ULL) * uint64_t{UINT32_MAX};
+            if (status_edges > rem_budget) {
+                throw SearchError("resource limit exceeded: output edges");
+            }
+            if (status_edges > per_unit_limit) {
+                throw SearchError(
+                    "resource limit exceeded: per-point neighbor count exceeds UINT32_MAX");
+            }
+            bool grew = false;
+            const uint64_t max_out = std::min(rem_budget, per_unit_limit);
+            const uint64_t cur_out = static_cast<uint64_t>(out_cap);
+            const uint64_t cur_ambig = static_cast<uint64_t>(ambig_cap);
+            if ((status_edges > cur_out || status_ambig < cur_ambig) && cur_out < max_out) {
+                const uint64_t next_out =
+                    std::min<uint64_t>(max_out, std::max<uint64_t>(cur_out * 2ULL, status_edges));
+                out_cap = static_cast<int64_t>(next_out);
+                DeviceBuffer<int64_t> ns(storage, static_cast<size_t>(next_out));
+                DeviceBuffer<int64_t> nt(storage, static_cast<size_t>(next_out));
+                DeviceBuffer<T> nv(storage,
+                                   options.vectors ? 3 * static_cast<size_t>(next_out) : 0);
+                DeviceBuffer<T> ndist(storage,
+                                      options.distances ? static_cast<size_t>(next_out) : 0);
+                d_out_source.swap(ns);
+                d_out_target.swap(nt);
+                d_out_vectors.swap(nv);
+                d_out_distances.swap(ndist);
+                grew = true;
+            }
+            if (status_ambig >= cur_ambig && cur_ambig < per_unit_limit) {
+                const uint64_t next_ambig = std::min<uint64_t>(
+                    per_unit_limit, std::max<uint64_t>(cur_ambig * 2ULL, status_ambig + 1024ULL));
+                ambig_cap = static_cast<int64_t>(next_ambig);
+                DeviceBuffer<AmbiguousPair> na(storage, static_cast<size_t>(next_ambig));
+                d_ambig.swap(na);
+                grew = true;
+            }
+            if (!grew) {
+                throw SearchError("resource limit exceeded: output edges");
+            }
+        };
 
         size_t total_items = use_tc_s8_0p ? max_tc_tiles : count;
         size_t batch_size = use_tc_s8_0p ? total_items
@@ -3006,7 +3053,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                     batch_size = std::max<size_t>(1, n / 2U);
                     continue;
                 }
-                throw SearchError("resource limit exceeded: output edges");
+                try_grow_0p(status_host[1], status_host[2], remaining_budget);
+                continue;
             }
             if (status_host[1] > 0ULL) {
                 const int64_t ambig_n = static_cast<int64_t>(status_host[1]);
@@ -3036,9 +3084,11 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                         batch_size = std::max<size_t>(1, n / 2U);
                         continue;
                     }
-                    throw SearchError("resource limit exceeded: output edges");
+                    try_grow_0p(status_host[1], status_host[2], remaining_budget);
+                    continue;
                 }
             }
+            require_search(shift_err != -2, "INT8 Tensor Core kernel was not compiled for sm_80+");
             require_search(shift_err == 0,
                            "a cell shift required by the neighbor list exceeds the int32 output "
                            "range");
@@ -3333,6 +3383,10 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                 check(cudaMemsetAsync(d_cell_counts.data(), 0, (total_cells + 1) * sizeof(int32_t),
                                       stream),
                       "clear CUDA halo cell counts");
+                if (boundary_count >
+                    static_cast<size_t>(INT32_MAX) / std::max<size_t>(1, halo_images.size())) {
+                    return false;
+                }
                 const unsigned bblocks =
                     static_cast<unsigned>((boundary_count + kBlock - 1) / kBlock);
                 count_halo_only_kernel<<<bblocks, kBlock, 0, stream>>>(
@@ -3354,7 +3408,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                     return false;
                 }
                 halo_node_count = static_cast<int64_t>(halo_n32);
-                const int64_t total_nodes = static_cast<int64_t>(count) + halo_node_count;
+                const uint64_t total_nodes =
+                    static_cast<uint64_t>(count) + static_cast<uint64_t>(halo_node_count);
                 require_search(total_nodes <= options.budget.nodes,
                                "resource limit exceeded: target-image nodes");
                 if (halo_node_count > 0) {
@@ -3389,7 +3444,7 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                     d_halo_tc_b.swap(built_hb);
                 }
             } else {
-                require_search(static_cast<int64_t>(count) <= options.budget.nodes,
+                require_search(static_cast<uint64_t>(count) <= options.budget.nodes,
                                "resource limit exceeded: target-image nodes");
             }
         }
@@ -3457,10 +3512,10 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         const uint64_t max_batch_edges =
             (Sink::kIsDeviceSink && count >= (8ULL << 20)) ? (48ULL << 20) : (16ULL << 20);
         const double dom_vol = compute_domain_volume(src_min, src_max, cell, active_mask);
-        const int64_t out_cap =
+        int64_t out_cap =
             estimate_output_capacity(count, dom_vol, options.cutoff, options.half_list,
                                      options.include_self, init_budget, max_batch_edges);
-        const int64_t ambig_cap = std::min<int64_t>(std::max<int64_t>(out_cap, 1 << 14), 1 << 19);
+        int64_t ambig_cap = std::min<int64_t>(std::max<int64_t>(out_cap, 1 << 14), 1 << 19);
 
         DeviceBuffer<int64_t> d_out_source(storage, static_cast<size_t>(out_cap));
         DeviceBuffer<int64_t> d_out_target(storage, static_cast<size_t>(out_cap));
@@ -3473,7 +3528,7 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                                               1 << 20, static_cast<int64_t>(boundary_count) * 12)))
                        : 0U)
                 : 3 * static_cast<size_t>(out_cap));
-        const int64_t halo_out_cap =
+        int64_t halo_out_cap =
             skip_core_shifts
                 ? static_cast<int64_t>(d_out_shifts.size_bytes() / (3 * sizeof(int32_t)))
                 : out_cap;
@@ -3484,6 +3539,60 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
         DeviceBuffer<AmbiguousPair> d_ambig(storage, static_cast<size_t>(ambig_cap));
         DeviceBuffer<unsigned long long> d_status(storage, 6);
         DeviceBuffer<int> d_bad_shift(storage, 1);
+
+        auto try_grow_split = [&](bool is_halo_pass) {
+            const uint64_t rem_budget = options.budget.edges - sink.current_edges();
+            const uint64_t status_ambig = ctrl.status[1];
+            const uint64_t status_edges = ctrl.status[2];
+            const uint64_t per_unit_limit = (use_tc_s8_split ? 32ULL : 1ULL) * uint64_t{UINT32_MAX};
+            if (status_edges > rem_budget) {
+                throw SearchError("resource limit exceeded: output edges");
+            }
+            if (status_edges > per_unit_limit) {
+                throw SearchError(
+                    "resource limit exceeded: per-point neighbor count exceeds UINT32_MAX");
+            }
+            bool grew = false;
+            const uint64_t max_out = std::min(rem_budget, per_unit_limit);
+            const uint64_t cur_cap = static_cast<uint64_t>(is_halo_pass ? halo_out_cap : out_cap);
+            const uint64_t cur_ambig = static_cast<uint64_t>(ambig_cap);
+            if ((status_edges > cur_cap || status_ambig < cur_ambig) && cur_cap < max_out) {
+                const uint64_t next_cap =
+                    std::min<uint64_t>(max_out, std::max<uint64_t>(cur_cap * 2ULL, status_edges));
+                if (next_cap > static_cast<uint64_t>(out_cap)) {
+                    out_cap = static_cast<int64_t>(next_cap);
+                    DeviceBuffer<int64_t> ns(storage, static_cast<size_t>(next_cap));
+                    DeviceBuffer<int64_t> nt(storage, static_cast<size_t>(next_cap));
+                    DeviceBuffer<T> nv(storage,
+                                       options.vectors ? 3 * static_cast<size_t>(next_cap) : 0);
+                    DeviceBuffer<T> ndist(storage,
+                                          options.distances ? static_cast<size_t>(next_cap) : 0);
+                    d_out_source.swap(ns);
+                    d_out_target.swap(nt);
+                    d_out_vectors.swap(nv);
+                    d_out_distances.swap(ndist);
+                }
+                if (!skip_core_shifts || is_halo_pass) {
+                    const uint64_t next_sh =
+                        skip_core_shifts ? next_cap : static_cast<uint64_t>(out_cap);
+                    DeviceBuffer<int32_t> nsh(storage, 3 * static_cast<size_t>(next_sh));
+                    d_out_shifts.swap(nsh);
+                    halo_out_cap = static_cast<int64_t>(next_sh);
+                }
+                grew = true;
+            }
+            if (status_ambig >= cur_ambig && cur_ambig < per_unit_limit) {
+                const uint64_t next_ambig = std::min<uint64_t>(
+                    per_unit_limit, std::max<uint64_t>(cur_ambig * 2ULL, status_ambig + 1024ULL));
+                ambig_cap = static_cast<int64_t>(next_ambig);
+                DeviceBuffer<AmbiguousPair> na(storage, static_cast<size_t>(next_ambig));
+                d_ambig.swap(na);
+                grew = true;
+            }
+            if (!grew) {
+                throw SearchError("resource limit exceeded: output edges");
+            }
+        };
 
         const int64_t max_shift_est = std::max({upper[0], upper[1], upper[2]}) +
                                       2LL * static_cast<int64_t>(wrap_summary.max_abs_wrap);
@@ -3674,6 +3783,7 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                     return;
                 }
             }
+            require_search(shift_err != -2, "INT8 Tensor Core kernel was not compiled for sm_80+");
             require_search(shift_err == 0,
                            "a cell shift required by the neighbor list exceeds the int32 output "
                            "range");
@@ -3783,6 +3893,7 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                       "clear CUDA core search status");
                 check(cudaMemsetAsync(d_bad_shift.data(), 0, sizeof(int), stream),
                       "clear CUDA shift status");
+                int32_t* core_shifts_ptr = skip_core_shifts ? nullptr : d_out_shifts.data();
                 launch_core(first, n, core_shifts_ptr);
                 bool overflowed = false;
                 finish_search_batch(core_shifts_ptr, out_cap, false, false, true, n, core_items,
@@ -3792,7 +3903,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                         batch_size = std::max<size_t>(1, n / 2U);
                         continue;
                     }
-                    throw SearchError("resource limit exceeded: output edges");
+                    try_grow_split(false);
+                    continue;
                 }
                 first += n;
             }
@@ -3815,7 +3927,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                             hbatch = std::max<size_t>(1, n / 2U);
                             continue;
                         }
-                        throw SearchError("resource limit exceeded: output edges");
+                        try_grow_split(true);
+                        continue;
                     }
                     first += n;
                 }
@@ -3848,6 +3961,9 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
               "clear CUDA unified cell counts");
         check(cudaMemsetAsync(d_zero_cursor.data(), 0, sizeof(int32_t), stream),
               "clear CUDA zero-ord cursor");
+        if (count > static_cast<size_t>(INT32_MAX) / std::max<size_t>(1, active_images.size())) {
+            return false;
+        }
         count_unified_halo_kernel<<<atom_blocks, kBlock, 0, stream>>>(
             d_w_f4.data(), static_cast<int64_t>(count), d_images.data(),
             static_cast<int>(active_images.size()), g, d_cell_counts.data(), d_csum.data());
@@ -3874,7 +3990,7 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
             return false;
         }
         node_count = static_cast<int64_t>(node_count_32);
-        require_search(node_count <= options.budget.nodes,
+        require_search(static_cast<uint64_t>(node_count) <= options.budget.nodes,
                        "resource limit exceeded: target-image nodes");
 
         DeviceBuffer<SortedFmid> built_fmid(storage, static_cast<size_t>(node_count));
@@ -4005,13 +4121,12 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     sp.need_vectors = options.vectors;
     sp.need_distances = options.distances;
 
-    const uint64_t init_budget = static_cast<uint64_t>(options.budget.edges) - sink.current_edges();
+    const uint64_t init_budget = options.budget.edges - sink.current_edges();
     const uint64_t max_batch_edges =
         (Sink::kIsDeviceSink && count >= (8ULL << 20)) ? (48ULL << 20) : (16ULL << 20);
-    const int64_t out_cap =
-        estimate_output_capacity(count, domain_vol, options.cutoff, options.half_list,
-                                 options.include_self, init_budget, max_batch_edges);
-    const int64_t ambig_cap = std::min<int64_t>(std::max<int64_t>(out_cap, 1 << 14), 1 << 19);
+    int64_t out_cap = estimate_output_capacity(count, domain_vol, options.cutoff, options.half_list,
+                                               options.include_self, init_budget, max_batch_edges);
+    int64_t ambig_cap = std::min<int64_t>(std::max<int64_t>(out_cap, 1 << 14), 1 << 19);
 
     DeviceBuffer<int64_t> d_out_source(storage, static_cast<size_t>(out_cap));
     DeviceBuffer<int64_t> d_out_target(storage, static_cast<size_t>(out_cap));
@@ -4021,6 +4136,48 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
     DeviceBuffer<AmbiguousPair> d_ambig(storage, static_cast<size_t>(ambig_cap));
     DeviceBuffer<unsigned long long> d_status(storage, 6);
     DeviceBuffer<int> d_bad_shift(storage, 1);
+
+    auto try_grow_uni = [&](uint64_t status_ambig, uint64_t status_edges, uint64_t rem_budget) {
+        const uint64_t per_unit_limit = (use_tc_s8_uni ? 32ULL : 1ULL) * uint64_t{UINT32_MAX};
+        if (status_edges > rem_budget) {
+            throw SearchError("resource limit exceeded: output edges");
+        }
+        if (status_edges > per_unit_limit) {
+            throw SearchError(
+                "resource limit exceeded: per-point neighbor count exceeds UINT32_MAX");
+        }
+        bool grew = false;
+        const uint64_t max_out = std::min(rem_budget, per_unit_limit);
+        const uint64_t cur_out = static_cast<uint64_t>(out_cap);
+        const uint64_t cur_ambig = static_cast<uint64_t>(ambig_cap);
+        if ((status_edges > cur_out || status_ambig < cur_ambig) && cur_out < max_out) {
+            const uint64_t next_out =
+                std::min<uint64_t>(max_out, std::max<uint64_t>(cur_out * 2ULL, status_edges));
+            out_cap = static_cast<int64_t>(next_out);
+            DeviceBuffer<int64_t> ns(storage, static_cast<size_t>(next_out));
+            DeviceBuffer<int64_t> nt(storage, static_cast<size_t>(next_out));
+            DeviceBuffer<int32_t> nsh(storage, 3 * static_cast<size_t>(next_out));
+            DeviceBuffer<T> nv(storage, options.vectors ? 3 * static_cast<size_t>(next_out) : 0);
+            DeviceBuffer<T> ndist(storage, options.distances ? static_cast<size_t>(next_out) : 0);
+            d_out_source.swap(ns);
+            d_out_target.swap(nt);
+            d_out_shifts.swap(nsh);
+            d_out_vectors.swap(nv);
+            d_out_distances.swap(ndist);
+            grew = true;
+        }
+        if (status_ambig >= cur_ambig && cur_ambig < per_unit_limit) {
+            const uint64_t next_ambig = std::min<uint64_t>(
+                per_unit_limit, std::max<uint64_t>(cur_ambig * 2ULL, status_ambig + 1024ULL));
+            ambig_cap = static_cast<int64_t>(next_ambig);
+            DeviceBuffer<AmbiguousPair> na(storage, static_cast<size_t>(next_ambig));
+            d_ambig.swap(na);
+            grew = true;
+        }
+        if (!grew) {
+            throw SearchError("resource limit exceeded: output edges");
+        }
+    };
 
     size_t uni_total_items = use_tc_s8_uni ? max_uni_tc_tiles : count;
     size_t batch_size = use_tc_s8_uni ? uni_total_items
@@ -4104,7 +4261,8 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                 batch_size = std::max<size_t>(1, n / 2U);
                 continue;
             }
-            throw SearchError("resource limit exceeded: output edges");
+            try_grow_uni(status_host[1], status_host[2], remaining_budget);
+            continue;
         }
         if (status_host[1] > 0ULL) {
             const int64_t ambig_n = static_cast<int64_t>(status_host[1]);
@@ -4134,9 +4292,11 @@ bool try_run_gpu_native(const T* d_pos_ptr, const T* host_first_point, size_t co
                     batch_size = std::max<size_t>(1, n / 2U);
                     continue;
                 }
-                throw SearchError("resource limit exceeded: output edges");
+                try_grow_uni(status_host[1], status_host[2], remaining_budget);
+                continue;
             }
         }
+        require_search(shift_err != -2, "INT8 Tensor Core kernel was not compiled for sm_80+");
         require_search(shift_err == 0,
                        "a cell shift required by the neighbor list exceeds the int32 output range");
         require_search(status_host[2] <= remaining_budget, "resource limit exceeded: output edges");

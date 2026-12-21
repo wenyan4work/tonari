@@ -12,7 +12,7 @@
 
 namespace tonari::cuda_detail {
 
-__device__ __forceinline__ std::uint32_t hash_bin_u32(std::int64_t x, std::int64_t y,
+__device__ __forceinline__ std::uint64_t hash_bin_u64(std::int64_t x, std::int64_t y,
                                                       std::int64_t z) {
     std::uint64_t h = static_cast<std::uint64_t>(x) * 0x9e3779b97f4a7c15ULL;
     h ^= static_cast<std::uint64_t>(y) * 0xbf58476d1ce4e5b9ULL;
@@ -20,7 +20,12 @@ __device__ __forceinline__ std::uint32_t hash_bin_u32(std::int64_t x, std::int64
     h ^= h >> 30U;
     h *= 0xbf58476d1ce4e5b9ULL;
     h ^= h >> 27U;
-    return static_cast<std::uint32_t>(h);
+    return h;
+}
+
+__device__ __forceinline__ std::uint32_t hash_bin_u32(std::int64_t x, std::int64_t y,
+                                                      std::int64_t z) {
+    return static_cast<std::uint32_t>(hash_bin_u64(x, y, z));
 }
 
 // 2-term FP16 Ozaki/Dekker split of a scaled outward-rounded FP64 interval
@@ -558,11 +563,11 @@ __global__ void classify_cell_tensor_core_direct_kernel(
                      ++y) {
                     for (std::int64_t z = query.lo.cell[2];
                          z <= query.hi.cell[2] && !aborted_sh[warp]; ++z) {
-                        int run_found = -1;
+                        std::int64_t run_found = -1;
                         if (lane == 0) {
-                            std::uint32_t slot = hash_bin_u32(x, y, z) & search.hash_mask;
+                            std::uint64_t slot = hash_bin_u64(x, y, z) & search.hash_mask;
                             while (true) {
-                                const int run = search.hash_table[slot];
+                                const std::int64_t run = search.hash_table[slot];
                                 if (run < 0) {
                                     break;
                                 }
@@ -571,7 +576,7 @@ __global__ void classify_cell_tensor_core_direct_kernel(
                                     run_found = run;
                                     break;
                                 }
-                                slot = (slot + 1U) & search.hash_mask;
+                                slot = (slot + 1ULL) & search.hash_mask;
                             }
                         }
                         run_found = __shfl_sync(0xffffffffu, run_found, 0);
@@ -582,7 +587,7 @@ __global__ void classify_cell_tensor_core_direct_kernel(
                         const std::int64_t end = begin + search.run_lengths[run_found];
                         std::int64_t cur = begin;
                         while (cur < end && !aborted_sh[warp]) {
-                            const int cur_buf = buf_count_sh[warp];
+                            const int cur_buf = __shfl_sync(0xffffffffu, buf_count_sh[warp], 0);
                             const int take =
                                 static_cast<int>(min(std::int64_t{16 - cur_buf}, end - cur));
                             if (lane < take) {

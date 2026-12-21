@@ -16,29 +16,37 @@
 // round-trip; warp-wide rejection is a 2-cycle __any_sync(min4 <= 0).
 // Included inside namespace gpu_native in csrc/cuda/gpu_native.cuh.
 
+__global__ void tc_s8_arch_probe_kernel() {}
+
 inline bool device_supports_tc_s8() {
     int dev = 0;
     if (cudaGetDevice(&dev) != cudaSuccess || dev < 0) {
         return false;
     }
-    static std::atomic<int> cached_major[32]{};
-    if (dev < 32) {
-        int m = cached_major[dev].load(std::memory_order_relaxed);
-        if (m == 0) {
-            int attr = 0;
-            if (cudaDeviceGetAttribute(&attr, cudaDevAttrComputeCapabilityMajor, dev) ==
-                cudaSuccess) {
-                m = attr > 0 ? attr : -1;
-            } else {
-                m = -1;
-            }
-            cached_major[dev].store(m, std::memory_order_relaxed);
+    auto query = [dev]() -> int {
+        int attr = 0;
+        if (cudaDeviceGetAttribute(&attr, cudaDevAttrComputeCapabilityMajor, dev) != cudaSuccess ||
+            attr < 8) {
+            return -1;
         }
-        return m >= 8;
+        cudaFuncAttributes fa{};
+        if (cudaFuncGetAttributes(&fa, tc_s8_arch_probe_kernel) != cudaSuccess ||
+            fa.binaryVersion < 80 || (fa.ptxVersion > 0 && fa.ptxVersion < 80)) {
+            cudaGetLastError();
+            return -1;
+        }
+        return 1;
+    };
+    static std::atomic<int> cached_ok[64]{};
+    if (dev < 64) {
+        int v = cached_ok[dev].load(std::memory_order_relaxed);
+        if (v == 0) {
+            v = query();
+            cached_ok[dev].store(v, std::memory_order_relaxed);
+        }
+        return v > 0;
     }
-    int attr = 0;
-    return cudaDeviceGetAttribute(&attr, cudaDevAttrComputeCapabilityMajor, dev) == cudaSuccess &&
-           attr >= 8;
+    return query() > 0;
 }
 
 __device__ __forceinline__ uint32_t pack4_s8(int8_t b0, int8_t b1, int8_t b2, int8_t b3) {
@@ -193,10 +201,6 @@ inline bool build_tc_s8_cell_screen_params(double max_err, double cutoff, float 
         return false;
     }
     const double inv_bin_d = static_cast<double>(g.inv_bin_f);
-    // Guarantee |cell_t - cell_s| <= 1 along every axis so the 14/27-cell stencil is exact.
-    if (static_cast<double>(r_pad_f) * inv_bin_d > 0.999) {
-        return false;
-    }
     double max_grid_coord = 1.0;
     for (int c = 0; c < 3; ++c) {
         const double lo_abs = std::abs(static_cast<double>(g.grid_lo[c]));
@@ -204,9 +208,18 @@ inline bool build_tc_s8_cell_screen_params(double max_err, double cutoff, float 
             std::abs(static_cast<double>(g.grid_lo[c]) + static_cast<double>(g.grid_dim[c]));
         max_grid_coord = std::max(max_grid_coord, std::max(lo_abs, hi_abs));
     }
+    // Guarantee |floor(fl(f_t * inv_bin_f)) - floor(fl(f_s * inv_bin_f))| <= 1
+    // along every axis, including float32 RN product rounding across powers of 2.
+    const double max_cell_delta =
+        static_cast<double>(r_pad_f) * inv_bin_d + 0x1p-23 * (max_grid_coord + 1.0) + 0x1p-12;
+    if (!std::isfinite(max_cell_delta) || max_cell_delta > 0.999) {
+        return false;
+    }
     // Proven per-coordinate tick error:
-    //   2 * 0.5 (endpoint rounding) + 80 * 2 * (max_err * inv_bin_d + 2^-24 * max_grid_coord).
-    const double eta_c = 1.0 + 160.0 * (max_err * inv_bin_d + 0x1p-24 * max_grid_coord) + 0x1p-12;
+    //   2 * 0.5 (endpoint rounding) + 80 * 2 * (max_err * inv_bin_d + 2^-24 * (max_grid_coord +
+    //   1)).
+    const double eta_c =
+        1.0 + 160.0 * (max_err * inv_bin_d + 0x1p-24 * (max_grid_coord + 1.0)) + 0x1p-12;
     if (!std::isfinite(eta_c) || eta_c > 8.0) {
         return false;
     }
