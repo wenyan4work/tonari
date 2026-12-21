@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Run portable C++ static analysis (clang-tidy with Clang Static Analyzer, and
-# optionally GCC -fanalyzer) from the repository root.
+# optionally GCC -fanalyzer) from the repository root. Run through
+# `uv run --locked --no-sync` to use the clang-tidy pinned in uv.lock, or set
+# CLANG_TIDY to override.
 set -euo pipefail
 
 gcc_analyzer=0
@@ -14,7 +16,7 @@ done
 
 tidy=${CLANG_TIDY:-clang-tidy}
 if ! command -v "$tidy" >/dev/null 2>&1; then
-  echo "error: clang-tidy not found on PATH (set CLANG_TIDY or install clang-tidy)" >&2
+  echo "error: clang-tidy not found (run via 'uv run --locked --no-sync' or set CLANG_TIDY)" >&2
   exit 1
 fi
 

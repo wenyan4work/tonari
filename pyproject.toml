@@ -18,7 +18,8 @@ dev = [
   { include-group = "test" },
 ]
 lint = [
-  "clang-format>=18",
+  "clang-format>=23.1,<24",
+  "clang-tidy>=23.1,<24",
   "codespell>=2.4.3",
   "pre-commit>=4.3,<5",
   "pre-commit-hooks>=6,<7",

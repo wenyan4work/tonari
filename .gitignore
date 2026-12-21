@@ -1,18 +1,10 @@
+# Project environment; all build, cache, and test outputs live in .artifacts/
 .venv/
-build/
-cache/
+.artifacts/
 dist/
 *.egg-info/
 *.so
 __pycache__/
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.coverage
-htmlcov/
-runs/
-.artifacts/
-.build/
 
 # Local environment files, keys, and credentials
 .env

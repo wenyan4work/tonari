@@ -7,6 +7,7 @@ Checks: >-
   performance-*,
   readability-*,
   -bugprone-easily-swappable-parameters,
+  -bugprone-signed-bitwise,
   -bugprone-implicit-widening-of-multiplication-result,
   -modernize-avoid-c-arrays,
   -modernize-use-nodiscard,
@@ -19,6 +20,7 @@ Checks: >-
   -readability-isolate-declaration,
   -readability-magic-numbers,
   -readability-math-missing-parentheses,
+  -readability-trailing-comma,
   -readability-uppercase-literal-suffix
 HeaderFilterRegex: '(^|/)((include/tonari)|(csrc/core)|(csrc/mpi)|(csrc/python))/'
 FormatStyle: file

@@ -2,7 +2,8 @@ minimum_pre_commit_version: "4.3.0"
 default_install_hook_types: [pre-commit, pre-push]
 default_stages: [pre-commit]
 
-# Python, C++, and shell lint tools resolve from uv.lock (sync before running);
+# Python, C++ (clang-format, clang-tidy), and shell lint tools resolve from
+# uv.lock (run `uv sync --locked` first);
 # gitleaks is fetched and managed by pre-commit.
 repos:
   # --- Security ---
@@ -82,7 +83,7 @@ repos:
         types_or: [c++, cuda]
       - id: clang-tidy
         name: clang-tidy static analysis (C++)
-        entry: bash scripts/check_static_analysis.sh
+        entry: uv run --locked --no-sync bash scripts/check_static_analysis.sh
         language: system
         files: ^(include/tonari/neighbor_list\.hpp|csrc/core/.*\.(h|hpp|cpp))$
         require_serial: true

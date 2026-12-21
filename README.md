@@ -60,11 +60,12 @@ auto host_mpi = plan.search(local_positions, local_ids);
 auto dev_mpi = plan.search_device(d_local_positions, d_local_ids);
 ```
 
-- All neighbor search computation executes strictly on GPU in both non-resident and GPU-resident modes (including extreme exponents, large coordinate cancellations, and periodic `tensor_core` acceleration), with no host computation or host-staging fallback.
-- `FP32` mode (`float`) accepts FP32 inputs and returns FP32-accurate results; `FP64` mode (`double`) accepts FP64 inputs and returns FP64-accurate results.
+- All neighbor search computation executes strictly on GPU in both non-resident and GPU-resident modes (including extreme exponents, large coordinate cancellations, and `tensor_core` acceleration), with no host computation or host-staging fallback. Only small control metadata and scalar counts/status cross PCIe besides the host I/O mode's input upload and result download.
+- `FP32` mode (`float`) accepts FP32 inputs and returns FP32-accurate results; `FP64` mode (`double`) accepts FP64 inputs and returns FP64-accurate results. Edge membership is the exact `<` predicate on the represented inputs; returned vectors and distances are within `16 * eps(T)` relative error.
+- Batches pass B+1 nondecreasing atom `offsets` (`batch_ptr` in Python) with one `cell` and `pbc` per structure; inactive (`pbc = 0`) cell rows are ignored.
 - Target shifts apply to original coordinates: displacement is `target - source + shift * cell`.
 - `half_list` keeps the lexicographically smaller forward/reverse edge key; `include_self` toggles only the zero-shift self edge.
-- `SearchOptions::tensor_core = true` (`tensor_core=True` in Python) enables optional Tensor Core acceleration in both `FP32` and `FP64` modes across `auto`, `cell_list`, and `brute_force`, combining 2-term FP16 Ozaki/Dekker Tensor Core screening/emulation with proven bounds and exact GPU refinement.
+- `SearchOptions::tensor_core = true` (`tensor_core=True` in Python) enables optional Tensor Core acceleration in both `FP32` and `FP64` modes across `auto`, `cell_list`, and `brute_force`: exact INT8 `mma` screening on sm_80+ and 2-term FP16 Ozaki/Dekker WMMA screening otherwise, both with proven bounds and exact GPU refinement, so results are identical to `tensor_core = false`.
 - `<tonari/mpi.hpp>` returns all edges for each source point to its supplying rank (including canonical edges under `half_list=true`) via `Plan<T>` (`search`, `search_device`, optional `gather` / `gather_device`), one-shot `neighbor_list` / `neighbor_list_device`, and whole-batch `distribute_batch` / `gather_batch` / `distribute_batch_device` / `gather_batch_device`.
 
 ## Python (3.12+)
@@ -93,11 +94,12 @@ res = dev_res.to_host()
 ## Checks and benchmarks
 
 ```sh
+uv sync --locked
 uv lock --check --offline
 uv run --locked --no-sync pre-commit run --all-files
-bash scripts/check_static_analysis.sh
+uv run --locked --no-sync bash scripts/check_static_analysis.sh
 uv run --locked --no-sync pytest -q
-bash scripts/check_native.sh cuda
+bash scripts/check_native.sh cuda      # or cuda-mpi with an MPI installation
 ```
 
 Run the example, GPU-resident benchmark suite (mixed `half_list`, `vectors=True`, end-to-end and Step 3 `gpu_search_ns` timing; `--output` writes both JSON and a sibling fixed-format Markdown report, overridable via `--markdown-output`), or single-case comparison:

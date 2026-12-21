@@ -1,5 +1,5 @@
 #include <tonari/cuda.hpp>
-#ifdef USE_MPI
+#ifdef TONARI_TEST_MPI
 #include <iostream>
 #include <string_view>
 #include <tonari/mpi.hpp>
@@ -52,7 +52,7 @@ template <class T> void check() {
     }
 }
 
-#ifdef USE_MPI
+#ifdef TONARI_TEST_MPI
 void check_mpi() {
     int rank = 0, size = 0;
     MPI_Comm_rank(MPI_COMM_WORLD, &rank);
@@ -128,7 +128,7 @@ void check_mpi() {
 #endif
 
 int main(int argc, char** argv) {
-#ifdef USE_MPI
+#ifdef TONARI_TEST_MPI
     if (argc == 2) {
         MPI_Init(&argc, &argv);
         try {
